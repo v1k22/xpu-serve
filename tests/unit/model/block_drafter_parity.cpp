@@ -1,6 +1,7 @@
 // A block drafter (DFlash, DFlash 2, DSpine) against its reference rounds
 // (tests/parity/model/block_drafter_reference.py), for the target in XS_TEST_MODEL_DIR and the drafter checkpoint in
-// XS_TEST_DRAFTER_DIR. Opt-in, with the XS_PARITY_* variables of model_parity.cpp; the references are
+// XS_TEST_DRAFTER_DIR; a case with an image runs the target's vision tower and positions on three axes, the drafter
+// its context at the cache's positions. Opt-in, with the XS_PARITY_* variables of model_parity.cpp; the references are
 // <fixtures>/<drafter name>.json, and the block has the rows they were written with.
 
 #include <doctest/doctest.h>
@@ -13,6 +14,7 @@
 #include "backend/backend.h"
 #include "engine/spec/block_drafter.h"
 #include "models/drafters/dflash.h"
+#include "media_prompt.h"
 #include "models/model.h"
 #include "parity_util.h"
 #include "test_support.h"
@@ -49,7 +51,9 @@ TEST_CASE("a block drafter matches the reference" * doctest::skip(!enabled())) {
     REQUIRE_MESSAGE(mf.good(), "no reference rounds: ", (fixtures / (name + ".json")).string());
     const auto manifest = nlohmann::json::parse(mf);
     const int64_t n = manifest["block_size"].get<int64_t>() - 1;
-    auto model = xs::load_model(*xs::test::model_dir(), {.vision = false,
+    const bool images = std::any_of(manifest["cases"].begin(), manifest["cases"].end(),
+                                    [](const auto& c) { return c.contains("image"); });
+    auto model = xs::load_model(*xs::test::model_dir(), {.vision = images,
                                                          .speculation = true,
                                                          .drafter = drafter_dir,
                                                          .draft_shortlist = 0,
@@ -64,7 +68,15 @@ TEST_CASE("a block drafter matches the reference" * doctest::skip(!enabled())) {
     options.rewind_tokens = static_cast<int>(n) + 1;
     const xs::graph::Graph* programs[] = {&model->graph(), &spec->prefill_graph(), &spec->verify_graph(),
                                           &spec->draft_graph()};
-    auto session = xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"))->compile(programs, model->weights(), options);
+    const auto backend = xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"));
+    auto session = backend->compile(programs, model->weights(), options);
+    std::unique_ptr<xs::Session> vision;
+    if (images) {
+        REQUIRE(model->vision() != nullptr);
+        xs::SessionOptions encoder = xs::test::parity_options();
+        encoder.max_context = int64_t{1} << 20;
+        vision = backend->compile(model->vision()->programs(), model->weights(), encoder);
+    }
 
     // Scores may differ by this much of a row's largest (a quantized KV cache rounds the context's keys and values),
     // and so many of the candidates must be the reference's.
@@ -73,9 +85,12 @@ TEST_CASE("a block drafter matches the reference" * doctest::skip(!enabled())) {
     const double shared_candidates = kv_quantized ? 0.85 : f32 ? 1.0 : 0.9;
     for (const auto& c : manifest["cases"]) {
         const auto ids = c["input_ids"].get<std::vector<int32_t>>();
+        const std::filesystem::path image = c.contains("image") ? fixtures / c["image"].get<std::string>() : "";
+        const xs::test::MediaPrompt prompt = xs::test::media_prompt(*model, vision.get(), image, ids);
+        const auto prompt_end = static_cast<int64_t>(ids.size());
         session->reset();
         xs::TensorMap inputs, outputs;
-        model->prepare_inputs(ids, 0, {}, inputs);
+        model->prepare_positioned_inputs(ids, 0, prompt.positions.positions, prompt.embeddings(), inputs);
         session->run(xs::spec::kPrefill, inputs, outputs);
         double worst = 0.0;
         size_t same_drafts = 0, all_drafts = 0, shared = 0, listed = 0;
@@ -158,7 +173,10 @@ TEST_CASE("a block drafter matches the reference" * doctest::skip(!enabled())) {
             const int64_t accepted = round["accepted"].get<int64_t>();
             inputs.clear();
             outputs.clear();
-            model->prepare_inputs(step, position, {}, inputs);
+            // text after the prompt: one position a token from the prompt's next on every axis
+            const auto at = xs::consecutive_positions(prompt.positions.next + position - prompt_end,
+                                                      static_cast<int64_t>(step.size()));
+            model->prepare_positioned_inputs(step, position, at, {}, inputs);
             session->run(xs::spec::kVerify, inputs, outputs);
             session->truncate(xs::spec::kVerify, position + 1 + accepted);
         }

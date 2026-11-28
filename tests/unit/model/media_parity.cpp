@@ -8,6 +8,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -19,8 +20,10 @@
 #include "chat/chat_template.h"
 #include "engine/engine.h"
 #include "engine/media.h"
+#include "engine/spec/chain_drafter.h"
 #include "image/image.h"
 #include "models/model.h"
+#include "media_prompt.h"
 #include "parity_util.h"
 #include "test_support.h"
 #include "tokenizer/tokenizer.h"
@@ -47,6 +50,17 @@ bool enabled() {
 
 std::span<const uint8_t> bytes_of(const std::vector<char>& raw) {
     return {reinterpret_cast<const uint8_t*>(raw.data()), raw.size()};
+}
+
+// The fixtures hold the MTP head's outputs (hf_media_reference.py, a Qwen3.5 checkpoint with mtp.*).
+bool has_mtp() {
+    if (!enabled()) return false;
+    std::ifstream mf(fixtures() / "manifest.json");
+    const auto manifest = nlohmann::json::parse(mf);
+    for (const auto& c : manifest["cases"]) {
+        if (c.contains("mtp_logits")) return true;
+    }
+    return false;
 }
 
 }  // namespace
@@ -197,7 +211,7 @@ TEST_CASE("media input matches Hugging Face: features, encoder rows, prompt, log
         const xs::PromptPositions positions = xs::rotary_positions(item, row, p.media);
         session->reset();
         xs::TensorMap inputs, outputs;
-        model->prepare_positioned_inputs(p.prompt, positions.positions,
+        model->prepare_positioned_inputs(p.prompt, 0, positions.positions,
                                          p.media.empty() ? std::span<const float* const>() : row_of, inputs);
         session->run(inputs, outputs);
         const auto& logits = outputs.at("logits");
@@ -242,5 +256,80 @@ TEST_CASE("media input matches Hugging Face: features, encoder rows, prompt, log
             if (near_tie) MESSAGE("  step ", same, " is a near tie");
         }
         CHECK((same >= std::min(greedy_must_match, ref.size()) || near_tie));
+    }
+}
+
+// The MTP head over the reference's prompts, images among them: after the prompt's pairs, each at the target's
+// position of its row (on three axes) with an image's token as the row the target read in its place, its logits and
+// the three drafts it chains, against hf_media_reference.py's.
+TEST_CASE("the MTP head over a media prompt matches Hugging Face: logits and chained drafts" *
+          doctest::skip(!has_mtp())) {
+    std::ifstream mf(fixtures() / "manifest.json");
+    const auto manifest = nlohmann::json::parse(mf);
+    const bool f32 = env_or("XS_PARITY_PRECISION", "f32") == "f32";
+    auto model = xs::load_model(*xs::test::model_dir(), {.speculation = true, .draft_shortlist = 0});
+    const xs::Speculation* spec = model->speculation();
+    REQUIRE(spec != nullptr);
+    REQUIRE(spec->chain() != nullptr);
+    const auto backend = xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"));
+    xs::SessionOptions encoder_options = parity_options();
+    encoder_options.max_context = int64_t{1} << 20;
+    std::unique_ptr<xs::Session> vision;
+    if (model->vision() != nullptr) {
+        vision = backend->compile(model->vision()->programs(), model->weights(), encoder_options);
+    }
+    xs::SessionOptions options = parity_options();
+    options.rewind_tokens = 4;
+    const xs::graph::Graph* programs[] = {&model->graph(), &spec->prefill_graph(), &spec->verify_graph(),
+                                          &spec->draft_graph()};
+    const auto session = backend->compile(programs, model->weights(), options);
+    const int64_t width = model->info().hidden_size;
+    for (const auto& c : manifest["cases"]) {
+        if (!c.contains("mtp_logits")) continue;
+        const std::string name = c["name"];
+        CAPTURE(name);
+        const auto prompt = c["input_ids"].get<std::vector<int32_t>>();
+        const auto n = static_cast<int64_t>(prompt.size());
+        const std::filesystem::path image = c.contains("image") ? fixtures() / c["image"].get<std::string>() : "";
+        const xs::test::MediaPrompt p = xs::test::media_prompt(*model, vision.get(), image, prompt);
+        session->reset();
+        xs::TensorMap inputs, outputs;
+        model->prepare_positioned_inputs(prompt, 0, p.positions.positions, p.embeddings(), inputs);
+        session->run(xs::spec::kPrefill, inputs, outputs);
+        const xs::HostTensor hidden = std::move(outputs.at("hidden"));
+        const int32_t first = c["greedy"].at(0).get<int32_t>();
+
+        // The engine's drafter over that prefill (the pairs (h_i, token i + 1)): its first run's logits, then the
+        // drafts it chains.
+        xs::spec::ChainDrafter drafter(*spec, *session);
+        drafter.add(xs::TensorMap{{"hidden", hidden}}, n,
+                    xs::spec::Fed{0, prompt, p.positions.positions, p.embeddings(), width});
+        inputs.clear();
+        const int64_t pairs = drafter.begin(first, inputs);
+        CHECK(pairs == n);
+        session->run(xs::spec::kDraft, inputs, outputs);
+        const auto& logits = outputs.at("logits");
+        const std::vector<float> ref = read_f32(fixtures() / c["mtp_logits"].get<std::string>());
+        const Compare r = compare(std::span(logits.data<float>(), static_cast<size_t>(logits.numel())), ref);
+        std::vector<int32_t> drafts{drafter.first(outputs, 0)};
+        for (int depth = 1; depth < 3; ++depth) {
+            drafter.chained(depth, inputs);
+            session->run(xs::spec::kDraft, inputs, outputs);
+            drafts.push_back(drafter.next(outputs, 0));
+        }
+        drafter.end();
+        const auto want = c["mtp_drafts"].get<std::vector<int32_t>>();
+        MESSAGE(name, ": ", n, " prompt tokens, MTP logits cosine ", r.cosine, ", max |diff| ", r.max_abs, ", argmax ",
+                r.argmax_ours, " vs ",
+                r.argmax_ref, "; drafts ", drafts[0], " ", drafts[1], " ", drafts[2], " vs ", want[0], " ", want[1],
+                " ", want[2]);
+        CHECK(r.cosine >= (f32 ? 0.9999 : 0.995));
+        // f16 may flip a near tie (DESIGN.md 10.4): the reference must rank our token within 1% of its logit range.
+        const float range = *std::max_element(ref.begin(), ref.end()) - *std::min_element(ref.begin(), ref.end());
+        const bool near_tie = !f32 && ref[static_cast<size_t>(r.argmax_ref)] -
+                                              ref[static_cast<size_t>(r.argmax_ours)] < 0.01f * range;
+        CHECK((r.argmax_ours == r.argmax_ref || near_tie));
+        if (r.argmax_ours == r.argmax_ref) CHECK(drafts[0] == want[0]);
+        if (f32) CHECK(drafts == want);
     }
 }

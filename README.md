@@ -81,8 +81,8 @@ Not yet:
   drafter (DFlash, DSpine, DSpark), the drafts of several requests in one run (an MTP head's already are, and every
   drafter's verifies).
 - One model across two GPUs.
-- Timestamps and translation of speech; speech output; video input; images for SenseNova Loop, and for a
-  Qwen3.5-family model beside a block drafter (`--spec dflash|dspine`); images from remote URLs.
+- Timestamps and translation of speech; speech output; video input; images for SenseNova Loop; images from remote
+  URLs.
 - The prompt's log-probabilities (`echo`, `prompt_logprobs`), `best_of` and beam search, a rerank API.
 
 ## Supported models

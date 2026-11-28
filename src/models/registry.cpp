@@ -35,10 +35,10 @@ bool is_embedding_type(const std::string& type) {
 
 }  // namespace
 
-void Model::prepare_positioned_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
+void Model::prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
+                                      std::span<const RotaryPosition> positions,
                                       std::span<const float* const> embeddings, TensorMap& inputs) const {
     XS_CHECK(positions.size() == tokens.size(), positions.size(), " positions for ", tokens.size(), " tokens");
-    const int64_t start = positions.empty() ? 0 : positions.front()[0];
     for (size_t i = 0; i < positions.size(); ++i) {
         const int32_t p = static_cast<int32_t>(start + static_cast<int64_t>(i));
         XS_CHECK(positions[i] == (RotaryPosition{p, p, p}), info().id, " reads one position a token, but token ", i,

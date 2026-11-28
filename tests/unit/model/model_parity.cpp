@@ -131,7 +131,8 @@ TEST_CASE("the drafter matches the reference (MTP head or assistant)" * doctest:
             rows = rows.last(static_cast<size_t>(hidden.dim(1)));
         }
         inputs.clear();
-        spec->chain()->prepare_draft(next, rows, start, 0, inputs);
+        const auto pairs = static_cast<int64_t>(next.size());
+        spec->chain()->prepare_draft(next, rows, xs::consecutive_positions(start, pairs), {}, 0, inputs);
         session->run(xs::spec::kDraft, inputs, outputs);
         // Our logits and the reference's over the same tokens: the vocabulary, or the candidates of an ordered head
         // that the reference also scored (a centroid at the top-k boundary can flip on rounding).
@@ -209,8 +210,9 @@ TEST_CASE("an MTP head's shortlist: the whole head's logits over its candidates"
             next.push_back(c["greedy"].at(0).get<int32_t>());
             inputs.clear();
             outputs.clear();
-            spec->chain()->prepare_draft(next, std::span<const float>(hidden.data<float>(), static_cast<size_t>(hidden.numel())), 0,
-                                0, inputs);
+            const std::span<const float> rows(hidden.data<float>(), static_cast<size_t>(hidden.numel()));
+            const auto pairs = static_cast<int64_t>(next.size());
+            spec->chain()->prepare_draft(next, rows, xs::consecutive_positions(0, pairs), {}, 0, inputs);
             session->run(xs::spec::kDraft, inputs, outputs);
             all.push_back(std::move(outputs));
         }

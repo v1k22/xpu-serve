@@ -21,9 +21,10 @@ int BlockDrafter::max_drafts() const {
     return static_cast<int>(block_.block_drafts());
 }
 
-void BlockDrafter::add(const TensorMap& outputs, int64_t keep, int64_t start, std::span<const int32_t> tokens) {
+void BlockDrafter::add(const TensorMap& outputs, int64_t keep, const Fed& step) {
     if (block_.target_rows().empty()) return;
-    const auto fed = static_cast<int64_t>(tokens.size());
+    const int64_t start = step.start;
+    const auto fed = static_cast<int64_t>(step.tokens.size());
     XS_CHECK(keep >= 1 && keep <= fed, "spec: ", keep, " rows kept of a step of ", fed);
     rows_.clear();
     for (const std::string& name : block_.target_rows()) {

@@ -56,9 +56,9 @@ public:
             const auto p = static_cast<int32_t>(start_pos + static_cast<int64_t>(i));
             positions[i] = {p, p, p};
         }
-        prepare_positioned_inputs(tokens, positions, embeddings, inputs);
+        prepare_positioned_inputs(tokens, start_pos, positions, embeddings, inputs);
     }
-    void prepare_positioned_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
+    void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t, std::span<const RotaryPosition> positions,
                                    std::span<const float* const> embeddings, TensorMap& inputs) const override {
         decoder_.token_inputs(tokens, positions, inputs);
         blocks::media_inputs(embeddings, static_cast<int64_t>(tokens.size()), media_width(cfg_), inputs);

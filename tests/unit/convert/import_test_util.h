@@ -80,7 +80,7 @@ inline std::vector<float> draft_logits(const Model& model) {
     for (size_t i = 0; i < rows.size(); ++i)
         rows[i] = std::sin(0.37f * static_cast<float>(i));
     TensorMap inputs, outputs;
-    spec->chain()->prepare_draft(std::vector<int32_t>{5, 77, 266}, rows, 4, 0, inputs);
+    spec->chain()->prepare_draft(std::vector<int32_t>{5, 77, 266}, rows, consecutive_positions(4, 3), {}, 0, inputs);
     session->run(inputs, outputs);
     const HostTensor& l = outputs.at("logits");
     return {l.data<float>(), l.data<float>() + l.numel()};
@@ -111,7 +111,7 @@ inline Drafts drafts(const Model& model, const std::vector<int32_t>& prompt) {
     const std::span<const float> rows(hidden.data<float>(), static_cast<size_t>(hidden.numel()));
     inputs.clear();
     spec->chain()->prepare_draft(std::vector<int32_t>{first}, rows.last(static_cast<size_t>(hidden.dim(1))),
-                                 static_cast<int64_t>(prompt.size()) - 1, 0, inputs);
+                                 consecutive_positions(static_cast<int64_t>(prompt.size()) - 1, 1), {}, 0, inputs);
     session->run(spec::kDraft, inputs, outputs);
     Drafts out;
     out.logits.assign(outputs.at("logits").data<float>(),

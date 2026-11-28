@@ -51,9 +51,10 @@ public:
                         TensorMap& inputs) const override {
         model_->prepare_inputs(tokens, start_pos, embeddings, inputs);
     }
-    void prepare_positioned_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
-                                   std::span<const float* const> embeddings, TensorMap& inputs) const override {
-        model_->prepare_positioned_inputs(tokens, positions, embeddings, inputs);
+    void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
+                                   std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
+                                   TensorMap& inputs) const override {
+        model_->prepare_positioned_inputs(tokens, start, positions, embeddings, inputs);
     }
     const VisionEncoder* vision() const override { return model_->vision(); }
     const AudioEncoder* audio() const override { return model_->audio(); }

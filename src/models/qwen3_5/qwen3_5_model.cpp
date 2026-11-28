@@ -46,7 +46,9 @@ constexpr const char* kDrafterPrefix = "drafter.";
 // then the target's lm_head), or, with a drafter checkpoint beside the model, a block drafter of the DFlash family
 // (models/drafters/dflash.h), whose context the prefill and verify programs append. With the vision tower (Qwen3-VL's,
 // without deepstack rows), an image's rows replace its tokens' embeddings and the target's programs read positions on
-// three axes; the drafter's programs read one position a token, the cache's.
+// three axes; so does the MTP head (SGLang's way: each pair at its row's position, an image's token as its row),
+// while a block drafter reads the cache's positions, one a token, an image's rows in its context as the target's
+// hidden states of them (vLLM's way).
 class Qwen35Model final : public Model, public Speculation, public ChainDrafting {
 public:
     // The vision tower's settings, when it is loaded.
@@ -67,11 +69,8 @@ public:
             vision_ = qwen3_vision::make_encoder(vision->config, vision->processor, *weights_, vision->prefix,
                                                  vision->image_token);
         }
-        build_target(step_, Head::LastLogits);
-        if (options.batch) build_target(batch_, Head::AllLogits);
-        batched_ = options.batch;
-        if (!options.speculation) return;
-        if (drafter) {
+        // The block drafter first: with the vision tower every target program then takes its context positions.
+        if (options.speculation && drafter) {
             if (cfg_.looped()) {
                 fail("qwen3_5: a block drafter reads the target's layers by index; this model runs some layers more ",
                      "than once (loop_settings), which no block drafter was trained for (--spec mtp drafts with its ",
@@ -83,6 +82,12 @@ public:
                      drafter->hidden_size, " and ", drafter->vocab_size, " tokens; this model has ", cfg_.num_layers,
                      " of ", cfg_.hidden_size, " and ", cfg_.vocab_size);
             block_ = std::make_unique<dflash::Drafter>(std::move(*drafter), *weights_, kDrafterPrefix, options.drafts);
+        }
+        build_target(step_, Head::LastLogits);
+        if (options.batch) build_target(batch_, Head::AllLogits);
+        batched_ = options.batch;
+        if (!options.speculation) return;
+        if (block_) {
             build_target(prefill_, Head::LastLogitsAllHidden);
             build_target(verify_, Head::AllLogitsAllHidden);
             block_->build_block(draft_, dec_.embedding(draft_), dec_.lm_head(draft_));
@@ -118,20 +123,27 @@ public:
                 const auto p = static_cast<int32_t>(start_pos + static_cast<int64_t>(i));
                 positions[i] = {p, p, p};
             }
-            prepare_positioned_inputs(tokens, positions, embeddings, inputs);
+            prepare_positioned_inputs(tokens, start_pos, positions, embeddings, inputs);
             return;
         }
         XS_CHECK(embeddings.empty(), "qwen3_5: image input needs the vision tower, which was not loaded");
         dec_.token_inputs(tokens, start_pos, inputs);
     }
-    void prepare_positioned_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
-                                   std::span<const float* const> embeddings, TensorMap& inputs) const override {
+    void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
+                                   std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
+                                   TensorMap& inputs) const override {
         if (!vision_) {
-            Model::prepare_positioned_inputs(tokens, positions, embeddings, inputs);
+            Model::prepare_positioned_inputs(tokens, start, positions, embeddings, inputs);
             return;
         }
+        const auto n = static_cast<int64_t>(tokens.size());
         dec_.token_inputs(tokens, positions, inputs);
-        blocks::media_inputs(embeddings, static_cast<int64_t>(tokens.size()), cfg_.hidden_size, inputs);
+        blocks::media_inputs(embeddings, n, cfg_.hidden_size, inputs);
+        if (block_) {  // the block drafter's context at the tokens' cache positions, one a token
+            HostTensor at(DType::I32, {n});
+            for (int64_t i = 0; i < n; ++i) at.data<int32_t>()[i] = static_cast<int32_t>(start + i);
+            inputs["context_positions"] = std::move(at);
+        }
     }
 
     const graph::Graph& prefill_graph() const override { return prefill_; }
@@ -146,13 +158,27 @@ public:
     std::string_view drafter_weights() const override { return block_ ? kDrafterPrefix : ""; }
     bool drafter_keeps_state() const override { return true; }
 
-    // The pair (h_i, token i + 1) runs at position i, a chained draft one position after the previous one.
-    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden, int64_t start_pos, int depth,
+    // The pair (h_i, token i + 1) runs at the target's position of row i, on three axes with the vision tower, its
+    // token with the row the target read in its place (an image's); a chained draft one position past the last pair
+    // on every axis per depth.
+    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
+                       std::span<const RotaryPosition> positions, std::span<const float* const> embeddings, int depth,
                        TensorMap& inputs) const override {
         const auto n = static_cast<int64_t>(tokens.size());
         XS_CHECK(static_cast<int64_t>(hidden.size()) == n * cfg_.hidden_size, "qwen3_5: ", n, " MTP tokens need ",
                  n * cfg_.hidden_size, " hidden values, got ", hidden.size());
-        dec_.token_inputs(tokens, start_pos + depth, inputs);
+        XS_CHECK(positions.size() == tokens.size(), "qwen3_5: ", positions.size(), " positions for ", n, " MTP tokens");
+        if (vision_) {
+            std::vector<RotaryPosition> at(positions.begin(), positions.end());
+            for (RotaryPosition& p : at) {
+                for (int32_t& axis : p) axis += depth;
+            }
+            dec_.token_inputs(tokens, at, inputs);
+            blocks::media_inputs(embeddings, n, cfg_.hidden_size, inputs);
+        } else {
+            XS_CHECK(embeddings.empty(), "qwen3_5: image rows for the MTP head need the vision tower");
+            dec_.token_inputs(tokens, positions[0][0] + depth, inputs);  // text: consecutive positions
+        }
         inputs["hidden"] = HostTensor::from_vector(DType::F32, {n, cfg_.hidden_size},
                                                    std::vector<float>(hidden.begin(), hidden.end()));
     }
@@ -168,6 +194,10 @@ private:
     void build_target(Graph& g, Head head) const {
         if (head == Head::AllLogits || (head == Head::AllLogitsAllHidden && batched_)) g.allow_segments();
         const Decoder::Inputs in = dec_.inputs(g);
+        // A block drafter reads one position a token, the cache's (vLLM's DFlash): with the vision tower the target's
+        // own positions are on three axes, so every target program takes the cache's as well.
+        const Value context_positions =
+            block_ && vision_ ? g.input("context_positions", DType::I32, {kT}) : in.pos;
         // The state after each layer; with the vision tower from the embedded tokens with an image's rows in place.
         const Value embedded = dec_.embed(g, in);
         const std::vector<Value> after =
@@ -188,7 +218,7 @@ private:
                 for (const int64_t id : block_->config().target_layer_ids) {
                     states.push_back(id + 1 < cfg_.num_layers ? after[static_cast<size_t>(id)] : hidden);
                 }
-                block_->append_context(g, states, in.pos);
+                block_->append_context(g, states, context_positions);
             }
             Graph::Scope scope(g, "head");
             const Value logits =
@@ -209,7 +239,10 @@ private:
         const Decoder::Inputs in = dec_.inputs(g);
         const Value hidden = g.input("hidden", DType::F32, {kT, cfg_.hidden_size});
         Graph::Scope scope(g, "mtp");
-        const Value e = dec_.norm(g, g.gather(dec_.embedding(g), in.ids), "mtp.pre_fc_norm_embedding.weight");
+        // With the vision tower an image's token takes the row the target read in its place, as the target does.
+        const Value embedded = g.gather(dec_.embedding(g), in.ids);
+        const Value e = dec_.norm(g, vision_ ? blocks::splice_media(g, embedded, cfg_.hidden_size) : embedded,
+                                  "mtp.pre_fc_norm_embedding.weight");
         const Value x = g.matmul(g.concat({e, dec_.norm(g, hidden, "mtp.pre_fc_norm_hidden.weight")}, 1),
                                  dec_.weight(g, "mtp.fc.weight"));
         const Value h = dec_.layer(g, "mtp.layers.0.", "mtp.layers.0", LayerKind::Full, x, in.pos, dec_.rope(g));
@@ -260,9 +293,6 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
         if (prefix.empty()) {
             log::warn("qwen3_5: config.json names a vision tower the checkpoint has no weights of; loading the text ",
                       "decoder only");
-        } else if (options.speculation && !options.drafter.empty()) {
-            // Block drafters were trained on text, reading the target's positions one a token.
-            log::warn("qwen3_5: the vision tower is not loaded beside a block drafter (--drafter); images are refused");
         } else if (cfg.looped() || cfg.mhc.streams > 0) {
             log::warn("qwen3_5: SenseNova Loop's vision tower is not supported yet; loading the text decoder only");
         } else {

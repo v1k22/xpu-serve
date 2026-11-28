@@ -23,6 +23,10 @@ clip as its own turn; Qwen3-Omni is asked about it. The clips are the --audio fi
   * the messages and the prompt token ids (the chat template's turn, <|audio_pad|> once per row),
   * the full-vocabulary logits of the last prompt position (<name>.last_logits.bin) and the greedy continuation, with
     each step's five best tokens and logit range (where f16 may flip a near tie).
+For the Qwen3.5 family with an MTP head (mtp.*), each case also gets the head's logits after the prompt's pairs and the
+first greedy token (<name>.mtp_logits.bin) and the 3 drafts it chains: each pair (h_i, token i + 1) at the target's
+position of row i on three axes, an image's token as the row the target read in its place (SGLang's way), a chained
+draft one position further on every axis.
 For Qwen3-Omni and the Qwen3.5 family, image cases too (the --image files, or synthetic ones of sizes the processor
 resizes in each of its ways): the image as PNG, the processor's patches (float32 [patches, values],
 <name>.pixels.bin, in its merge-block order), the vision tower's rows (float32 [tokens, (1 + deepstack) * hidden]:
@@ -35,6 +39,7 @@ import argparse
 import json
 import math
 import os
+import sys
 
 import numpy as np
 import torch
@@ -259,6 +264,40 @@ def gemma4_unified(args):
         json.dump(manifest, f, indent=1, ensure_ascii=False)
 
 
+def mtp_media_case(model, mtp, inputs, first, k=3):
+    """The MTP head over a prompt with images: the target's input rows (an image's in place of its tokens) and its
+    positions on three axes, the pairs (h_i, token i + 1) at row i's position, then k chained drafts."""
+    mm = model.model
+    with torch.no_grad():
+        input_ids = inputs["input_ids"]
+        embeds = mm.get_input_embeddings()(input_ids)
+        if "pixel_values" in inputs:
+            image = torch.cat(mm.get_image_features(inputs["pixel_values"], inputs["image_grid_thw"],
+                                                    return_dict=True).pooler_output, dim=0)
+            mask, _ = mm.get_placeholder_mask(input_ids, inputs_embeds=embeds, image_features=image)
+            embeds = embeds.masked_scatter(mask, image)
+            position_ids, _ = mm.get_rope_index(input_ids, mm_token_type_ids=inputs["mm_token_type_ids"],
+                                                image_grid_thw=inputs["image_grid_thw"],
+                                                attention_mask=inputs["attention_mask"])
+        else:
+            position_ids = torch.arange(input_ids.shape[1]).view(1, 1, -1).expand(3, 1, -1)
+        hidden = mm.language_model(inputs_embeds=embeds, position_ids=position_ids).last_hidden_state[0]  # post-norm
+        embed = mm.get_input_embeddings()
+        tokens = torch.cat([input_ids[0, 1:], torch.tensor([first])])
+        rows = torch.cat([embeds[0, 1:], embed(torch.tensor([first]))])
+        positions = position_ids[:, 0, :]
+        drafts, logits0 = [], None
+        for _ in range(k):
+            out, logits = mtp(tokens, hidden, positions, rows)
+            logits0 = logits if logits0 is None else logits0
+            drafts.append(int(logits.argmax()))
+            tokens = torch.cat([tokens, torch.tensor([drafts[-1]])])
+            rows = torch.cat([rows, embed(torch.tensor([drafts[-1]]))])
+            hidden = torch.cat([hidden, out[-1:]])
+            positions = torch.cat([positions, positions[:, -1:] + 1], dim=1)
+    return logits0.numpy().astype(np.float32), drafts
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
@@ -282,10 +321,16 @@ def main():
         ap.error(f"{model_type} takes no audio")
     if model_type == "gemma4_unified":
         return gemma4_unified(args)
+    mtp = None
     if vl:
         from transformers import AutoModelForImageTextToText
 
         model = AutoModelForImageTextToText.from_pretrained(args.model_dir, dtype=torch.float32).eval()
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's directory out
+        from hf_reference import load_mtp
+
+        loaded = load_mtp(model, args.model_dir)
+        mtp = loaded[1] if loaded is not None else None
     else:
         model, config = load_omni(args.model_dir) if omni else load_model(args.model_dir, args.converted_out)
     tok = AutoTokenizer.from_pretrained(args.model_dir)
@@ -391,6 +436,12 @@ def main():
         logits.numpy().astype(np.float32).tofile(os.path.join(args.out, f"{name}.last_logits.bin"))
         case.update({"messages": messages, "input_ids": ids, "last_logits": f"{name}.last_logits.bin",
                      "greedy": greedy, "greedy_text": tok.decode(greedy)})
+        if mtp is not None and greedy:
+            if "mm_token_type_ids" not in inputs:
+                inputs["mm_token_type_ids"] = torch.zeros_like(inputs["input_ids"])
+            mtp_logits, drafts = mtp_media_case(model, mtp, inputs, greedy[0])
+            mtp_logits.tofile(os.path.join(args.out, f"{name}.mtp_logits.bin"))
+            case.update({"mtp_logits": f"{name}.mtp_logits.bin", "mtp_drafts": drafts})
         manifest["cases"].append(case)
         print(f"{name}: {len(ids)} prompt tokens -> {tok.decode(greedy)!r}", flush=True)
     with open(os.path.join(args.out, "manifest.json"), "w") as f:

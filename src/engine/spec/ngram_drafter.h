@@ -33,7 +33,8 @@ public:
 
     std::span<const std::string> target_outputs() const override { return {}; }
     int max_drafts() const override { return max_drafts_; }
-    void add(const TensorMap& outputs, int64_t keep, int64_t start, std::span<const int32_t> tokens) override;
+    using Drafter::add;
+    void add(const TensorMap& outputs, int64_t keep, const Fed& fed) override;
     void flush() override {}
     // Fewer than `k` drafts (none) when the sequence offers fewer.
     std::vector<int32_t> propose(int32_t pending, int k) override;

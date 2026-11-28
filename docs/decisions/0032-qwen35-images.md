@@ -16,7 +16,8 @@ own (mmproj, projector type `qwen3vl_merger`), which unsloth publishes beside ev
 - The tower is `qwen3_vision`'s, read under either naming of its mergers; the language model splices its rows in
   place of the image's token embeddings and its decoder (`qwen3_5::Decoder` with `three_axes`) takes the engine's
   positions on three axes. Text alone reads the same RoPE as before (all three axes equal).
-- The MTP head keeps reading one position a token (the cache's) and the image token's embedding at an image's rows.
+- (Superseded by decision 0038: the MTP head reads the target's inputs, and block drafters take images.) The MTP head
+  keeps reading one position a token (the cache's) and the image token's embedding at an image's rows.
   Drafts change no output, only how many a verify keeps: on an image prompt of Qwen3.5-4B its drafts kept 2.7 tokens a
   verify (k = 3). Giving the drafter positions on three axes means the drafter interface carrying rotary positions;
   left for when it is measured to matter (TODO).

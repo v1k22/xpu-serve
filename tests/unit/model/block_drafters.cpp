@@ -317,6 +317,16 @@ TEST_SUITE("block drafters") {
         CHECK(spine.causal());
         CHECK(spine.code_size == 32);
         CHECK(spine.bridge_rank == 16);
+        // DSpine's later releases: its own class name, and the target's vocabulary named as the drafter's.
+        nlohmann::json renamed = read("dspine");
+        renamed["architectures"] = {"DSpineDraftModel"};
+        renamed["draft_vocab_size"] = renamed["vocab_size"];
+        CHECK(dflash::parse_config(renamed).variant == dflash::Variant::DSpine);
+        renamed["draft_vocab_size"] = renamed["vocab_size"].get<int64_t>() / 2;
+        CHECK_THROWS_WITH_AS(dflash::parse_config(renamed), doctest::Contains("draft_vocab_size"), xs::Error);
+        renamed = read("dflash");
+        renamed["architectures"] = {"DSpineDraftModel"};  // without a code bridge
+        CHECK_THROWS_WITH_AS(dflash::parse_config(renamed), doctest::Contains("code bridge"), xs::Error);
 
         nlohmann::json j = read("dflash");
         j["dflash_config"].erase("target_layer_ids");  // z-lab's default spread over the target's layers

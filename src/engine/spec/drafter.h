@@ -23,6 +23,17 @@ enum Program : size_t { kStep = 0, kPrefill = 1, kVerify = 2, kDraft = 3, kBatch
 
 class ChainDrafter;
 
+// What one run of the target was fed: `tokens` at cache positions start, start + 1, ..., each at its rotary position
+// (empty: its cache position on every axis), and `embeddings` empty or one entry per token, the row of `width`
+// values that replaced its embedding (an image's soft token) or nullptr. The rows are read during the call only.
+struct Fed {
+    int64_t start = 0;
+    std::span<const int32_t> tokens;
+    std::span<const RotaryPosition> positions;
+    std::span<const float* const> embeddings;
+    int64_t width = 0;
+};
+
 class Drafter {
 public:
     virtual ~Drafter() = default;
@@ -30,9 +41,13 @@ public:
     virtual std::span<const std::string> target_outputs() const = 0;
     // The most drafts a round can ask for.
     virtual int max_drafts() const = 0;
-    // The target ran `tokens` at positions start, start + 1, ... and its first `keep` rows count (a verify keeps the
-    // accepted ones); `outputs` holds target_outputs() of that run.
-    virtual void add(const TensorMap& outputs, int64_t keep, int64_t start, std::span<const int32_t> tokens) = 0;
+    // The target ran `fed` and its first `keep` rows count (a verify keeps the accepted ones); `outputs` holds
+    // target_outputs() of that run.
+    virtual void add(const TensorMap& outputs, int64_t keep, const Fed& fed) = 0;
+    // The same for `tokens` of text at positions start, start + 1, ... (every axis).
+    void add(const TensorMap& outputs, int64_t keep, int64_t start, std::span<const int32_t> tokens) {
+        add(outputs, keep, Fed{start, tokens, {}, {}});
+    }
     // The end of a prefill chunk: bounds what waits in the drafter.
     virtual void flush() = 0;
     // Drafts `k` tokens after `pending`, the token after the last row added.

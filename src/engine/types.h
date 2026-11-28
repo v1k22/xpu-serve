@@ -37,6 +37,16 @@ const char* modality_name(Modality m);  // "image", "audio"
 // in the sequence, for every model whose media leave positions empty.
 using RotaryPosition = std::array<int32_t, 3>;
 
+// `n` tokens of text from position `start`: start + i on every axis.
+inline std::vector<RotaryPosition> consecutive_positions(int64_t start, int64_t n) {
+    std::vector<RotaryPosition> out(static_cast<size_t>(n));
+    for (int64_t i = 0; i < n; ++i) {
+        const auto p = static_cast<int32_t>(start + i);
+        out[static_cast<size_t>(i)] = {p, p, p};
+    }
+    return out;
+}
+
 // One run of an encoder program over (a part of) a media item: its inputs, and how many leading rows of its
 // "embeddings" output are the item's (the rest pads the program's static shape).
 struct EncoderRun {

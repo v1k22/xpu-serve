@@ -98,8 +98,13 @@ Config parse_config(const nlohmann::json& j) {
         c.variant = Variant::DFlash2;
     } else if (arch == "DFlashDraftModel") {
         c.variant = d.contains("selected_prefix_code_bridge") ? Variant::DSpine : Variant::DFlash;
+    } else if (arch == "DSpineDraftModel") {  // DSpine's later releases name their own class
+        XS_CHECK(d.contains("selected_prefix_code_bridge"), "drafter: a DSpineDraftModel without its code bridge ",
+                 "(dflash_config.selected_prefix_code_bridge)");
+        c.variant = Variant::DSpine;
     } else {
-        fail("drafter: architecture '", arch, "' is not supported (DFlashDraftModel, DFlash2DraftModel)");
+        fail("drafter: architecture '", arch, "' is not supported (DFlashDraftModel, DFlash2DraftModel, ",
+             "DSpineDraftModel)");
     }
     c.hidden_size = cfg::get_int(j, "hidden_size", kWhere);
     c.intermediate_size = cfg::get_int(j, "intermediate_size", kWhere);
@@ -108,6 +113,12 @@ Config parse_config(const nlohmann::json& j) {
     c.num_kv_heads = cfg::get_int(j, "num_key_value_heads", kWhere);
     c.head_dim = cfg::get_int(j, "head_dim", kWhere);
     c.vocab_size = cfg::get_int(j, "vocab_size", kWhere);
+    // A drafter over a vocabulary of its own is not supported: DSpine's releases name the target's.
+    if (j.contains("draft_vocab_size") && !j.at("draft_vocab_size").is_null()) {
+        XS_CHECK(cfg::get_int(j, "draft_vocab_size", kWhere) == c.vocab_size, "drafter: draft_vocab_size ",
+                 cfg::get_int(j, "draft_vocab_size", kWhere), " is not the vocabulary (", c.vocab_size,
+                 "); a drafter over a vocabulary of its own is not supported");
+    }
     c.num_target_layers = cfg::get_int(j, "num_target_layers", kWhere);
     c.rms_norm_eps = cfg::get_float(j, "rms_norm_eps", kWhere);
     if (j.contains("rope_parameters") && j.at("rope_parameters").is_object()) {

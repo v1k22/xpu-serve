@@ -18,7 +18,8 @@ public:
 
     std::span<const std::string> target_outputs() const override { return block_.target_rows(); }
     int max_drafts() const override;
-    void add(const TensorMap& outputs, int64_t keep, int64_t start, std::span<const int32_t> tokens) override;
+    using Drafter::add;
+    void add(const TensorMap& outputs, int64_t keep, const Fed& fed) override;
     void flush() override {}
     std::vector<int32_t> propose(int32_t pending, int k) override;
     void truncate(int64_t n) override;

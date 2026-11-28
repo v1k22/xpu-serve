@@ -1632,6 +1632,15 @@ xpu-serve serve ~/models/Qwen3.8-27B-q4 --device GPU --spec dspine --drafter ~/m
 Measured in [Qwen3.8-27B](#qwen38-27b): 22 → 61 tok/s with DFlash 2 and 22 → 51 with DSpine on the Arc Pro B60, at the
 default of 7 drafts a round.
 
+Images too: the vision tower loads beside a block drafter, whose context holds the target's hidden states of an
+image's rows at the cache's positions (docs/decisions/0038). Unsloth's Q4_0 file with its mmproj, eight photos
+described in 256 tokens: DFlash 2 keeps 3.26 tokens a round (39 to 62 tok/s), DSpine 2.93 (33 to 60 tok/s); the MTP
+head, k = 3, 2.92.
+
+```bash
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q4_0 --device GPU --spec dflash -hfd z-lab/Qwen3.8-27B-DFlash2
+```
+
 ### The DFlash drafter for Ornith-1.5-35B-A3B
 
 `ornith-ai/Ornith-1.5-35B-A3B-DFlash` (blocks of 16; five sliding-window layers under a full-attention one), for

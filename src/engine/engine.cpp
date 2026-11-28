@@ -162,7 +162,7 @@ void Engine::run_target(size_t program, std::span<const int32_t> tokens, std::sp
     XS_CHECK(start + static_cast<int64_t>(tokens.size()) <= options_.max_context, "sequence of ",
              start + static_cast<int64_t>(tokens.size()), " tokens exceeds the context limit of ", options_.max_context);
     inputs_.clear();
-    model_->prepare_positioned_inputs(tokens, positions, embeddings, inputs_);
+    model_->prepare_positioned_inputs(tokens, start, positions, embeddings, inputs_);
     std::vector<std::string> wanted{argmax_only_ ? "argmax" : "logits"};
     const std::unique_ptr<spec::Drafter>& drafter = seq().drafter;
     if (drafter) wanted.insert(wanted.end(), drafter->target_outputs().begin(), drafter->target_outputs().end());
@@ -179,7 +179,8 @@ void Engine::forward(std::span<const int32_t> tokens, std::span<const PositionKe
     const std::unique_ptr<spec::Drafter>& drafter = seq().drafter;
     run_target(drafter ? prefill_program_ : spec::kStep, tokens, keys, positions, embeddings);
     if (drafter) {
-        drafter->add(outputs_, static_cast<int64_t>(tokens.size()), start, tokens);
+        drafter->add(outputs_, static_cast<int64_t>(tokens.size()), spec::Fed{start, tokens, positions, embeddings,
+                                                                             media_width()});
         drafter->flush();
     }
 }
@@ -361,7 +362,9 @@ std::vector<int32_t> Engine::accept_round(Generation& g, std::span<const int32_t
         session_->truncate(state_program(), keep);
         cached.resize(static_cast<size_t>(keep));
     }
-    seq().drafter->add(target, accepted + 1, start, fed);
+    // a round's rows are text, at the sequence's text positions (past an image, not the cache's)
+    const std::vector<RotaryPosition> positions = text_positions(seq(), start, fed.size());
+    seq().drafter->add(target, accepted + 1, spec::Fed{start, fed, positions, {}, 0});
     GenerateStats& stats = g.result.stats;
     ++stats.spec_rounds;
     stats.spec_drafted += static_cast<int>(fed.size()) - 1;
@@ -847,7 +850,7 @@ void Engine::decode_together(std::span<Generation* const> gs) {
         XS_CHECK(at + n <= options_.max_context, "sequence of ", at + n, " tokens exceeds the context limit of ",
                  options_.max_context);
         TensorMap in;
-        model_->prepare_positioned_inputs(fed[i], text_positions(seq(), at, fed[i].size()), {}, in);
+        model_->prepare_positioned_inputs(fed[i], at, text_positions(seq(), at, fed[i].size()), {}, in);
         for (auto& [name, t] : in) rows[name].push_back(std::move(t));
         segments.push_back({static_cast<int64_t>(g.sequence), n});
         logits = logits || !g.argmax_only;

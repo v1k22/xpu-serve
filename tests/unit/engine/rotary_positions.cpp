@@ -80,9 +80,10 @@ public:
         }
         fill(tokens, rows, inputs);
     }
-    void prepare_positioned_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
-                                   std::span<const float* const> rows, TensorMap& inputs) const override {
-        if (!three_axes_) return Model::prepare_positioned_inputs(tokens, positions, rows, inputs);
+    void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
+                                   std::span<const RotaryPosition> positions, std::span<const float* const> rows,
+                                   TensorMap& inputs) const override {
+        if (!three_axes_) return Model::prepare_positioned_inputs(tokens, start, positions, rows, inputs);
         seen.insert(seen.end(), positions.begin(), positions.end());
         fill(tokens, rows, inputs);
     }

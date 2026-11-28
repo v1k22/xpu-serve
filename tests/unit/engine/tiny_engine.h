@@ -132,9 +132,10 @@ public:
         prepare_inputs(ids, position, {}, inputs);
     }
     bool drafter_keeps_state() const override { return true; }
-    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden, int64_t start_pos, int depth,
+    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
+                       std::span<const RotaryPosition> positions, std::span<const float* const>, int depth,
                        TensorMap& inputs) const override {
-        prepare_inputs(tokens, start_pos + depth, {}, inputs);
+        prepare_inputs(tokens, positions[0][0] + depth, {}, inputs);
         inputs["hidden"] = HostTensor::from_vector(DType::F32, {static_cast<int64_t>(tokens.size()), kHidden},
                                                    std::vector<float>(hidden.begin(), hidden.end()));
     }

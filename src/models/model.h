@@ -87,10 +87,13 @@ public:
 class ChainDrafting {
 public:
     virtual ~ChainDrafting() = default;
-    // Inputs of the draft graph. depth 0: the pairs at positions start_pos, start_pos + 1, ... (`hidden` holds one
-    // row per token). depth d > 0: one chained step, the d-th draft after the pair at start_pos, from the token
-    // drafted before it and the drafter's own "hidden".
-    virtual void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden, int64_t start_pos,
+    // Inputs of the draft graph. depth 0: the pairs (`hidden` holds one row per token), positions[i] the target's
+    // rotary position of row i (Model::prepare_positioned_inputs's), and `embeddings` empty or one entry per token:
+    // the row that replaced that token's embedding in the target (an image's soft token), or nullptr. depth d > 0:
+    // one chained step, the d-th draft after the last pair, whose position positions[0] is, from the token drafted
+    // before it and the drafter's own "hidden" (`embeddings` empty).
+    virtual void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
+                               std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
                                int depth, TensorMap& inputs) const = 0;
     // The drafter keeps its own KV over the sequence: every pair goes through it once, in order (catching up on
     // the pairs a verify accepted). Otherwise a round starts from the last pair alone.
@@ -180,10 +183,11 @@ public:
     // token's embedding (an image's soft token), or nullptr for an ordinary token.
     virtual void prepare_inputs(std::span<const int32_t> tokens, int64_t start_pos,
                                 std::span<const float* const> embeddings, TensorMap& inputs) const = 0;
-    // The engine's call: each fed token's rotary position too (MediaInput::positions). A model whose RoPE reads them
-    // on three axes overrides it; the default is for one position a token, positions[i] = start_pos + i on every
-    // axis, which is all such a model is ever given.
-    virtual void prepare_positioned_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
+    // The engine's call: `start` the cache position of tokens[0], and each fed token's rotary position too
+    // (MediaInput::positions). A model whose RoPE reads them on three axes overrides it; the default is for one
+    // position a token, positions[i] = start + i on every axis, which is all such a model is ever given.
+    virtual void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
+                                           std::span<const RotaryPosition> positions,
                                            std::span<const float* const> embeddings, TensorMap& inputs) const;
     // Null for a text-only model, or when vision was not loaded.
     virtual const VisionEncoder* vision() const { return nullptr; }

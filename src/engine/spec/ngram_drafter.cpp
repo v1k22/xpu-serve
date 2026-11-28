@@ -48,7 +48,9 @@ NgramDrafter::NgramDrafter(NgramOptions n, int max_drafts) : n_(n), max_drafts_(
     XS_CHECK(max_drafts_ >= 1, "spec: prompt lookup of ", max_drafts_, " drafts a round");
 }
 
-void NgramDrafter::add(const TensorMap&, int64_t keep, int64_t start, std::span<const int32_t> tokens) {
+void NgramDrafter::add(const TensorMap&, int64_t keep, const Fed& fed) {
+    const int64_t start = fed.start;
+    const std::span<const int32_t> tokens = fed.tokens;
     XS_CHECK(keep >= 0 && keep <= static_cast<int64_t>(tokens.size()) && start >= 0, "spec: ", keep, " of ",
              tokens.size(), " tokens kept at ", start);
     tokens_.resize(static_cast<size_t>(start), -1);  // positions before `start` it was never given stay unknown

@@ -12,15 +12,19 @@
 namespace xs::spec {
 
 // Pairs (the target's hidden row of position i, the token at i + 1) wait here until the drafter takes them: a row's
-// token is known once the target is fed position i + 1, or when a round proposes after it.
+// token is known once the target is fed position i + 1, or when a round proposes after it. Each pair runs at the
+// target's rotary position of its row, its token with the row that replaced the token's embedding in the target (an
+// image's soft token). A round drafts after a text token, so its chained drafts follow the last pair one position
+// further on every axis.
 class ChainDrafter final : public Drafter {
 public:
     ChainDrafter(const Speculation& spec, Session& session);
 
     std::span<const std::string> target_outputs() const override;
     int max_drafts() const override;
-    // `outputs` holds "hidden" ([rows, width]); tokens[0] completes the pair of the row before `start`.
-    void add(const TensorMap& outputs, int64_t keep, int64_t start, std::span<const int32_t> tokens) override;
+    // `outputs` holds "hidden" ([rows, width]); fed.tokens[0] completes the pair of the row before fed.start.
+    using Drafter::add;
+    void add(const TensorMap& outputs, int64_t keep, const Fed& fed) override;
     // A drafter that keeps state takes every complete pair now.
     void flush() override;
     std::vector<int32_t> propose(int32_t pending, int k) override;
@@ -42,6 +46,10 @@ public:
 
 private:
     int64_t rows() const;
+    // The first `n` waiting pairs as the draft graph's inputs.
+    void prepare_pairs(int64_t n, TensorMap& inputs) const;
+    // Appends a pair's token and the row that replaced its embedding (null: its own).
+    void push_token(int32_t token, const float* row, int64_t width);
     // Runs the drafter over the first `n` waiting pairs and drops them; returns its outputs.
     void run_pairs(int64_t n, TensorMap& out);
     // Drops the first `n` waiting pairs (the drafter ran them).
@@ -53,13 +61,16 @@ private:
     const ChainDrafting& chain_;
     Session& session_;
     int64_t width_ = 0;            // hidden values per row
-    int64_t start_ = 0;            // position of the first waiting row
-    std::vector<float> hidden_;    // waiting rows
-    std::vector<int32_t> next_;    // tokens of their pairs: one per row, or one fewer while the last row's is unknown
+    int64_t start_ = 0;                  // cache position of the first waiting row
+    std::vector<float> hidden_;          // waiting rows
+    std::vector<RotaryPosition> pos_;    // their rotary positions
+    std::vector<int32_t> next_;          // tokens of their pairs: one a row, one fewer while the last row's is unknown
+    std::vector<std::vector<float>> embedded_;  // per token of next_: the row in place of its embedding, or empty
     TensorMap inputs_;
-    // A round in steps: the position of its last pair, the drafter's cached tokens before it, its last draft and that
-    // draft's hidden row.
-    int64_t position_ = 0, kept_ = 0;
+    // A round in steps: the rotary position of its last pair, the drafter's cached tokens before it, its last draft
+    // and that draft's hidden row.
+    RotaryPosition position_{};
+    int64_t kept_ = 0;
     int32_t last_ = 0;
     std::vector<float> last_hidden_;
 };

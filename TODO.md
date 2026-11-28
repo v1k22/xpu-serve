@@ -317,8 +317,11 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] Qwen3.5: vision tower (Qwen3.5, 3.6, 3.8: Qwen3-VL's without deepstack rows; from the checkpoint or a GGUF
       file's mmproj; parity with transformers fp32 on tiny dense and MoE checkpoints and Qwen3.5-4B;
       docs/decisions/0032)
-- [ ] Qwen3.5 with images: the MTP head's positions on three axes, and an image's rows as its embeddings (it drafts
-      at one position a token from the image token's embedding now); images beside a block drafter
+- [x] Qwen3.5 with images and speculative decoding: the MTP head reads the target's inputs (each pair at its row's
+      position on three axes, an image's token as its row), images beside a block drafter (its context at the cache's
+      positions, vLLM's way); DSpine's `DSpineDraftModel` releases (docs/decisions/0038)
+- [ ] Gemma 4's assistant at an image's rows: it embeds the soft token as a token; measure whether the rows help, as
+      0038 did for the MTP head
 - [x] SenseNova Loop (`sensenova_loop`): the Qwen3.5 decoder with layers run in a loop (each run with state slots of its
       own) and manifold-constrained hyper-connections (graph ops MhcRoute and StreamMix; routers kept unquantized by
       `convert`); parity with the checkpoint's own code on a tiny checkpoint (cpu-ref and SYCL exact) and on

@@ -4,7 +4,7 @@
     python -I tests/parity/model/block_drafter_reference.py --model-dir <target> --drafter <drafter checkpoint>
         --dflash-repo <clone of github.com/z-lab/dflash> [--dspine-repo <clone of github.com/Tencent/DSpine>]
         [--out tests/fixtures/generated/<model_type>] [--rounds 4] [--accept 2,0,5,1] [--prompts chat_short,...]
-        [--block-size N]
+        [--block-size N] [--image a.png ...]
         [--prompts-file <one user message a line> [--max-tokens 128]]
 
 Target and drafter run in float32 on the CPU, without caches: every round is one forward over the whole sequence.
@@ -24,6 +24,11 @@ after the tokens committed so far:
               before (the anchor for the first). DSpine's scores are logits of the normalized state, so they equal
               unnormalized ones up to a positive factor per sender.
   margins     DFlash only: per draft, the gap between its two best logits over the logit range.
+
+--image adds a case per image for a target with a vision tower (the Qwen3.5 family): the image (<name>.png), a
+question about it, and the target run with the image in every round (its own positions on three axes); the drafter
+reads the target's hidden states of every row, the image's included, at the cache's positions, one a token (vLLM's
+DFlash with a multimodal target).
 
 --block-size cuts the block to N rows (the pending token and N - 1 drafts), as the block_size argument of z-lab's
 dflash_generate does; the checkpoint's own by default.
@@ -128,6 +133,7 @@ def main():
     ap.add_argument("--prompts-file", help="one user message a line, instead of the built-in prompts")
     ap.add_argument("--max-tokens", type=int, default=0, help="end a prompt's rounds after this many tokens (0: never)")
     ap.add_argument("--block-size", type=int, default=0, help="rows of a block (default: the checkpoint's)")
+    ap.add_argument("--image", nargs="*", default=[], help="a case per image (a target with a vision tower)")
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
@@ -172,6 +178,36 @@ def main():
     else:
         prompts = build_prompts(tok)
         names = args.prompts.split(",") if args.prompts else [n for n in prompts if n != "chat_long"]
+    images = {}  # case name -> the target's image inputs
+    if args.image:
+        from PIL import Image
+        from transformers import AutoImageProcessor
+
+        processor = AutoImageProcessor.from_pretrained(args.model_dir)
+        pad = tok.convert_tokens_to_ids("<|image_pad|>")
+        merge = target.config.vision_config.spatial_merge_size
+        for path in args.image:
+            name = os.path.splitext(os.path.basename(path))[0]
+            image = Image.open(path).convert("RGB")
+            image.save(os.path.join(args.out, f"{name}.png"))
+            feats = processor(images=image, return_tensors="pt")
+            count = int(feats["image_grid_thw"].prod()) // (merge * merge)
+            messages = [{"role": "user", "content": [{"type": "image"},
+                                                     {"type": "text", "text": "Describe the image in one line."}]}]
+            text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+            ids = tok(text, add_special_tokens=False)["input_ids"]
+            at = ids.index(pad)
+            prompts[name] = ids[:at] + [pad] * count + ids[at + 1:]
+            names.append(name)
+            images[name] = {"pixel_values": feats["pixel_values"], "image_grid_thw": feats["image_grid_thw"]}
+
+    def run_target(name, sequence):
+        inputs = {"input_ids": torch.tensor([sequence]), "output_hidden_states": True}
+        if name in images:
+            inputs.update(images[name])
+            inputs["mm_token_type_ids"] = (inputs["input_ids"] == pad).long()
+        return target(**inputs)
+
     eos = target.generation_config.eos_token_id
     stops = set(eos if isinstance(eos, list) else [eos]) if args.prompts_file else set()
     emitted = verifies = 0
@@ -179,7 +215,7 @@ def main():
     for name in names:
         committed = list(prompts[name])
         with torch.no_grad():
-            out = target(input_ids=torch.tensor([committed]), output_hidden_states=True)
+            out = run_target(name, committed)
         anchor = int(out.logits[0, -1].argmax())
         features = dflash.extract_context_feature(out.hidden_states, model.target_layer_ids)
         rounds = []
@@ -224,7 +260,7 @@ def main():
                     table.numpy().astype(np.float32).tofile(os.path.join(args.out, file))
                     entry.update({"candidates": cand.tolist(), "scores": file})
                 sequence = committed + [anchor] + drafts
-                out = target(input_ids=torch.tensor([sequence]), output_hidden_states=True)
+                out = run_target(name, sequence)
             posterior = out.logits[0, start:].argmax(-1).tolist()
             accepted = 0
             while accepted < len(drafts) and drafts[accepted] == posterior[accepted]:
@@ -239,7 +275,10 @@ def main():
             verifies += 1
             features = dflash.extract_context_feature(out.hidden_states, model.target_layer_ids)[:, : len(committed)]
             anchor = posterior[accepted]
-        manifest["cases"].append({"name": name, "input_ids": list(prompts[name]), "rounds": rounds})
+        case = {"name": name, "input_ids": list(prompts[name]), "rounds": rounds}
+        if name in images:
+            case["image"] = f"{name}.png"
+        manifest["cases"].append(case)
         if args.prompts_file:
             taken = sum(1 + e["accepted"] for e in rounds)
             print(f"{name}: {taken} tokens in {len(rounds)} rounds, {taken / max(len(rounds), 1):.2f} per round", flush=True)

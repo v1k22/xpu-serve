@@ -61,7 +61,8 @@ def build_prompts(tok):
 
 def load_mtp(model, model_dir):
     """vLLM's Qwen3.5 MTP head from the checkpoint's mtp.* weights, built from the target's own layer classes, as a
-    function (next tokens [T], target hidden [T, H], positions [T]) -> (normed outputs [T, H], last-row logits);
+    function (next tokens [T], target hidden [T, H], positions [T] or [3, T] on three axes, and optionally the
+    tokens' input rows [T, H] in place of their embeddings: an image's) -> (normed outputs [T, H], last-row logits);
     None when the checkpoint has no head."""
     import torch.nn as nn
     from safetensors import safe_open
@@ -93,14 +94,16 @@ def load_mtp(model, model_dir):
     }).float().eval()
     head.load_state_dict(sd, strict=True)
 
-    def forward(tokens, hidden_rows, positions):
-        x = torch.cat([head["pre_fc_norm_embedding"](lm.embed_tokens(tokens)[None]),
-                       head["pre_fc_norm_hidden"](hidden_rows[None])], dim=-1)
+    def forward(tokens, hidden_rows, positions, embeds=None):
+        rows = lm.embed_tokens(tokens) if embeds is None else embeds
+        x = torch.cat([head["pre_fc_norm_embedding"](rows[None]), head["pre_fc_norm_hidden"](hidden_rows[None])],
+                      dim=-1)
         x = head["fc"](x)
         t = tokens.shape[0]
         mask = torch.full((t, t), float("-inf")).triu(1)[None, None]  # causal (eager attention takes no default)
-        pe = lm.rotary_emb(x, positions.view(1, 1, -1).expand(3, 1, -1))
-        x = head["layers"][0](x, position_embeddings=pe, attention_mask=mask, position_ids=positions[None])
+        axes = positions.view(1, 1, -1).expand(3, 1, -1) if positions.dim() == 1 else positions.view(3, 1, -1)
+        pe = lm.rotary_emb(x, axes)
+        x = head["layers"][0](x, position_embeddings=pe, attention_mask=mask, position_ids=axes[0])
         out = head["norm"](x)[0]
         return out, model.lm_head(out[-1:]).float()[0]
 

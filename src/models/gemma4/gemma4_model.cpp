@@ -147,13 +147,15 @@ public:
     std::string_view drafter_weights() const override { return "assistant."; }
     bool drafter_keeps_state() const override { return false; }
 
-    // Every draft of a round runs at the position of the token it starts from, the one after the hidden row's.
-    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden, int64_t start_pos, int,
+    // Every draft of a round runs at the position of the token it starts from, the one after the hidden row's (one
+    // position a token: the cache's). The assistant embeds tokens alone: an image's rows are not its input.
+    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
+                       std::span<const RotaryPosition> positions, std::span<const float* const>, int,
                        TensorMap& inputs) const override {
         const auto n = static_cast<int64_t>(tokens.size());
-        XS_CHECK(static_cast<int64_t>(hidden.size()) == n * cfg_.hidden_size, "gemma4: ", n, " draft tokens need ",
-                 n * cfg_.hidden_size, " hidden values, got ", hidden.size());
-        token_inputs(tokens, start_pos + 1, 0, inputs);
+        XS_CHECK(static_cast<int64_t>(hidden.size()) == n * cfg_.hidden_size && !positions.empty(), "gemma4: ", n,
+                 " draft tokens need ", n * cfg_.hidden_size, " hidden values and positions, got ", hidden.size());
+        token_inputs(tokens, positions[0][0] + 1, 0, inputs);
         inputs["hidden"] = HostTensor::from_vector(DType::F32, {n, cfg_.hidden_size},
                                                    std::vector<float>(hidden.begin(), hidden.end()));
     }
