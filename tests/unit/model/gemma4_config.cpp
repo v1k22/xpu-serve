@@ -105,4 +105,15 @@ TEST_CASE("gemma4 assistant config: every layer reads the target's KV; refusals 
     auto other = a;
     other["model_type"] = "gemma4";
     CHECK_THROWS_WITH_AS(xs::gemma4::parse_assistant_config(other), doctest::Contains("gemma4_assistant"), xs::Error);
+    // Gemma 4 12B's: the same assistant over a gemma4_unified_text model; each kind over its own text model only.
+    auto unified = a;
+    unified["model_type"] = "gemma4_unified_assistant";
+    unified["text_config"]["model_type"] = "gemma4_unified_text";
+    CHECK(xs::gemma4::parse_assistant_config(unified).text.num_layers == 4);
+    unified["text_config"]["model_type"] = "gemma4_text";
+    CHECK_THROWS_WITH_AS(xs::gemma4::parse_assistant_config(unified), doctest::Contains("gemma4_unified_text"),
+                         xs::Error);
+    auto plain = a;
+    plain["text_config"]["model_type"] = "gemma4_unified_text";
+    CHECK_THROWS_WITH_AS(xs::gemma4::parse_assistant_config(plain), doctest::Contains("gemma4_text"), xs::Error);
 }

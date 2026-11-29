@@ -7,6 +7,7 @@
         [--pooling mean|cls] [--normalize] [--max-seq-length N]
     python -I tests/parity/model/make_tiny.py --drafter dflash|dflash2|dspine --target <tiny dir> --dflash-repo <clone
         of github.com/z-lab/dflash> --out <dir>
+    python -I tests/parity/model/make_tiny.py --assistant-for <tiny Gemma 4 dir> --out <dir>
 
 The model keeps the real layer pattern and tensor names (Qwen3.5 MoE: three Gated DeltaNet layers then one full
 attention layer, fused gate_up expert banks, a gated shared expert; an MTP head) at a width a CPU runs in seconds.
@@ -34,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import sys
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -252,6 +254,40 @@ def gemma4_unified(vocab_size, source):
             elif name.endswith("pos_embedding"):
                 p.normal_(0.0, 0.5)
     return model
+
+
+def gemma4_assistant(target_dir, out):
+    """A random Gemma 4 assistant for the tiny target in `target_dir` (gemma4_moe_vl, gemma4_unified, ...): the
+    released assistants' layout (three sliding layers and a full one, all query-only over the target's KV, so its KV
+    heads, head widths, window and RoPE are the target's), a head over the whole vocabulary; Gemma 4 12B's kind
+    (gemma4_unified_assistant) for a gemma4_unified target."""
+    import transformers
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's directory out
+    from hf_reference import patch_assistant_configs
+
+    patch_assistant_configs()
+    target = transformers.AutoConfig.from_pretrained(target_dir)
+    unified = target.model_type == "gemma4_unified"
+    prefix = "Gemma4Unified" if unified else "Gemma4"
+    # The target's text config with the assistant's own sizes: its KV heads and head widths (the full layers' in
+    # per_layer_config, as transformers writes a Gemma 4 config), window, RoPE and vocabulary are the target's.
+    d = target.get_text_config().to_dict()
+    backbone = d["hidden_size"]
+    full = next(iter(d.get("per_layer_config", {}).values()), None)
+    for key in ("model_type", "transformers_version", "architectures", "num_experts", "top_k_experts",
+                "moe_intermediate_size", "enable_moe_block"):
+        d.pop(key, None)
+    d.update(hidden_size=48, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4,
+             layer_types=["sliding_attention"] * 3 + ["full_attention"], num_kv_shared_layers=4,
+             hidden_size_per_layer_input=0, vocab_size_per_layer_input=0, final_logit_softcapping=None,
+             tie_word_embeddings=True, initializer_range=0.05,
+             use_bidirectional_attention="vision" if unified else None, per_layer_config={"3": full} if full else {})
+    config = getattr(transformers, prefix + "TextConfig")(**d)
+    assistant = getattr(transformers, prefix + "AssistantConfig")(
+        text_config=config, backbone_hidden_size=backbone, use_ordered_embeddings=False)
+    model = gemma4_weights(getattr(transformers, prefix + "AssistantForCausalLM")(assistant))
+    model.save_pretrained(out, safe_serialization=True)
 
 
 def gemma4_weights(model):
@@ -858,6 +894,7 @@ def main():
     ap.add_argument("--dflash-repo", help="--drafter: a clone of github.com/z-lab/dflash")
     ap.add_argument("--layer-types", help="--drafter: its layers' kinds, separated by commas (sliding_attention, "
                     "full_attention), instead of the variant's three of one kind")
+    ap.add_argument("--assistant-for", help="a Gemma 4 assistant for this tiny Gemma 4 target, instead of --arch")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--pooling", choices=["mean", "cls"], default="mean", help="bert, nomic_bert: the Pooling mode")
@@ -865,6 +902,9 @@ def main():
     ap.add_argument("--max-seq-length", type=int, help="bert, nomic_bert: the longest input")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
+    if args.assistant_for:
+        gemma4_assistant(args.assistant_for, args.out)
+        return
     if args.drafter:
         if not args.target or not args.dflash_repo:
             ap.error("--drafter needs --target and --dflash-repo")

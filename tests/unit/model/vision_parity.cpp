@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -13,6 +14,7 @@
 #include "chat/chat_template.h"
 #include "engine/engine.h"
 #include "engine/media.h"
+#include "engine/spec/chain_drafter.h"
 #include "image/image.h"
 #include "models/model.h"
 #include "parity_util.h"
@@ -33,6 +35,17 @@ std::filesystem::path fixtures() {
 }
 
 bool enabled() { return xs::test::model_dir().has_value() && std::filesystem::exists(fixtures() / "manifest.json"); }
+
+// The fixtures hold a Gemma 4 assistant's rounds (hf_vision_reference.py --assistant); XS_TEST_DRAFTER_DIR names it.
+bool assistant_enabled() {
+    if (!enabled() || env_or("XS_TEST_DRAFTER_DIR", "").empty()) return false;
+    std::ifstream mf(fixtures() / "manifest.json");
+    const auto manifest = nlohmann::json::parse(mf);
+    for (const auto& c : manifest["cases"]) {
+        if (c.contains("assistant_logits")) return true;
+    }
+    return false;
+}
 
 // PNGs decode exactly as Pillow does; JPEG decoders differ by a level here and there, which the bars allow for.
 bool lossless(const std::string& file) { return file.size() > 4 && file.substr(file.size() - 4) == ".png"; }
@@ -229,4 +242,93 @@ TEST_CASE("image input matches Hugging Face preprocessing, tower, logits and gre
     const xs::GenerateResult again = engine.generate(req, {});
     CHECK(again.stats.cached_tokens == static_cast<int>(k.prompt.size()) - 1);
     CHECK(again.stats.media_encoded == 0);
+}
+
+// A Gemma 4 assistant's first round after each image prompt: it reads the target's KV of the prompt (the image's rows
+// included) and its last hidden state, and drafts from the first greedy token; its logits and the three drafts it
+// chains through spec::ChainDrafter, against transformers' assistant over the target's own run.
+TEST_CASE("a Gemma 4 assistant after an image prompt matches Hugging Face: logits and chained drafts" *
+          doctest::skip(!assistant_enabled())) {
+    std::ifstream mf(fixtures() / "manifest.json");
+    const auto manifest = nlohmann::json::parse(mf);
+    const bool f32 = env_or("XS_PARITY_PRECISION", "f32") == "f32";
+    auto model = xs::load_model(*xs::test::model_dir(), {.speculation = true,
+                                                         .drafter = env_or("XS_TEST_DRAFTER_DIR", ""),
+                                                         .draft_shortlist = 0});
+    const xs::Speculation* spec = model->speculation();
+    REQUIRE(spec != nullptr);
+    REQUIRE(spec->chain() != nullptr);
+    REQUIRE(model->vision() != nullptr);
+    const xs::VisionEncoder& vision = *model->vision();
+    const auto backend = xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"));
+    xs::SessionOptions options = xs::test::parity_options();
+    auto vision_session = backend->compile(vision.programs(), model->weights(), options);
+    options.rewind_tokens = 4;
+    const xs::graph::Graph* programs[] = {&model->graph(), &spec->prefill_graph(), &spec->verify_graph(),
+                                          &spec->draft_graph()};
+    const auto session = backend->compile(programs, model->weights(), options);
+    const int64_t hidden = model->info().hidden_size;
+
+    std::map<std::string, xs::HostTensor> features;  // each image's soft-token rows
+    std::map<std::string, int64_t> soft_tokens;
+    for (const auto& im : manifest["images"]) {
+        const std::vector<char> raw = xs::test::read_bytes(fixtures() / im["file"].get<std::string>());
+        const xs::image::Image img =
+            xs::image::decode(std::span(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()));
+        const xs::MediaInput m = vision.prepare(img);
+        xs::TensorMap out;
+        vision_session->run(m.runs.at(0).program, m.runs.at(0).inputs, out);
+        features.emplace(im["name"].get<std::string>(), out.at("embeddings").clone());
+        soft_tokens.emplace(im["name"].get<std::string>(), m.num_tokens);
+    }
+    for (const auto& c : manifest["cases"]) {
+        if (!c.contains("assistant_logits")) continue;
+        const std::string name = c["name"];
+        CAPTURE(name);
+        const auto prompt = c["input_ids"].get<std::vector<int32_t>>();
+        const auto n = static_cast<int64_t>(prompt.size());
+        std::vector<const float*> rows(prompt.size(), nullptr);
+        size_t item = 0;
+        int64_t row = 0;
+        for (size_t i = 0; i < prompt.size(); ++i) {
+            if (prompt[i] != vision.soft_token()) continue;
+            const std::string image = c["images"][item].get<std::string>();
+            if (row == soft_tokens.at(image)) ++item, row = 0;
+            rows[i] = features.at(c["images"][item].get<std::string>()).data<float>() + (row++) * hidden;
+        }
+        session->reset();
+        xs::TensorMap inputs, outputs;
+        model->prepare_inputs(prompt, 0, rows, inputs);
+        session->run(xs::spec::kPrefill, inputs, outputs);
+        const xs::HostTensor target_hidden = std::move(outputs.at("hidden"));
+        const int32_t first = c["greedy"].at(0).get<int32_t>();
+
+        xs::spec::ChainDrafter drafter(*spec, *session);
+        drafter.add(xs::TensorMap{{"hidden", target_hidden}}, n, xs::spec::Fed{0, prompt, {}, rows, hidden});
+        inputs.clear();
+        drafter.begin(first, inputs);
+        session->run(xs::spec::kDraft, inputs, outputs);
+        const auto& logits = outputs.at("logits");
+        const std::vector<float> ref = read_f32(fixtures() / c["assistant_logits"].get<std::string>());
+        const Compare r = compare(std::span(logits.data<float>(), static_cast<size_t>(logits.numel())), ref);
+        std::vector<int32_t> drafts{drafter.first(outputs, 0)};
+        for (int depth = 1; depth < 3; ++depth) {
+            drafter.chained(depth, inputs);
+            session->run(xs::spec::kDraft, inputs, outputs);
+            drafts.push_back(drafter.next(outputs, 0));
+        }
+        drafter.end();
+        const auto want = c["assistant_drafts"].get<std::vector<int32_t>>();
+        MESSAGE(name, ": ", n, " prompt tokens, assistant logits cosine ", r.cosine, ", max |diff| ", r.max_abs,
+                ", argmax ", r.argmax_ours, " vs ", r.argmax_ref, "; drafts ", drafts[0], " ", drafts[1], " ",
+                drafts[2], " vs ", want[0], " ", want[1], " ", want[2]);
+        CHECK(r.cosine >= (f32 ? 0.9999 : 0.995));
+        // f16 may flip a near tie (DESIGN.md 10.4): the reference must rank our token within 1% of its logit range.
+        const float range = *std::max_element(ref.begin(), ref.end()) - *std::min_element(ref.begin(), ref.end());
+        const bool near_tie = !f32 && ref[static_cast<size_t>(r.argmax_ref)] -
+                                              ref[static_cast<size_t>(r.argmax_ours)] < 0.01f * range;
+        CHECK((r.argmax_ours == r.argmax_ref || near_tie));
+        if (r.argmax_ours == r.argmax_ref) CHECK(drafts[0] == want[0]);
+        if (f32) CHECK(drafts == want);
+    }
 }

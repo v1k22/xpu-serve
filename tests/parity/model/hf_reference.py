@@ -127,11 +127,48 @@ def mtp_case(lm, mtp, ids, first, k=3):
     return logits0.numpy().astype(np.float32), drafts
 
 
-def assistant_case(model, assistant, ids, first, k=3):
+def patch_assistant_configs():
+    """transformers 5.23's Gemma 4 text configs (gemma4_text, gemma4_unified_text) run no assistant: kv_sharing_modes
+    refuses a model whose every layer reads the KV a target stored, which is an assistant's layout, and a target
+    without shared layers (26B-A4B, 31B, 12B) stores none, though the config means its last layer of each kind to
+    ("assistant models read them from the shared_kv_states returned by the target"). Patched: an assistant's layers
+    all reuse, and such a target's last layer of each kind stores (what the engine's assistant reads). Call it before
+    loading the target."""
+    from transformers.models.gemma4 import configuration_gemma4
+    from transformers.models.gemma4_unified import configuration_gemma4_unified
+
+    for cls in (configuration_gemma4.Gemma4TextConfig, configuration_gemma4_unified.Gemma4UnifiedTextConfig):
+        if getattr(cls, "_all_shared_patched", False):
+            continue
+        original = cls.kv_sharing_modes
+
+        def modes(self, original=original):
+            n = self.num_hidden_layers
+            if self.num_kv_shared_layers == n:
+                return ["reuse"] * n
+            out = list(original.fget(self))
+            if self.num_kv_shared_layers == 0:
+                for kind in set(self.layer_types):
+                    out[max(i for i, t in enumerate(self.layer_types) if t == kind)] = "store"
+            return out
+
+        cls.kv_sharing_modes = property(modes)
+        cls._all_shared_patched = True
+
+
+def load_assistant(path):
+    """A Gemma 4 assistant checkpoint in float32 (patch_assistant_configs)."""
+    patch_assistant_configs()
+    return AutoModelForCausalLM.from_pretrained(path, dtype=torch.float32, attn_implementation="eager").eval()
+
+
+def assistant_case(model, assistant, ids, first, k=3, inputs=None):
     """The assistant's first drafting round after the prompt: (the token after the prompt, the target's last hidden
-    state) at the position of that token, reading the target's KV, k drafts chained on its own projected state."""
+    state) at the position of that token, reading the target's KV, k drafts chained on its own projected state.
+    `inputs`: the target's own inputs for the prompt (an image's pixels with its ids), instead of the ids alone."""
     with torch.no_grad():
-        out = model(input_ids=torch.tensor([ids]), output_hidden_states=True, return_shared_kv_states=True)
+        inputs = inputs if inputs is not None else {"input_ids": torch.tensor([ids])}
+        out = model(**inputs, output_hidden_states=True, return_shared_kv_states=True)
         hidden = out.hidden_states[-1][:, -1:]
         kv = out.shared_kv_states
         token = torch.tensor([[first]])
@@ -177,6 +214,8 @@ def main():
     os.makedirs(args.out, exist_ok=True)
 
     tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=False)
+    if args.assistant:
+        patch_assistant_configs()  # before the target, whose layers read it
     auto = AutoModelForImageTextToText if "vision_config" in config else AutoModelForCausalLM  # text-only: tiny models
     model = auto.from_pretrained(args.model_dir, dtype=torch.float32, attn_implementation="eager",
                                  trust_remote_code="auto_map" in config)
@@ -190,8 +229,7 @@ def main():
     mtp = load_mtp(model, args.model_dir)
     assistant = None
     if args.assistant:
-        assistant = AutoModelForCausalLM.from_pretrained(args.assistant, dtype=torch.float32,
-                                                         attn_implementation="eager").eval()
+        assistant = load_assistant(args.assistant)
     manifest = {"model_dir": os.path.abspath(args.model_dir), "model_type": model_type, "dtype": "float32", "cases": []}
     for name, ids in build_prompts(tok).items():
         input_ids = torch.tensor([ids])

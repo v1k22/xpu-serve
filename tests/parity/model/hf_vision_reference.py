@@ -26,6 +26,7 @@ import json
 import math
 import os
 import shutil
+import sys
 
 import numpy as np
 import torch
@@ -96,11 +97,17 @@ def main():
     ap.add_argument("--gen", type=int, default=32)
     ap.add_argument("--image", action="append", default=[], help="extra image file (JPEG/PNG), described in one case")
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
+    ap.add_argument("--assistant", help="Gemma 4: an assistant checkpoint; each case gets its first drafting round")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     os.makedirs(args.out, exist_ok=True)
 
     processor = AutoProcessor.from_pretrained(args.model_dir)
+    if args.assistant:  # before the target, whose layers read it
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's directory out
+        from hf_reference import patch_assistant_configs
+
+        patch_assistant_configs()
     model = AutoModelForImageTextToText.from_pretrained(args.model_dir, dtype=torch.float32, attn_implementation="eager")
     model.eval()
     inkling = model.config.model_type.startswith("inkling2")
@@ -109,6 +116,12 @@ def main():
         model.model.language_model.embed_tokens.embed_scale.fill_(bf16(math.sqrt(hidden)))
     eos = model.generation_config.eos_token_id
     eos = eos if isinstance(eos, list) else [eos]
+    assistant = None
+    if args.assistant:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's directory out
+        from hf_reference import assistant_case, load_assistant
+
+        assistant = load_assistant(args.assistant)
 
     files, pil = {}, {}
     for name, img in synthetic_images().items():
@@ -177,6 +190,11 @@ def main():
             "last_logits": f"{case}.last_logits.bin", "greedy": greedy,
             "greedy_text": processor.tokenizer.decode(greedy),
         })
+        if assistant is not None and greedy:
+            draft_logits, drafts = assistant_case(model, assistant, ids, greedy[0], inputs=dict(inputs))
+            draft_logits.tofile(os.path.join(args.out, f"{case}.assistant_logits.bin"))
+            manifest["cases"][-1].update({"assistant_logits": f"{case}.assistant_logits.bin",
+                                          "assistant_drafts": drafts})
         print(f"{case}: {len(ids)} prompt tokens -> {processor.tokenizer.decode(greedy)!r}", flush=True)
 
     with open(os.path.join(args.out, "manifest.json"), "w") as f:

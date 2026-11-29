@@ -427,11 +427,13 @@ the GPU; with the image's tokens causal instead, 0.88 to 0.985.
 ### Gemma 4 31B
 
 `google/gemma-4-31B-it` (`gemma4`: 26B-A4B's layers without the experts, 60 of them). Text and images: 26B-A4B's
-standardizing vision tower, an image's tokens both ways in the sliding layers. No audio.
+standardizing vision tower, an image's tokens both ways in the sliding layers. No audio. Drafter:
+`google/gemma-4-31B-it-assistant`.
 
 ```bash
 xpu-serve convert -hf google/gemma-4-31B-it --out ~/models/gemma-4-31B-it-q4 --quant q4
-xpu-serve serve ~/models/gemma-4-31B-it-q4 --device GPU --kv-dtype i8 --ctx 32768
+xpu-serve serve ~/models/gemma-4-31B-it-q4 --device GPU --kv-dtype i8 --ctx 32768 \
+    --spec mtp --spec-k 2 -hfd google/gemma-4-31B-it-assistant
 ```
 
 - Its 50 sliding layers keep their 1,024-token window alone (`--sliding-kv window`, the default): the cache grows by
@@ -452,10 +454,12 @@ a side and a projection; audio is cut into 40 ms frames of 640 samples at 16 kHz
 projection. An image's tokens attend to each other both ways in every layer, past the sliding window
 (transformers' masks for this model), and the engine prefills an image in one step. Its generation config rules out
 the end-of-image and end-of-audio tokens (`suppress_tokens`), which the model's logits set to -inf, as vLLM does.
+Drafter: `google/gemma-4-12b-it-assistant` (`gemma4_unified_assistant`).
 
 ```bash
 xpu-serve convert -hf google/gemma-4-12b-it --out ~/models/gemma-4-12b-it-q8 --quant q8
-xpu-serve serve ~/models/gemma-4-12b-it-q8 --device GPU --kv-dtype i8
+xpu-serve serve ~/models/gemma-4-12b-it-q8 --device GPU --kv-dtype i8 \
+    --spec mtp --spec-k 2 -hfd google/gemma-4-12b-it-assistant
 ```
 
 - The original's bf16 weights (23.9 GB) do not fit a 24 GB card; the q8 pack is 12.3 GB, the q4 pack 8.0 GB.
@@ -467,6 +471,10 @@ Measured on the Arc Pro B60 (decode of 128 tokens after a 4,096-token prompt, `-
 |---|---|---|
 | q8 pack | 27.0 tok/s | 1,670 tok/s |
 | q4 pack | 36.8 tok/s | 1,700 tok/s |
+
+With its assistant (k = 2), describing eight photos in 256 tokens: the q8 pack 28 → 53 to 60 tok/s, 2.50 tokens a
+round (2.71 over a 6,741-token text prompt). Its drafts after four image prompts are transformers' (q8 pack at f16
+against the original in fp32: the assistant's logits at cosine 0.9994 to 0.99996, the three chained drafts equal).
 
 Against Hugging Face fp32 on the CPU, at f16:
 
@@ -1226,6 +1234,9 @@ Measured on the Arc Pro B60 (UD-Q4_K_M, 17.1 GB of weights and 1.1 GB of tower):
 0.9967 to 0.99999; four image prompts at 0.9990 to 0.9997, the tower's soft tokens at 0.99976 or more, the greedy
 answer equal on three of four.
 
+With its assistant (`--spec mtp --spec-k 2 -hfd google/gemma-4-26B-A4B-it-assistant`), describing eight photos in
+256 tokens: 63 to 66 → 84 to 102 tok/s, 2.47 tokens a round (2.63 over a 6,741-token text prompt).
+
 ### Gemma 4 31B GGUF
 
 [unsloth/gemma-4-31B-it-GGUF](https://huggingface.co/unsloth/gemma-4-31B-it-GGUF): a dense `gemma4` file, its
@@ -1250,6 +1261,15 @@ xpu-serve serve -hf unsloth/gemma-4-31B-it-GGUF:Q4_K_M --device GPU --kv-dtype i
 Against Hugging Face fp32 of the original: Q4_K_M at logit cosine 0.947 to 0.9994 on six text prompts and 0.987 to
 0.992 on four image prompts, the greedy answer equal on all four; Q5_K_M at 0.990 to 0.9998 on the text prompts.
 
+With its assistant, from the repository's drafter file (`MTP/mtp-gemma-4-31B-it-Q8_0.gguf`, which `-hfd` imports), k =
+2: 16.4 → 29 to 36 tok/s over eight photos, 2.48 tokens a round (2.77 over a 6,741-token text prompt). Q4_K_M with the
+tower and the assistant leaves room for 49,152 tokens with `--kv-dtype i8`.
+
+```bash
+xpu-serve serve -hf unsloth/gemma-4-31B-it-GGUF:Q4_K_M --device GPU --kv-dtype i8 --ctx 40960 \
+    --spec mtp --spec-k 2 -hfd unsloth/gemma-4-31B-it-GGUF
+```
+
 ### Gemma 4 12B GGUF
 
 [unsloth/gemma-4-12b-it-GGUF](https://huggingface.co/unsloth/gemma-4-12b-it-GGUF): the text model as a `gemma4`
@@ -1267,7 +1287,8 @@ xpu-serve serve -hf unsloth/gemma-4-12b-it-GGUF:Q4_K_M --device GPU --kv-dtype i
 | Q4_K_M | 35.1 tok/s | 1,690 tok/s | 0.977 to 0.9995 | 0.989 to 0.995, greedy equal on three of four |
 
 With Q4_K_M and its projector the server described a test picture as "a red circle on the left and a blue square on
-the right".
+the right". With the repository's drafter file (`-hfd unsloth/gemma-4-12b-it-GGUF`, its Q8_0 `MTP/` file), k = 2:
+Q4_K_M 37 → 70 to 81 tok/s over eight photos, 2.55 tokens a round.
 
 ### Qwen3.8-27B GGUF
 
@@ -1598,14 +1619,24 @@ xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q4_0 --device GPU --spec mtp --spec
 
 ### Gemma 4 assistants
 
-`google/gemma-4-E2B-it-assistant`, `google/gemma-4-E4B-it-assistant`, `google/gemma-4-26B-A4B-it-assistant`: each
-drafts for its own model, from its checkpoint as it is.
+`google/gemma-4-E2B-it-assistant`, `google/gemma-4-E4B-it-assistant`, `google/gemma-4-26B-A4B-it-assistant`,
+`google/gemma-4-31B-it-assistant`, `google/gemma-4-12b-it-assistant` (`gemma4_unified_assistant`): each drafts for
+its own model, from its checkpoint as it is, or from the `MTP/mtp-*.gguf` file of the model's Unsloth repository.
+An assistant drafts from the last token and the target's state before it, reading the target's KV: an image in the
+prompt reaches it that way, and the photos draft as well as text does (2.5 tokens a round at k = 2 for 26B-A4B,
+31B and 12B). Its sliding layers read the target's last sliding_window + 1 keys, as transformers masks them.
 
 ```bash
 xpu-serve run -hf google/gemma-4-E2B-it --device GPU --spec mtp --spec-k 1 -hfd google/gemma-4-E2B-it-assistant
 ```
 
-`--spec-k`: 1 for E2B, 2 for E4B and 26B-A4B ([the table above](#speculative-decoding)).
+`--spec-k`: 1 for E2B, 2 for E4B, 26B-A4B, 31B and 12B ([the table above](#speculative-decoding)).
+
+Greedy output with an assistant is the plain output token for token at f32 with an f32 cache (26B-A4B and 12B, ten
+prompts of up to 6,741 tokens). At f16, and with an i8 cache, a verify's rows and a decode step round differently,
+and an i8 key rounded to the other side of a step moves later log-probabilities further: where an output departed
+from the plain one, the two tokens were within 0.11 of each other's log-probability in the plain run in seven cases
+of eight, and 0.47 in one (a 6,741-token prompt with an i8 cache).
 
 ### DFlash 2 and DSpine drafters for Qwen3.8-27B
 

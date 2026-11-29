@@ -169,8 +169,17 @@ Config parse_config(const nlohmann::json& config_json) {
 AssistantConfig parse_assistant_config(const nlohmann::json& config_json) {
     const std::string where = "assistant config.json";
     const std::string type = cfg::get_string(config_json, "model_type", where);
-    if (type != "gemma4_assistant") fail(where, ": model_type '", type, "' is not a Gemma 4 assistant (gemma4_assistant)");
+    // Gemma 4 12B's (gemma4_unified_assistant) is the same assistant over a gemma4_unified_text model, whose layers
+    // are gemma4_text's.
+    if (type != "gemma4_assistant" && type != "gemma4_unified_assistant") {
+        fail(where, ": model_type '", type, "' is not a Gemma 4 assistant (gemma4_assistant, ",
+             "gemma4_unified_assistant)");
+    }
     if (!config_json.contains("text_config")) fail(where, ": missing text_config");
+    const std::string text_type = config_json.at("text_config").value("model_type", std::string());
+    const std::string want = type == "gemma4_assistant" ? "gemma4_text" : "gemma4_unified_text";
+    XS_CHECK(text_type.empty() || text_type == want, where, ": a ", type, " over a text model '", text_type,
+             "' (", want, " expected)");
     AssistantConfig a;
     a.text = parse_text(config_json, config_json.at("text_config"), where + " text_config", true);
     a.backbone_hidden_size = cfg::get_int(config_json, "backbone_hidden_size", where);

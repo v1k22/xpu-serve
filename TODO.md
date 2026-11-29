@@ -320,8 +320,10 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] Qwen3.5 with images and speculative decoding: the MTP head reads the target's inputs (each pair at its row's
       position on three axes, an image's token as its row), images beside a block drafter (its context at the cache's
       positions, vLLM's way); DSpine's `DSpineDraftModel` releases (docs/decisions/0038)
-- [ ] Gemma 4's assistant at an image's rows: it embeds the soft token as a token; measure whether the rows help, as
-      0038 did for the MTP head
+- [x] Gemma 4 assistants over image prompts, and those of 31B and 12B (`gemma4_unified_assistant`), from their
+      checkpoints and GGUF files: an assistant drafts from the last pair alone (a generated token, never an image's),
+      reading the target's KV, so an image reaches it through that KV and the target's hidden state, as in vLLM; its
+      sliding layers read the last sliding_window + 1 of the target's keys, as transformers masks them
 - [x] SenseNova Loop (`sensenova_loop`): the Qwen3.5 decoder with layers run in a loop (each run with state slots of its
       own) and manifold-constrained hyper-connections (graph ops MhcRoute and StreamMix; routers kept unquantized by
       `convert`); parity with the checkpoint's own code on a tiny checkpoint (cpu-ref and SYCL exact) and on

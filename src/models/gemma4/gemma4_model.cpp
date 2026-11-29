@@ -56,6 +56,7 @@ struct Decoder {
     std::string prefix;
     Value freq_sliding;
     Value freq_full;
+    bool assistant = false;  // the assistant's layers, over the target's KV
 };
 
 // The step graph of a Gemma 4 checkpoint and, with an assistant (LoadOptions::drafter), the programs of speculative
@@ -363,6 +364,13 @@ private:
         log::debug("gemma4: graph has ", g.nodes().size(), " nodes, ", g.kv_slots().size(), " kv slots");
     }
 
+    // A sliding layer's window: its config's, or for the assistant's layers over the target's KV one key more, as
+    // transformers' Gemma4AssistantForCausalLM masks them (its flipped bidirectional window over the target's keys
+    // sees the last sliding_window + 1 of them).
+    static int64_t assistant_window(const Config& c, bool assistant) {
+        return assistant ? c.sliding_window + 1 : c.sliding_window;
+    }
+
     // The last layer of `kind` that computes its own KV: what a KV-shared layer of that kind, or the assistant, reads.
     int64_t kv_layer(AttnKind kind) const {
         for (int64_t i = cfg_.num_layers - cfg_.num_kv_shared_layers - 1; i >= 0; --i) {
@@ -383,12 +391,15 @@ private:
         std::pair<Value, Value> target_kv[2];
         for (const AttnKind kind : {AttnKind::Sliding, AttnKind::Full}) {
             const int64_t src = kv_layer(kind);
+            // the keys the assistant reads of the slot: its own window of them (the program sharing the slot keeps
+            // the widest one any of them reads)
             const int slot = g.add_kv_slot(cfg_.layer_kv_heads(src), cfg_.layer_head_dim(src),
-                                           kind == AttnKind::Sliding ? cfg_.sliding_window : 0,
+                                           kind == AttnKind::Sliding ? assistant_window(a.text, true) : 0,
                                            "layers." + std::to_string(src));
             target_kv[static_cast<int>(kind)] = g.kv_read(slot);
         }
-        const Decoder d = decoder(g, a.text, "assistant.model.");
+        Decoder d = decoder(g, a.text, "assistant.model.");
+        d.assistant = true;
         for (int64_t i = 0; i < a.text.num_layers; ++i) {
             const auto kind = static_cast<int>(a.text.layer_kinds[static_cast<size_t>(i)]);
             x = decoder_layer(g, d, i, x, pos, Value{}, &target_kv[kind]).h;
@@ -448,7 +459,7 @@ private:
         spec.kv_heads = c.layer_kv_heads(i);
         spec.head_dim = c.layer_head_dim(i);
         spec.attrs.scale = 1.0f;  // q_norm / k_norm carry the scale
-        spec.attrs.sliding_window = kind == AttnKind::Sliding ? c.sliding_window : 0;
+        spec.attrs.sliding_window = kind == AttnKind::Sliding ? assistant_window(c, d.assistant) : 0;
         spec.kv_window = spec.attrs.sliding_window;
         spec.kv_label = "layers." + std::to_string(i);
         if (kind == AttnKind::Sliding || c.bidirectional_whole) spec.reach = reach;

@@ -67,5 +67,6 @@ reference's (z-lab's and DSpine's own code) on cpu-ref and the GPU; with the tar
 - Images and `--spec dflash|dspine` work together for the Qwen3.5 family; SenseNova Loop still loads no tower.
 - `Model::prepare_positioned_inputs` takes the cache position of the first token; a model reading only rotary
   positions ignores it.
-- Gemma 4's assistant still embeds an image's soft token as the token (it reads the target's KV, not its inputs);
-  whether its rows would help is measured the same way when it matters.
+- Gemma 4's assistant takes no image rows and needs none: it drafts from the last pair alone, a generated token and
+  the target's hidden state of the token before, and reads the image through the target's KV (vLLM's Gemma 4 MTP
+  embeds token ids alone too).
