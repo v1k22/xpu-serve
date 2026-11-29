@@ -29,6 +29,11 @@ Image decode(std::span<const uint8_t> encoded);
 // a = -0.5 stretched by the scale when shrinking, int16 fixed-point weights, uint8 rounding after each pass.
 Image resize_bicubic(const Image& src, int64_t width, int64_t height);
 
+// The image's values as float32 in [0, 1] (u8 / 255), resized bilinearly as torch.nn.functional.interpolate(
+// mode="bilinear", align_corners=False, antialias=False) resizes that float tensor on the CPU: half-pixel centres, a
+// source index below 0 clamped to 0, no antialiasing when shrinking. Interleaved RGB, height x width x 3.
+std::vector<float> resize_bilinear_unit(const Image& src, int64_t width, int64_t height);
+
 // 64-bit content hash of the size and pixels. Two images with the same hash are treated as the same image.
 uint64_t content_hash(const Image& img);
 

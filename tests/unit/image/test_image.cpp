@@ -1,9 +1,13 @@
 // Image decoding, the torchvision-exact bicubic resize and content hashing.
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -103,6 +107,59 @@ TEST_SUITE("image") {
             for (size_t i = 0; i < expected.size(); ++i)
                 mismatches += out.rgb[i] != expected[i];
             CHECK(mismatches == 0);
+        }
+    }
+
+    // torch.nn.functional.interpolate(u8 / 255, mode="bilinear", align_corners=False) of the image below, HWC.
+    TEST_CASE("resize_bilinear_unit matches torch's bilinear interpolate of u8 / 255") {
+        const auto pattern = [](int64_t w, int64_t h) {
+            image::Image img;
+            img.width = w;
+            img.height = h;
+            for (int64_t y = 0; y < h; ++y)
+                for (int64_t x = 0; x < w; ++x)
+                    for (int64_t c = 0; c < 3; ++c)
+                        img.rgb.push_back(static_cast<uint8_t>((y * 37 + x * 11 + c * 71 + (x * y) % 13) % 256));
+            return img;
+        };
+        const auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+            REQUIRE(a.size() == b.size());
+            float d = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i)
+                d = std::max(d, std::abs(a[i] - b[i]));
+            return d;
+        };
+        const std::vector<float> shrink = {
+            0.102450982f, 0.380882353f,  0.659313738f, 0.159640521f, 0.438071877f, 0.716503263f,
+            0.21683006f,  0.495261431f,  0.773692787f, 0.274019599f, 0.552451015f, 0.83088237f,
+            0.442156851f, 0.720588267f,  0.873529434f, 0.510784328f, 0.789215684f, 0.0637254938f,
+            0.579411745f, 0.857843161f,  0.132352948f, 0.648039222f, 0.926470578f, 0.200980395f,
+            0.781862676f, 0.0563725047f, 0.334803879f, 0.736437976f, 0.136437863f, 0.414869249f,
+            0.575490475f, 0.184640482f,  0.463071853f, 0.636438191f, 0.245588198f, 0.524019599f};
+        CHECK(max_diff(image::resize_bilinear_unit(pattern(5, 7), 4, 3), shrink) <= 1e-7f);
+        const std::vector<float> grow = {
+            0.0f,         0.278431386f,  0.556862772f,  0.010784314f, 0.289215684f,  0.567647099f,  0.032352943f,
+            0.31078434f,  0.589215696f,  0.0431372561f, 0.321568638f, 0.600000024f,  0.0580392219f, 0.336470604f,
+            0.61490202f,  0.0692156926f, 0.347647071f,  0.626078486f, 0.0915686339f, 0.370000005f,  0.64843142f,
+            0.102745101f, 0.381176472f,  0.659607887f,  0.145098045f, 0.423529416f,  0.701960802f,  0.156862751f,
+            0.435294122f, 0.713725507f,  0.180392161f,  0.458823532f, 0.737254918f,  0.192156866f,  0.470588237f,
+            0.749019623f, 0.232156888f,  0.510588288f,  0.789019644f, 0.244509846f,  0.522941232f,  0.801372588f,
+            0.269215703f, 0.547647059f,  0.826078475f,  0.281568646f, 0.560000062f,  0.838431418f,  0.290196091f,
+            0.568627477f, 0.847058833f,  0.302941173f,  0.581372559f, 0.859803915f,  0.328431368f,  0.606862783f,
+            0.885294139f, 0.34117648f,   0.619607866f,  0.898039222f};
+        CHECK(max_diff(image::resize_bilinear_unit(pattern(2, 3), 4, 5), grow) <= 1e-7f);
+        // LeRobot's LIBERO cameras (360 x 360) to pi0.5's 224 x 224.
+        const std::vector<float> big = image::resize_bilinear_unit(pattern(360, 360), 224, 224);
+        double sum = 0.0;
+        for (const float v : big)
+            sum += v;
+        CHECK(sum == doctest::Approx(75255.3916).epsilon(1e-9));
+        for (const auto& [i, want] : std::vector<std::pair<size_t, float>>{{0, 0.0575042479f},
+                                                                           {1, 0.335935622f},
+                                                                           {1000, 0.16672267f},
+                                                                           {50000, 0.0740220994f},
+                                                                           {150527, 0.846512318f}}) {
+            CHECK(std::abs(big[i] - want) <= 1e-7f);
         }
     }
 

@@ -128,6 +128,22 @@ TEST_SUITE("policy api") {
         const json err = post(c, png, 400);
         CHECK(err["error"]["param"] == "cameras.cam_b");
         CHECK(err["error"]["message"].get<std::string>().find("1x1") != std::string::npos);
+        CHECK(spec["any_camera_size"] == false);
+    }
+
+    TEST_CASE("a policy that resizes takes a camera at any size") {
+        xs::PolicySpec spec = fake_spec();
+        spec.any_camera_size = true;
+        xs::PolicyService service(spec, fake_act, [] {});
+        RunningPolicyServer server(service);
+        auto c = server.client();
+        const auto info = c.Get("/v1/policy/info");
+        REQUIRE(info);
+        CHECK(json::parse(info->body)["any_camera_size"] == true);
+        json png = act_body();
+        png["cameras"]["cam_b"] = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4"
+                                  "z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+        CHECK(post(c, png, 200)["actions"].size() == 4);
     }
 
     TEST_CASE("requests fail by name") {

@@ -139,4 +139,55 @@ Image resize_bicubic(const Image& src, int64_t width, int64_t height) {
     return height == src.height ? wide : vertical(wide, height);
 }
 
+namespace {
+
+// One axis of torch's linear interpolation (UpSampleKernel.cpp HelperInterpLinear::compute_indices_weights_linear),
+// in float as torch computes it for a float tensor: the two source indices and their weights per output position.
+struct LinearAxis {
+    std::vector<int64_t> i0, i1;
+    std::vector<float> w0, w1;
+};
+
+LinearAxis linear_axis(int64_t in_size, int64_t out_size) {
+    LinearAxis a;
+    const float scale = static_cast<float>(in_size) / static_cast<float>(out_size);
+    for (int64_t i = 0; i < out_size; ++i) {
+        float real = scale * (static_cast<float>(i) + 0.5f) - 0.5f;
+        if (real < 0.0f) real = 0.0f;
+        const int64_t index = std::min(static_cast<int64_t>(std::floor(real)), in_size - 1);
+        const float lambda = std::min(std::max(real - static_cast<float>(index), 0.0f), 1.0f);
+        a.i0.push_back(index);
+        a.i1.push_back(index + (index < in_size - 1 ? 1 : 0));
+        a.w0.push_back(1.0f - lambda);
+        a.w1.push_back(lambda);
+    }
+    return a;
+}
+
+}  // namespace
+
+std::vector<float> resize_bilinear_unit(const Image& src, int64_t width, int64_t height) {
+    XS_CHECK(src.width > 0 && src.height > 0 && width > 0 && height > 0, "image: resize of ", src.width, "x",
+             src.height, " to ", width, "x", height);
+    const LinearAxis ax = linear_axis(src.width, width);
+    const LinearAxis ay = linear_axis(src.height, height);
+    const auto unit = [&](int64_t y, int64_t x, int ch) { return static_cast<float>(src.at(y, x, ch)) / 255.0f; };
+    std::vector<float> out(static_cast<size_t>(width * height * 3));
+    for (int64_t y = 0; y < height; ++y) {
+        const size_t yi = static_cast<size_t>(y);
+        for (int64_t x = 0; x < width; ++x) {
+            const size_t xi = static_cast<size_t>(x);
+            for (int ch = 0; ch < 3; ++ch) {
+                // Rows first, then the columns of each, as torch's Interpolate<2> nests them.
+                const float t0 =
+                    unit(ay.i0[yi], ax.i0[xi], ch) * ax.w0[xi] + unit(ay.i0[yi], ax.i1[xi], ch) * ax.w1[xi];
+                const float t1 =
+                    unit(ay.i1[yi], ax.i0[xi], ch) * ax.w0[xi] + unit(ay.i1[yi], ax.i1[xi], ch) * ax.w1[xi];
+                out[static_cast<size_t>((y * width + x) * 3 + ch)] = t0 * ay.w0[yi] + t1 * ay.w1[yi];
+            }
+        }
+    }
+    return out;
+}
+
 }  // namespace xs::image

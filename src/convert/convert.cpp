@@ -287,7 +287,8 @@ void copy_side_files(const fs::path& from, const fs::path& to) {
     for (const auto& e : fs::directory_iterator(from)) {
         const std::string name = e.path().filename().string();
         if (!e.is_regular_file() || name.empty() || name[0] == '.') continue;
-        if (e.path().extension() == ".safetensors" || name == "model.safetensors.index.json" || name == kPackManifest) {
+        const bool weights = e.path().extension() == ".safetensors" && !is_processor_state_file(e.path());
+        if (weights || name == "model.safetensors.index.json" || name == kPackManifest) {
             continue;
         }
         fs::copy_file(e.path(), to / name, fs::copy_options::overwrite_existing);

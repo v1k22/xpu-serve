@@ -25,7 +25,7 @@ std::vector<uint8_t> decode_base64_field(std::string_view text, const std::strin
     return std::move(*bytes);
 }
 
-image::Image parse_image(const json& v, const CameraSpec& cam, const std::string& param) {
+image::Image parse_image(const json& v, const CameraSpec& cam, bool any_size, const std::string& param) {
     image::Image img;
     if (v.is_string()) {
         const std::vector<uint8_t> bytes = decode_base64_field(v.get<std::string>(), param);
@@ -51,7 +51,7 @@ image::Image parse_image(const json& v, const CameraSpec& cam, const std::string
     } else {
         throw InvalidRequest(str_cat("'", param, "' must be a base64 PNG / JPEG or {width, height, data}"), param);
     }
-    if (img.width != cam.width || img.height != cam.height) {
+    if (!any_size && (img.width != cam.width || img.height != cam.height)) {
         throw InvalidRequest(str_cat("'", param, "' is ", img.width, "x", img.height, "; the policy reads ", cam.width,
                                      "x", cam.height),
                              param);
@@ -81,7 +81,10 @@ PolicyRequest parse_policy_request(const json& body, const PolicySpec& spec) {
     std::set<std::string> known;
     for (const CameraSpec& cam : spec.cameras) {  // in the order the network reads them
         known.insert(cam.name);
-        if (cams.contains(cam.name)) r.obs.cameras.emplace_back(cam.name, parse_image(cams[cam.name], cam, "cameras." + cam.name));
+        if (cams.contains(cam.name)) {
+            r.obs.cameras.emplace_back(cam.name,
+                                       parse_image(cams[cam.name], cam, spec.any_camera_size, "cameras." + cam.name));
+        }
     }
     for (const auto& [name, v] : cams.items()) {
         if (!known.count(name)) {
@@ -141,7 +144,7 @@ json policy_info_json(const PolicySpec& spec) {
     for (const CameraSpec& c : spec.cameras) cams.push_back({{"name", c.name}, {"width", c.width}, {"height", c.height}});
     return {{"id", spec.id},        {"arch", spec.arch},         {"cameras", cams},
             {"state_dim", spec.state_dim}, {"action_dim", spec.action_dim}, {"horizon", spec.horizon},
-            {"noise_dim", spec.noise_dim}, {"steps", spec.denoise_steps}};
+            {"noise_dim", spec.noise_dim}, {"steps", spec.denoise_steps}, {"any_camera_size", spec.any_camera_size}};
 }
 
 json policy_act_json(const PolicyCall& call, const ActOptions& options) {

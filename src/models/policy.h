@@ -38,6 +38,9 @@ struct PolicySpec {
     int64_t horizon = 0;              // steps per chunk
     int64_t noise_dim = 0;            // width of the network's action space (the noise is [horizon, noise_dim])
     int denoise_steps = 0;            // the checkpoint's default number of flow steps
+    // A camera's image may come at any size: the policy resizes it as its reference does. Otherwise it must come at
+    // its camera's size.
+    bool any_camera_size = false;
 };
 
 // One request. Any non-empty subset of the cameras may be present; the program for that subset runs (a missing

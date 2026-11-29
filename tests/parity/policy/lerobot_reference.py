@@ -2,17 +2,20 @@
 """Reference outputs for robot policies from LeRobot (test-only; needs lerobot installed, Python >= 3.12).
 
     python -I tests/parity/policy/lerobot_reference.py --policy-dir <lerobot checkpoint> --tokenizer <dir with
-        tokenizer.json> [--out tests/fixtures/generated/<type>]
+        tokenizer.json and tokenizer_config.json> [--out tests/fixtures/generated/<type>]
 
-Runs the policy in float32 on the CPU, once per camera set (all cameras, then the first camera alone: LeRobot pads
-the missing cameras with masked images), with fixed images, state, instruction and noise, and writes per case:
-  * the inputs: images (uint8 HWC), state (f32, already normalized), instruction, noise (f32 [horizon, max dim]),
-  * the prompt token ids (BOS included, unpadded),
-  * each present camera's image features after the projector (f32 [tokens, width]),
-  * the velocity of the first denoising step and the final actions (f32 [horizon, max action dim]).
+Runs the policy in float32 on the CPU through LeRobot's own pipeline, as lerobot-eval does: the checkpoint's
+preprocessor (normalization of the state, the state's bins in the prompt, the tokenizer), predict_action_chunk (which
+resizes the cameras to the network's square) and the postprocessor (unnormalization of the actions). It feeds raw
+inputs: images (uint8 HWC, as [0, 1] floats), the robot state in its own units, an instruction and fixed noise. Cases:
+  * all_cameras: every camera at the size config.json declares,
+  * one_camera:  the first camera alone (LeRobot pads the missing ones with masked images),
+  * resized:     the first camera at 360 x 360 and the second at 320 x 240 (resize with padding), the rest as declared.
+Per case it writes the images, the prompt token ids (BOS included, unpadded), the velocity of the first denoising
+step (in the network's units) and the final actions [horizon, action dim] in the robot's units.
 
-LeRobot's tokenizer step loads the PaliGemma tokenizer by name; --tokenizer points it at a local tokenizer.json of the
-same SentencePiece model instead (the Hugging Face repository is gated).
+LeRobot's tokenizer step loads the PaliGemma tokenizer by name; --tokenizer points it at a local copy of the same
+tokenizer instead (the Hugging Face repository is gated).
 """
 
 import argparse
@@ -23,13 +26,30 @@ import numpy as np
 import torch
 
 
-def synthetic_image(seed, size):
+def synthetic_image(seed, height, width):
     """Smooth gradients plus seeded noise: structured enough that SigLIP features are not degenerate."""
     rng = np.random.default_rng(seed)
-    y, x = np.mgrid[0:size, 0:size].astype(np.float32) / size
+    y, x = np.mgrid[0:height, 0:width].astype(np.float32)
+    y, x = y / height, x / width
     base = np.stack([np.sin(6.28 * (x + seed * 0.1)), np.cos(6.28 * y * (1 + seed)), x * y], axis=-1)
-    img = (base * 0.5 + 0.5) * 200 + rng.integers(0, 55, size=(size, size, 3))
+    img = (base * 0.5 + 0.5) * 200 + rng.integers(0, 55, size=(height, width, 3))
     return np.clip(img, 0, 255).astype(np.uint8)
+
+
+def state_range(policy_dir, dim):
+    """The state's 1st and 99th percentiles from the preprocessor's statistics, or [-1, 1] without them."""
+    path = os.path.join(policy_dir, "policy_preprocessor.json")
+    if os.path.exists(path):
+        from safetensors.numpy import load_file
+
+        with open(path) as f:
+            steps = json.load(f)["steps"]
+        for step in steps:
+            if step.get("registry_name") == "normalizer_processor" and step.get("state_file"):
+                stats = load_file(os.path.join(policy_dir, step["state_file"]))
+                if "observation.state.q01" in stats:
+                    return stats["observation.state.q01"], stats["observation.state.q99"]
+    return -np.ones(dim, np.float32), np.ones(dim, np.float32)
 
 
 def main():
@@ -40,9 +60,9 @@ def main():
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.policies.factory import make_pre_post_processors
     from lerobot.policies.pi05.modeling_pi05 import PI05Policy
-    from lerobot.policies.pi05.processor_pi05 import Pi05PrepareStateTokenizerProcessorStep
-    from lerobot.processor import TokenizerProcessorStep
     from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 
     with open(os.path.join(args.policy_dir, "config.json")) as f:
@@ -51,76 +71,74 @@ def main():
     args.out = args.out or os.path.join("tests", "fixtures", "generated", policy_type)
     os.makedirs(args.out, exist_ok=True)
 
-    policy = PI05Policy.from_pretrained(args.policy_dir)
+    policy_config = PreTrainedConfig.from_pretrained(args.policy_dir)
+    policy_config.device = "cpu"
+    policy_config.dtype = torch.float32  # a checkpoint trained in bfloat16 says so; the reference runs in float32
+    policy_config.compile_model = False  # eager: torch.compile's CPU kernels are not the reference
+    policy = PI05Policy.from_pretrained(args.policy_dir, config=policy_config)
     policy.eval()
     cfg = policy.config
+    pre, post = make_pre_post_processors(
+        cfg, pretrained_path=args.policy_dir,
+        preprocessor_overrides={"device_processor": {"device": "cpu"},
+                                "tokenizer_processor": {"tokenizer_name": args.tokenizer}},
+        postprocessor_overrides={"device_processor": {"device": "cpu"}})
     cameras = list(cfg.image_features)
-    size = cfg.image_resolution[0]
+    sizes = {cam: tuple(cfg.image_features[cam].shape[1:]) for cam in cameras}  # (H, W)
 
-    # Record what the network sees: image features and the velocity of every denoising step.
-    record = {"features": [], "velocities": []}
-    embed_image = policy.model.paligemma_with_expert.embed_image
+    # Record what the network sees: the velocity of every denoising step.
+    velocities = []
     denoise_step = policy.model.denoise_step
 
-    def embed_image_hook(image, **kw):
-        out = embed_image(image, **kw)
-        record["features"].append(out.detach().clone())
+    def denoise_step_hook(*a, **kw):
+        out = denoise_step(*a, **kw)
+        velocities.append(out.detach().clone())
         return out
 
-    def denoise_step_hook(**kw):
-        out = denoise_step(**kw)
-        record["velocities"].append(out.detach().clone())
-        return out
-
-    policy.model.paligemma_with_expert.embed_image = embed_image_hook
     policy.model.denoise_step = denoise_step_hook
 
-    state_step = Pi05PrepareStateTokenizerProcessorStep()
-    tok_step = TokenizerProcessorStep(tokenizer_name=args.tokenizer, max_length=cfg.tokenizer_max_length,
-                                      padding="max_length", padding_side="right", truncation=True)
-
     rng = np.random.default_rng(7)
-    state = rng.uniform(-1.0, 1.0, size=cfg.max_state_dim).astype(np.float32)
-    instruction = "pick up the red cup and place it on the plate"
+    state_dim = cfg.input_features[OBS_STATE].shape[0]
+    low, high = state_range(args.policy_dir, state_dim)
+    state = (low + (high - low) * rng.uniform(0.0, 1.0, size=state_dim)).astype(np.float32)
+    instruction = "pick up the black bowl between the plate and the ramekin and place it on the plate"
     noise = torch.from_numpy(rng.standard_normal((1, cfg.chunk_size, cfg.max_action_dim)).astype(np.float32))
-    images = {cam: synthetic_image(i + 1, size) for i, cam in enumerate(cameras)}
 
     manifest = {"policy_dir": os.path.abspath(args.policy_dir), "type": policy_type, "dtype": "float32",
-                "cameras": cameras, "cases": []}
+                "cameras": cameras, "state": "state.bin", "noise": "noise.bin", "cases": []}
     state.tofile(os.path.join(args.out, "state.bin"))
     noise[0].numpy().tofile(os.path.join(args.out, "noise.bin"))
-    for cam, img in images.items():
-        img.tofile(os.path.join(args.out, f"image_{cam}.bin"))
 
-    for name, present in [("all_cameras", cameras), ("one_camera", cameras[:1])]:
-        record["features"].clear()
-        record["velocities"].clear()
-        # The prompt as LeRobot builds it: state bins in the text, then the PaliGemma tokenizer (BOS, padded).
-        transition = {"observation": {OBS_STATE: torch.from_numpy(state)[None]},
-                      "complementary_data": {"task": [instruction]}}
-        transition = state_step(transition)
-        transition = tok_step(transition)
-        obs = transition["observation"]
-        tokens, mask = obs[OBS_LANGUAGE_TOKENS], obs[OBS_LANGUAGE_ATTENTION_MASK]
-        batch = {OBS_LANGUAGE_TOKENS: tokens, OBS_LANGUAGE_ATTENTION_MASK: mask, OBS_STATE: torch.from_numpy(state)[None]}
-        for cam in present:
-            batch[cam] = torch.from_numpy(images[cam]).permute(2, 0, 1)[None].float() / 255.0
+    resized = {cameras[0]: (360, 360)}
+    if len(cameras) > 1:
+        resized[cameras[1]] = (240, 320)
+    cases = [("all_cameras", {cam: sizes[cam] for cam in cameras}),
+             ("one_camera", {cameras[0]: sizes[cameras[0]]}),
+             ("resized", {cam: resized.get(cam, sizes[cam]) for cam in cameras})]
+    for name, present in cases:
+        velocities.clear()
+        batch = {OBS_STATE: torch.from_numpy(state)[None], "task": [instruction]}
+        images = {}
+        for i, (cam, (h, w)) in enumerate(present.items()):
+            img = synthetic_image(i + 1, h, w)
+            path = f"{name}.image_{cam}.bin"
+            img.tofile(os.path.join(args.out, path))
+            images[cam] = {"file": path, "width": w, "height": h}
+            batch[cam] = torch.from_numpy(img).permute(2, 0, 1)[None].float() / 255.0
+        processed = pre(batch)
+        tokens, mask = processed[OBS_LANGUAGE_TOKENS], processed[OBS_LANGUAGE_ATTENTION_MASK]
         with torch.no_grad():
-            actions = policy.model.sample_actions(*policy._preprocess_images(batch), tokens, mask, noise=noise.clone())
+            chunk = policy.predict_action_chunk(processed, noise=noise.clone())
+            actions = post(chunk)
         ids = tokens[0][mask[0].bool()].tolist()
-        case = {"name": name, "cameras": present, "instruction": instruction,
-                "prompt": transition["complementary_data"]["task"][0] if "task" in transition["complementary_data"] else None,
-                "input_ids": ids, "steps": cfg.num_inference_steps, "features": [], "velocity0": f"{name}.velocity0.bin",
+        case = {"name": name, "cameras": list(present), "images": images, "instruction": instruction,
+                "input_ids": ids, "steps": cfg.num_inference_steps, "velocity0": f"{name}.velocity0.bin",
                 "actions": f"{name}.actions.bin"}
-        for cam, feat in zip(present, record["features"][0].unbind(0) if len(record["features"]) == 1 else
-                             [f[0] for f in record["features"]]):
-            path = f"{name}.features_{cam}.bin"
-            feat.numpy().astype(np.float32).tofile(os.path.join(args.out, path))
-            case["features"].append(path)
-        record["velocities"][0][0].numpy().astype(np.float32).tofile(os.path.join(args.out, case["velocity0"]))
+        velocities[0][0].numpy().astype(np.float32).tofile(os.path.join(args.out, case["velocity0"]))
         actions[0].numpy().astype(np.float32).tofile(os.path.join(args.out, case["actions"]))
         manifest["cases"].append(case)
-        print(f"{name}: {len(ids)} prompt tokens, actions[0][:4] = {actions[0, 0, :4].tolist()}", flush=True)
+        print(f"{name}: {len(ids)} prompt tokens, actions {tuple(actions.shape)}, actions[0] = "
+              f"{[round(v, 4) for v in actions[0, 0].tolist()]}", flush=True)
 
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1)

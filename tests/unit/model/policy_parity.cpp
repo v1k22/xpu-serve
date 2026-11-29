@@ -1,6 +1,7 @@
-// End-to-end parity of a robot policy's program against LeRobot reference outputs
-// (tests/parity/policy/lerobot_reference.py), for whichever policy XS_TEST_POLICY_DIR holds. Opt-in: needs
-// XS_TEST_POLICY_DIR (with the tokenizer.json the policy reads) and XS_POLICY_FIXTURES.
+// End-to-end parity of a robot policy against LeRobot's pipeline (tests/parity/policy/lerobot_reference.py): raw
+// images of any size and the robot's state in, the actions in the robot's units out, for whichever policy
+// XS_TEST_POLICY_DIR holds. Opt-in: needs XS_TEST_POLICY_DIR (with the tokenizer.json the policy reads) and
+// XS_POLICY_FIXTURES.
 //
 //   XS_PARITY_BACKEND   cpu-ref (default) | sycl
 //   XS_PARITY_DEVICE    backend device, e.g. GPU.0
@@ -36,7 +37,7 @@ std::vector<uint8_t> read_u8(const std::filesystem::path& p) {
 
 }  // namespace
 
-TEST_CASE("policy matches LeRobot actions for all cameras and for one camera" * doctest::skip(!enabled())) {
+TEST_CASE("policy matches LeRobot actions: all cameras, one camera, cameras resized" * doctest::skip(!enabled())) {
     std::ifstream mf(fixtures() / "manifest.json");
     const auto manifest = nlohmann::json::parse(mf);
     const bool f32 = env_or("XS_PARITY_PRECISION", "f32") == "f32";
@@ -46,7 +47,7 @@ TEST_CASE("policy matches LeRobot actions for all cameras and for one camera" * 
     o.session.precision = f32 ? xs::DType::F32 : xs::DType::F16;
     auto runner = xs::PolicyRunner::create(policy_dir(), o);
     const xs::PolicySpec& spec = runner->spec();
-    const std::vector<float> state = read_f32(fixtures() / "state.bin");
+    const std::vector<float> state = read_f32(fixtures() / manifest.value("state", "state.bin"));
     const std::vector<float> noise_values = read_f32(fixtures() / "noise.bin");
     xs::HostTensor noise = xs::HostTensor::from_vector(xs::DType::F32, {spec.horizon, spec.noise_dim}, noise_values);
 
@@ -55,10 +56,11 @@ TEST_CASE("policy matches LeRobot actions for all cameras and for one camera" * 
         CAPTURE(name);
         xs::Observation obs;
         for (const std::string cam : c["cameras"]) {
+            const auto& file = c["images"][cam];
             xs::image::Image img;
-            img.width = spec.cameras[0].width;
-            img.height = spec.cameras[0].height;
-            img.rgb = read_u8(fixtures() / ("image_" + cam + ".bin"));
+            img.width = file["width"];
+            img.height = file["height"];
+            img.rgb = read_u8(fixtures() / file["file"].get<std::string>());
             REQUIRE(img.rgb.size() == static_cast<size_t>(img.width * img.height * 3));
             obs.cameras.emplace_back(cam, std::move(img));
         }

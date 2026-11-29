@@ -2338,3 +2338,35 @@ between them; a laptop that runs the policy back to back for longer than its sho
 down, see [docs/design-vla.md](docs/design-vla.md) §6.1.)
 
 Checked against LeRobot fp32 actions: max error 5e-6 (cpu-ref), 1e-3 (GPU f16).
+
+#### π0.5 on LIBERO
+
+`lerobot/pi05_libero_finetuned_v044` is LeRobot's LIBERO fine-tune of π0.5: two 256 x 256 cameras (the scene and the
+wrist) and an empty third, an 8-value state, 7 actions. Its processors normalize the state and unnormalize the actions
+with mean and standard deviation, which xpu-serve reads beside the weights; a camera may come at any size (LeRobot's
+LIBERO environment renders 360 x 360) and is resized as LeRobot resizes it (docs/decisions/0041).
+
+```bash
+xpu-serve serve -hf lerobot/pi05_libero_finetuned_v044 --device GPU.0 --cameras 2
+xpu-serve convert -hf lerobot/pi05_libero_finetuned_v044 --out ~/models/pi05_libero-q8 --quant q8
+```
+
+Checked against LeRobot 0.7.0's whole pipeline in fp32 (raw state and images in, actions in the robot's units out;
+the cameras at their declared sizes, one camera, and at 360 x 360 and 320 x 240): max |action difference| 4.5e-6 on
+cpu-ref, 3.6e-6 on the B60 at f32, 1e-3 at f16; the q8 pack 0.004 (cosine 0.999998), the q4 pack 0.02 to 0.04
+(0.9998 to 0.9999).
+
+The success rate runs through LeRobot's own evaluation loop with xpu-serve as the policy
+(`tests/parity/policy/libero_eval.py`, in a Python environment with `lerobot[libero]`, MuJoCo rendering on EGL): its
+environments (360 x 360 cameras, each task's 50 fixed initial states, hard resets), its success check and step limits,
+a new chunk every 10 steps as LeRobot's published LIBERO numbers use, and a noise seed per episode and chunk, so two
+packs play the same episodes:
+
+```bash
+xpu-serve serve -hf lerobot/pi05_libero_finetuned_v044 --device GPU.0 --port 8301 --cameras 2 &
+MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=1 python tests/parity/policy/libero_eval.py --servers http://127.0.0.1:8301 \
+    --policy-dir <the checkpoint> --suite libero_spatial --tasks all --episodes 50 --batch 5 --tag f16 --out f16.jsonl
+```
+
+Each LIBERO scene holds about 650 MB of the GPU it renders on (MUJOCO_EGL_DEVICE_ID picks it): ten scenes beside two
+servers fit a 24 GB B60; forty on one card ran it out of memory until the device was lost.

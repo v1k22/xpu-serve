@@ -59,6 +59,12 @@ SafetensorsFile::SafetensorsFile(const std::filesystem::path& path) : file_(path
     }
 }
 
+bool is_processor_state_file(const std::filesystem::path& path) {
+    const std::string name = path.filename().string();
+    return path.extension() == ".safetensors" &&
+           (name.rfind("policy_preprocessor", 0) == 0 || name.rfind("policy_postprocessor", 0) == 0);
+}
+
 std::unique_ptr<SafetensorsWeights> SafetensorsWeights::open_dir(const std::filesystem::path& dir, Fp8 fp8) {
     namespace fs = std::filesystem;
     std::vector<fs::path> paths;
@@ -71,7 +77,9 @@ std::unique_ptr<SafetensorsWeights> SafetensorsWeights::open_dir(const std::file
         for (const auto& s : shards) paths.push_back(dir / s);
     } else {
         for (const auto& e : fs::directory_iterator(dir)) {
-            if (e.is_regular_file() && e.path().extension() == ".safetensors") paths.push_back(e.path());
+            if (e.is_regular_file() && e.path().extension() == ".safetensors" && !is_processor_state_file(e.path())) {
+                paths.push_back(e.path());
+            }
         }
         std::sort(paths.begin(), paths.end());
     }

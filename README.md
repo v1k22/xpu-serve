@@ -120,7 +120,7 @@ Each model's recipe has its commands and numbers.
 | all-MiniLM-L6-v2 | embedding | `sentence-transformers/all-MiniLM-L6-v2` | original | [recipe](model_recipes.md#all-minilm-l6-v2) |
 | bge-small-en-v1.5 | embedding | `BAAI/bge-small-en-v1.5` | original | [recipe](model_recipes.md#bge-small-en-v15) |
 | nomic-embed-text-v1.5 | embedding | `nomic-ai/nomic-embed-text-v1.5` | original | [recipe](model_recipes.md#nomic-embed-text-v15) |
-| π0.5 | robot policy | `lerobot/pi05_base` | original, q8 pack | [recipe](model_recipes.md#π05) |
+| π0.5 | robot policy | `lerobot/pi05_base`, `lerobot/pi05_libero_finetuned_v044` | original, q8 pack | [recipe](model_recipes.md#π05) |
 
 "Original" is the Hugging Face checkpoint at f16; a model listed without it is larger than a 24 GB card at f16 and
 was run from the form named. Some checkpoints carry their own license (OpenJev's weights: CC BY-NC 4.0; d1's
@@ -557,20 +557,23 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 ### Robot policy
 
 A robot policy runs from its LeRobot checkpoint and PaliGemma's tokenizer, which `-hf` fetches beside it (from the
-gated `google/paligemma-3b-pt-224`: set `HF_TOKEN`; a local directory needs `tokenizer.json` in it); `bench` times
-calls on synthetic camera images after a warm-up, for the cameras present and the flow steps asked for, and `serve`
-puts it behind the policy API:
+gated `google/paligemma-3b-pt-224`: set `HF_TOKEN`; a local directory needs `tokenizer.json` in it). Its processors
+run as LeRobot runs them: the state normalized with the checkpoint's statistics, the actions unnormalized, a camera
+of any size resized to the network's square. `bench` times calls on synthetic camera images after a warm-up, for the
+cameras present and the flow steps asked for, and `serve` puts it behind the policy API:
 
 ```bash
 xpu-serve bench -hf lerobot/pi05_base --device GPU.0 --precision f16 --cameras 3 --steps 10 --runs 10
 xpu-serve serve -hf lerobot/pi05_base --device GPU.0 --cameras 2    # warm up for the first 2 cameras
 ```
 
-`GET /v1/policy/info` describes the policy (cameras and their sizes, state and action sizes, flow steps);
+`GET /v1/policy/info` describes the policy (cameras and the sizes it was trained at, whether it takes other sizes,
+state and action sizes, flow steps);
 `POST /v1/policy/act` takes the cameras (base64 PNG or JPEG, or raw RGB), the state and the instruction (optionally a
 seed, the flow steps or fixed noise) and returns the action chunk with per-stage timings; `GET /ready` answers 200 once
 warmed up. Calls run one at a time and the latest observation wins: a call still waiting when a newer one arrives is
-answered 409. Requests fail by name (an unknown camera, a wrong state length, an image of the wrong size).
+answered 409. Requests fail by name (an unknown camera, a wrong state length, an image of the wrong size for a policy
+that does not resize).
 
 ## Correctness
 
@@ -587,7 +590,7 @@ Every layer is tested against a reference:
 | Audio decoding, resampling and log-mel features | libsndfile, torchaudio and transformers' feature extractor | `tests/unit/audio/` |
 | Speech recognition (Qwen3-ASR) | transformers fp32 log-mel, encoder rows, prompt, logits and greedy text | `tests/unit/model/audio_parity.cpp` |
 | Realtime transcription | OpenAI's GA event shapes over a real WebSocket; turns at the samples the VAD should find | `tests/unit/server/test_realtime_*.cpp`, `tests/unit/audio/test_vad.cpp` |
-| Robot policy (π0.5) | LeRobot fp32 actions and prompt token ids, 3 cameras and 1 | `tests/unit/model/policy_parity.cpp` |
+| Robot policy (π0.5) | LeRobot's whole pipeline in fp32 (its processors too): actions and prompt token ids, all cameras, one, cameras resized | `tests/unit/model/policy_parity.cpp` |
 | Decision models | the checkpoint's own Python code in fp32: prompt token ids and every option's probability | `tests/unit/model/decision_parity.cpp` |
 | Embedding models | sentence-transformers in fp32: token ids, hidden states and embeddings | `tests/unit/model/embedding_parity.cpp` |
 | GGUF block formats | ggml's own dequantization, bit for bit | `tests/unit/quant/test_block_decode.cpp` |

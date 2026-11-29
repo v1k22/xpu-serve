@@ -193,9 +193,9 @@ Graph Graph::extracted(const std::vector<GraphOutput>& outputs, const WeightStor
         fed[{node, index}] = Value{static_cast<int32_t>(out.nodes_.size() - 1), 0};
     }
     std::map<int, int> kv, conv, recurrent;  // old slot -> new
-    const auto renumber = [](std::map<int, int>& slots, int old, auto& list, const auto& from) {
+    const auto renumber = [](std::map<int, int>& slots, int old, auto& list, const auto& source) {
         auto [it, added] = slots.emplace(old, static_cast<int>(list.size()));
-        if (added) list.push_back(from[static_cast<size_t>(old)]);
+        if (added) list.push_back(source[static_cast<size_t>(old)]);
         return it->second;
     };
     for (size_t i = 0; i < nodes_.size(); ++i) {
