@@ -1,6 +1,6 @@
 # 0009: Quantized packs (q8, q4) and `convert`
 
-Date: 2026-11-07 · Status: accepted
+Date: 2026-11-07 · Status: accepted; q4's default method superseded by 0040 (GPTQ, calibrated)
 
 **What it is.** `xpu-serve convert <dir> --out <pack> --quant q8|q4` writes a pack: the checkpoint with its matmul
 weights quantized by round to nearest (q8 symmetric; q4 affine with an f16 scale and bias per group of 32, 64 or 128

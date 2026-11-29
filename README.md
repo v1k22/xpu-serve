@@ -46,7 +46,9 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Speech recognition** (Qwen3-ASR) behind `/v1/audio/transcriptions` (json, text or streamed), OpenAI's
   realtime API (`/v1/realtime`: audio streamed over a WebSocket, turns found by voice activity) and as `input_audio`
   in chat: WAV, MP3 or FLAC, long audio cut at quiet points
-- ✅ **Quantized packs**: q8 and q4 from `xpu-serve convert` (round to nearest; AWQ calibration opt-in)
+- ✅ **Quantized packs**: q8 and q4 from `xpu-serve convert` (q4 by GPTQ, calibrated layer after layer on the model
+  itself; AWQ, AWQ then GPTQ, and round to nearest by choice); `xpu-serve perplexity` measures a pack against its
+  checkpoint (KL divergence, the same top token)
 - ✅ **FP8 checkpoints** (Qwen3.8-27B-FP8, Qwen3.6-35B-A3B-FP8, Ornith-1.5-35B-A3B-FP8: a scale per 128 x 128 block,
   or compressed-tensors' scale per channel), served as they are or converted to a pack
 - ✅ **GGUF files**, served by their path (`serve model.gguf`, imported once into a cache) or with `-hf`, split
@@ -202,14 +204,20 @@ takes a pack wherever it takes a model directory; the model code is the same.
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen3.5-4B --out ~/models/Qwen3.5-4B-q8 --quant q8
-xpu-serve convert -hf Qwen/Qwen3.5-4B --out ~/models/Qwen3.5-4B-q4 --quant q4 --method awq
-xpu-serve serve ~/models/Qwen3.5-4B-q8 --device GPU
+xpu-serve convert -hf Qwen/Qwen3.5-4B --out ~/models/Qwen3.5-4B-q4               # q4 by GPTQ, a few minutes
+xpu-serve serve ~/models/Qwen3.5-4B-q4 --device GPU
 ```
 
-- `q8` is symmetric int8; `q4` is 4-bit with a scale and bias per group of 32 columns (`--group 64` or `128` reads
-  fewer bytes). Both round to nearest by default; `--method awq` adds an AWQ-style search calibrated on the model
-  itself (on the GPU; `--calib file` brings your own text), which helps Qwen3.5 but not yet Gemma 4
-  ([docs/decisions/0009](docs/decisions/0009-quantized-packs.md)).
+- `q8` is symmetric int8, rounded to nearest, with no measurable loss. `q4` is 4-bit with a scale and bias per group
+  of 32 columns (`--group 64` or `128` reads fewer bytes and loses more), and a language model's q4 is rounded by
+  **GPTQ**: each column's rounding error spread over the columns after it, under the statistics of the matmul's
+  inputs, measured layer after layer on the model itself (on the GPU) over built-in conversations rendered through the
+  model's chat template (`--calib file` brings your own text). Against round to nearest it halves to thirds the
+  divergence from the original and keeps the speed: Qwen3-8B's KL from its f16 run on held-out text 0.085 to 0.032,
+  1,000 MMLU answers kept 853 to 890 ([docs/decisions/0040](docs/decisions/0040-gptq-q4.md)).
+- `--method awq-gptq` is the closest q4 (AWQ's column scales, then GPTQ: Qwen3-8B KL 0.029, 919 answers kept) at 11 %
+  less decode speed (the scales are applied as the weights are read); `--method awq` the scales alone;
+  `--method rtn` the old pack, at once and without a GPU. Policies, drafters and decision models round to nearest.
 - Embedding tables are q8 in either case, small matrices and non-matmul tensors stay as they are, and `--q8 name,...`
   keeps chosen weights (parts of their names) at q8. The format of every tensor is in the pack's `xpu_pack.json`.
 - Which matmul weights are quantized follows one rule for every model, read off the model's own graph: a weight whose
@@ -221,7 +229,13 @@ xpu-serve serve ~/models/Qwen3.5-4B-q8 --device GPU
   half the download, the same pack layout and speed, and logits as close to Hugging Face's
   ([docs/decisions/0014](docs/decisions/0014-fp8-checkpoints.md)). An FP8 checkpoint also serves as it is, as f16 on
   the device like the original, so it fits where the original fits.
-- A decision model converts like a language model; embedding models, Laya and Julia-1 have no pack.
+- A decision model converts like a language model (rounded to nearest); embedding models, Laya and Julia-1 have no
+  pack.
+- `xpu-serve perplexity <checkpoint> --text <file> --save-base base.lp` scores a text and keeps the model's
+  predictions; `xpu-serve perplexity <pack> --kl-base base.lp` scores the pack on the same chunks and prints its KL
+  divergence from them, how often both put the same token first, and both perplexities (llama.cpp's
+  llama-perplexity with `--kl-divergence`). The base file takes about two bytes a vocabulary entry a scored token
+  (5 GB for 16,000 tokens of a 152k vocabulary).
 
 ### From a GGUF file
 

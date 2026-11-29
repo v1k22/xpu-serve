@@ -1,4 +1,4 @@
-// xpu-serve command line: serve | run | bench | convert | info.
+// xpu-serve command line: serve | run | bench | convert | perplexity | info.
 
 #include <algorithm>
 #include <cctype>
@@ -18,12 +18,14 @@
 #include "chat/chat_template.h"
 #include "chat/output_parser.h"
 #include "cli/args.h"
+#include "convert/calibration_data.h"
 #include "convert/convert.h"
 #include "convert/gguf/gguf_import.h"
 #include "decision/runner.h"
 #include "decision/service.h"
 #include "embedding/runner.h"
 #include "embedding/service.h"
+#include "eval/perplexity.h"
 #include "hub/model_source.h"
 #include "models/letter_readout/letter_readout.h"
 #include "models/policy.h"
@@ -54,11 +56,15 @@ const char* kUsage =
     "                                          embedding of --prompt)\n"
     "  xpu-serve bench <model> [options]       prefill / decode speed, a decision model's latency, or an embedding\n"
     "                                          model's latency and throughput\n"
-    "  xpu-serve convert <model-dir> --out <dir> [--quant q4|q8] [--method rtn|awq]   quantized pack\n"
+    "  xpu-serve convert <model-dir> --out <dir> [--quant q4|q8] [--method rtn|awq|gptq]   quantized pack\n"
     "  xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>]\n"
     "                                          a GGUF file as a pack, its tensors as the file stores them, with the\n"
     "                                          companions <model> takes (--mtp: its MTP head, --mmproj: its vision\n"
     "                                          tower, from files of their own)\n"
+    "  xpu-serve perplexity <model> --text <file> [--save-base <file> | --kl-base <file>]\n"
+    "                                          a language model's perplexity over a text, and how far its predictions\n"
+    "                                          are from a base run's (KL divergence, same top token): a pack against\n"
+    "                                          its checkpoint\n"
     "  xpu-serve info                          backends and devices\n"
     "\n"
     "<model> is a model directory: a Hugging Face checkpoint (config.json, *.safetensors, tokenizer.json) or a pack\n"
@@ -333,7 +339,8 @@ bool wants_help(const Args& a, const char* command, const char* summary) {
 // `rest`: the positionals after the model.
 int convert_gguf(const Args& a, const hub::SourceFiles& files, const std::vector<std::string>& rest) {
     for (const char* flag :
-         {"target", "quant", "group", "q8", "scope", "method", "calib", "calib-tokens", "backend", "device"}) {
+         {"target", "quant", "group", "q8", "scope", "method", "calib", "calib-tokens", "calib-sample", "backend",
+          "device"}) {
         if (a.has(flag)) {
             fail("convert: --", flag, " does not apply to a GGUF file: its tensors are kept as the file stores them");
         }
@@ -373,11 +380,18 @@ int cmd_convert(const std::vector<std::string>& argv) {
         .value("q8", "comma-separated parts of weight names to keep at q8 (e.g. linear_attn,down_proj)")
         .value("scope", "which matmul weights: bandwidth (those it makes faster: decode, a policy's action expert) | all",
                "bandwidth")
-        .value("method", "q4 quantization: rtn | awq (activation-aware, calibrates on a backend)", "rtn")
-        .value("calib", "AWQ: a text file to calibrate with (default: a built-in sample)")
-        .value("calib-tokens", "AWQ: calibration tokens, at most", "8192")
-        .value("backend", "AWQ: calibration backend (default: the first of this build)")
-        .value("device", "AWQ: calibration device")
+        .value("method",
+               "q4 quantization: gptq (each column's rounding error spread over the columns after it, layer after "
+               "layer, calibrated on a backend) | awq-gptq (AWQ's activation-aware column scales first, then gptq: "
+               "the closest, its input scales cost decode speed) | awq (the scales, rounded to nearest) | rtn (round "
+               "to nearest, no data; q8, policies, drafters and decision models always) (default: gptq for a "
+               "language model's q4)")
+        .value("calib", "awq, gptq: a text file to calibrate with, the model's special tokens written in it counting "
+               "as those tokens (default: built-in conversations through the model's chat template, and prose)")
+        .value("calib-tokens", "awq, gptq: calibration tokens, at most (default: 8192 for awq, 65536 with gptq)")
+        .value("calib-sample", "awq, gptq: tokens a calibration sample (default: 512 for awq, 2048 with gptq)")
+        .value("backend", "awq, gptq: calibration backend (default: the first of this build)")
+        .value("device", "awq, gptq: calibration device")
         .value("mtp",
                "a GGUF file: the model's MTP head or drafter from this file of its own (llama.cpp's draft model of "
                "it; default: the one beside the file, or its repository's, when the file has none)")
@@ -424,15 +438,32 @@ int cmd_convert(const std::vector<std::string>& argv) {
     const std::string& scope = a.get("scope");
     if (scope != "bandwidth" && scope != "all") fail("--scope must be bandwidth or all, got '", scope, "'");
     o.scope = scope == "all" ? QuantScope::All : QuantScope::Bandwidth;
-    const std::string& method = a.get("method");
-    if (method != "rtn" && method != "awq") fail("--method must be rtn or awq, got '", method, "'");
-    o.method = method == "awq" ? QuantMethod::Awq : QuantMethod::Rtn;
+    std::string method = a.get("method");
+    if (method.empty()) {  // GPTQ where it applies (a language model's q4 weights), round to nearest elsewhere
+        const bool language = o.target.empty() && model_kind(o.source) == ModelKind::Language;
+        method = o.format == DType::Q4 && language ? "gptq" : "rtn";
+    }
+    if (method != "rtn" && method != "awq" && method != "gptq" && method != "awq-gptq") {
+        fail("--method must be rtn, awq, gptq or awq-gptq, got '", method, "'");
+    }
+    o.method = method == "awq"        ? QuantMethod::Awq
+               : method == "gptq"     ? QuantMethod::Gptq
+               : method == "awq-gptq" ? QuantMethod::AwqGptq
+                                      : QuantMethod::Rtn;
+    if (o.method == QuantMethod::Rtn) {
+        for (const char* flag : {"calib", "calib-tokens", "calib-sample"}) {
+            if (a.has(flag)) fail("--", flag, " calibrates --method awq or gptq; rtn reads no data");
+        }
+    }
+    if (a.has("calib-sample")) o.calibration_sample = a.get_int("calib-sample");
     if (!a.get("calib").empty()) {
         std::ifstream in(a.get("calib"));
         if (!in) fail("cannot read --calib file '", a.get("calib"), "'");
         o.calibration_text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     }
-    o.calibration_tokens = a.get_int("calib-tokens");
+    o.calibration_tokens = a.has("calib-tokens") ? a.get_int("calib-tokens")
+                           : gptq_rounds(o.method)               ? 65536
+                                                                 : 8192;
     o.backend = a.get("backend");
     o.device = a.get("device");
     o.converter = std::string("xpu-serve ") + XS_VERSION;
@@ -441,6 +472,10 @@ int cmd_convert(const std::vector<std::string>& argv) {
                 o.output.string().c_str(), static_cast<long long>(r.q4), static_cast<long long>(r.q8),
                 static_cast<long long>(r.kept), static_cast<double>(r.source_bytes) / 1e9,
                 static_cast<double>(r.output_bytes) / 1e9, r.shards);
+    if (r.gptq > 0) {
+        std::printf("gptq: %lld q4 tensors in %.0f s, their objective %.1f%% of round to nearest's on average\n",
+                    static_cast<long long>(r.gptq), r.calibration_seconds, 100.0 * r.gptq_objective);
+    }
     if (r.awq > 0) {
         std::printf("awq: %lld q4 tensors, weighted error %.1f%% below round to nearest on average\n",
                     static_cast<long long>(r.awq), 100.0 * r.awq_gain);
@@ -1043,6 +1078,104 @@ int cmd_bench(const std::vector<std::string>& argv) {
     return 0;
 }
 
+// `perplexity`: the text in chunks of --ctx tokens, each from an empty cache, its second half scored (llama.cpp's
+// llama-perplexity). --save-base writes the scored rows' log-probabilities; --kl-base reads another run's and compares.
+int cmd_perplexity(const std::vector<std::string>& argv) {
+    Args a;
+    a.value("backend", "backend", default_backend())
+        .value("device", "device, e.g. GPU, GPU.1, CPU (default: the backend's choice)")
+        .value("precision", "compute precision: f16 | f32", "f16")
+        .value("kv-dtype", "KV cache, as serve's --kv-dtype", "auto")
+        .value("text", "the text to score (UTF-8; the model's special tokens written in it count as those tokens); "
+               "with --kl-base the base file's chunks are scored and the text, when given, must give the same")
+        .value("ctx", "tokens a chunk (its first, a bos when the tokenizer adds one, then the text's)", "2048")
+        .value("chunks", "chunks at most (0: as many as the text fills)", "0")
+        .value("step", "rows a run", "512")
+        .value("save-base", "write the scored rows' log-probabilities to this file (f16: about vocabulary x 2 bytes "
+               "a scored token)")
+        .value("kl-base", "a file --save-base wrote (the checkpoint's run): compare with it")
+        .value("hf",
+               "instead of <model>: a Hugging Face repository (org/name), or one GGUF file of it (org/name:QUANT)")
+        .value("log-level", "debug | info | warn | error", "info")
+        .flag("help", "show this help")
+        .alias("-hf", "hf");
+    a.parse(argv);
+    if (wants_help(a, "perplexity", "<model-dir> | <file.gguf> | --hf <org/name[:QUANT]> --text <file> [options]")) {
+        return 0;
+    }
+    log::set_level(log::parse_level(a.get("log-level")));
+    hub::ModelSpec spec;
+    std::vector<std::string> pos = a.positionals();
+    if (a.has("hf")) {
+        spec.hf = a.get("hf");
+    } else if (!pos.empty()) {
+        spec.path = pos.front();
+        pos.erase(pos.begin());
+    }
+    if (!pos.empty() || (spec.path.empty() && spec.hf.empty())) {
+        fail("usage: xpu-serve perplexity <model-dir | file.gguf> --text <file> [options]");
+    }
+    if (a.has("save-base") && a.has("kl-base")) fail("give --save-base or --kl-base, not both");
+    if (!a.has("text") && !a.has("kl-base")) fail("perplexity needs --text <file> (or --kl-base <file>)");
+    const std::string dir = hub::resolve_model(spec, hub::FileRole::Model, source_options()).dir.string();
+    if (model_kind(dir) != ModelKind::Language) fail("perplexity scores a language model; '", dir, "' is not one");
+    const auto model = load_model(dir, LoadOptions{.vision = false, .batch = true});
+    if (model->batch_graph() == nullptr) {
+        fail("perplexity needs the logits of every row: ", model->info().arch, " builds no batch graph");
+    }
+
+    std::unique_ptr<eval::BaseReader> base;
+    if (a.has("kl-base")) base = std::make_unique<eval::BaseReader>(a.get("kl-base"));
+    if (base && (a.has("ctx") || a.has("chunks"))) fail("--ctx and --chunks come from --kl-base's file");
+    std::vector<std::vector<int32_t>> chunks;
+    if (a.has("text")) {
+        std::ifstream in(a.get("text"), std::ios::binary);
+        if (!in) fail("cannot read --text file '", a.get("text"), "'");
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const auto tokenizer = tok::Tokenizer::load(dir);
+        const std::vector<int32_t> prefix = sequence_prefix(dir, *tokenizer);  // a bos, where sequences start with one
+        const int64_t context = base ? base->context() : a.get_int("ctx");
+        chunks = eval::make_chunks(tokenizer->encode(text), prefix, context,
+                                   base ? static_cast<int64_t>(base->chunks().size()) : a.get_int("chunks"));
+        if (base && chunks != base->chunks()) {
+            fail("--text does not give the chunks of --kl-base (another text, tokenizer or --ctx)");
+        }
+    } else {
+        chunks = base->chunks();
+    }
+
+    SessionOptions so;
+    so.device = a.get("device");
+    const std::string& p = a.get("precision");
+    if (p != "f16" && p != "f32") fail("--precision must be f16 or f32, got '", p, "'");
+    so.precision = p == "f16" ? DType::F16 : DType::F32;
+    so.kv = quant::parse_kv_formats(a.get("kv-dtype"));
+    so.max_context = static_cast<int64_t>(chunks.front().size());
+    eval::PerplexityOptions po;
+    po.step = a.get_int("step");
+    if (po.step < 1) fail("--step must be at least 1, got ", po.step);
+    so.max_step_tokens = {po.step};
+    const auto session = make_backend(a.get("backend"))->compile(*model->batch_graph(), model->weights(), so);
+
+    std::unique_ptr<eval::BaseWriter> save;
+    Timer timer;
+    if (a.has("save-base")) {
+        save = std::make_unique<eval::BaseWriter>(a.get("save-base"), model->info().vocab_size, chunks);
+    }
+    const eval::PerplexityReport r = eval::perplexity(*model, *session, chunks, po, save.get(), base.get());
+    std::printf("%lld chunks of %zu tokens, %lld tokens scored, in %.1f s\n", static_cast<long long>(r.chunks),
+                chunks.front().size(), static_cast<long long>(r.scored), timer.elapsed_ms() / 1000.0);
+    std::printf("perplexity %.4f +- %.4f\n", r.perplexity(), r.perplexity() * r.nll_stderr);
+    if (r.compared) {
+        std::printf("base perplexity %.4f, ratio %.4f\n", r.base_perplexity(), r.perplexity() / r.base_perplexity());
+        std::printf("KL divergence from the base: mean %.5f +- %.5f, median %.5f, 99th percentile %.4f, max %.3f\n",
+                    r.kl.mean, r.kl.stderr_mean, r.kl.median, r.kl.p99, r.kl.max);
+        std::printf("same top token %.2f %%, RMS change of the next token's probability %.2f %%\n",
+                    100.0 * r.same_top, 100.0 * r.rms_delta_p);
+    }
+    return 0;
+}
+
 }  // namespace
 }  // namespace xs::cli
 
@@ -1060,6 +1193,7 @@ int main(int argc, char** argv) {
         if (command == "run") return cmd_run(args);
         if (command == "bench") return cmd_bench(args);
         if (command == "convert") return cmd_convert(args);
+        if (command == "perplexity") return cmd_perplexity(args);
         if (command == "info") return cmd_info();
         if (command == "--version" || command == "version") {
             std::printf("xpu-serve %s\n", XS_VERSION);

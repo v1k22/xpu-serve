@@ -402,6 +402,15 @@ public:
     // reading it). Nodes keep their labels; ops `after` adds take the node's.
     using Rewrite = std::function<Value(Graph& copy, const Node& node, Value value)>;
     Graph rewritten(const Rewrite& after) const;
+    // A copy with only what `outputs` (values of this graph) need: the nodes they read, directly or not, and the slots
+    // those nodes keep state in, renumbered; no other output, and no segments. With `weights`, each Weight node takes
+    // the dtype `weights` stores it in (the shape must match): a graph built over a checkpoint, run over a store where
+    // some weights are already quantized (calibrating a quantizer layer after layer). With `from`, the computed values
+    // of nodes before it that the copy needs become inputs named cut_input(value) of their type (inputs, weights and
+    // constants stay what they are): the rest of a run that an earlier copy began, fed what that copy gave.
+    Graph extracted(const std::vector<GraphOutput>& outputs, const WeightStore* weights = nullptr,
+                    int32_t from = 0) const;
+    static std::string cut_input(Value v);
     // Human-readable listing, one node per line.
     std::string dump() const;
 

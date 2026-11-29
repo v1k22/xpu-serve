@@ -334,3 +334,53 @@ TEST_CASE("a graph that allows segments keeps its rows independent: what reads a
     CHECK(g.segmented());
     CHECK(g.rewritten([](Graph&, const Node&, Value v) { return v; }).segmented());
 }
+
+TEST_CASE("extracted: only what the outputs read, slots renumbered, weights retyped from a store") {
+    FakeWeights w;
+    w.add("embed", DType::BF16, {100, 16});
+    w.add("a.q", DType::BF16, {16, 16});
+    w.add("b.q", DType::BF16, {16, 16});
+    Graph g;
+    const Value ids = g.input("token_ids", DType::I32, {kT});
+    const Value h = g.gather(g.weight(w, "embed"), ids);
+    // Two layers, each a matmul and a KV slot; then an output past both.
+    Value x = h;
+    Value first_input;
+    for (const char* layer : {"a", "b"}) {
+        if (std::string(layer) == "b") first_input = x;
+        const Value q = g.matmul(x, g.weight(w, std::string(layer) + ".q"));
+        const int slot = g.add_kv_slot(2, 8, 0, layer);
+        const auto [k, v] = g.kv_cache(slot, g.reshape(q, {kT, 2, 8}), g.reshape(q, {kT, 2, 8}));
+        x = g.reshape(g.attention(g.reshape(q, {kT, 2, 8}), k, v, AttentionAttrs{}), {kT, 16});
+    }
+    g.output("out", x);
+
+    // The input of layer b's matmul needs layer a alone: one slot, the first.
+    FakeWeights packed;
+    packed.add("embed", DType::BF16, {100, 16});
+    packed.add("a.q", DType::Q4, {16, 16});
+    const Graph cut = g.extracted({{"tap", first_input}}, &packed);
+    CHECK_NOTHROW(cut.validate());
+    REQUIRE(cut.kv_slots().size() == 1);
+    CHECK(cut.kv_slots()[0].label == "a");
+    CHECK(cut.outputs().size() == 1);
+    CHECK(cut.outputs()[0].name == "tap");
+    int weights = 0;
+    for (const Node& n : cut.nodes()) {
+        if (n.kind != OpKind::Weight) continue;
+        ++weights;
+        const std::string& name = std::get<WeightAttrs>(n.attrs).name;
+        CHECK(name != "b.q");
+        if (name == "a.q") CHECK(n.outputs[0].dtype == DType::Q4);
+    }
+    CHECK(weights == 2);
+    CHECK(cut.nodes().size() < g.nodes().size());
+    // The whole graph, as it was, without a store.
+    const Graph whole = g.extracted({{"out", x}});
+    CHECK(whole.nodes().size() == g.nodes().size());
+    CHECK(whole.kv_slots().size() == 2);
+    FakeWeights wrong;
+    wrong.add("embed", DType::BF16, {100, 8});
+    wrong.add("a.q", DType::BF16, {16, 16});
+    CHECK_THROWS_WITH_AS(g.extracted({{"tap", first_input}}, &wrong), doctest::Contains("'embed' is stored as"), Error);
+}

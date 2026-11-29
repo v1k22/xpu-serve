@@ -149,6 +149,90 @@ Graph Graph::rewritten(const Rewrite& after) const {
     return out;
 }
 
+std::string Graph::cut_input(Value v) { return str_cat("cut.", v.node, ".", v.index); }
+
+Graph Graph::extracted(const std::vector<GraphOutput>& outputs, const WeightStore* weights, int32_t from) const {
+    const auto leaf = [&](int32_t n) {
+        const OpKind k = nodes_[static_cast<size_t>(n)].kind;
+        return k == OpKind::Input || k == OpKind::Weight || k == OpKind::Constant;
+    };
+    std::vector<char> need(nodes_.size(), 0);
+    std::set<std::pair<int32_t, int32_t>> cut;  // values computed before `from` that the copy reads
+    std::vector<int32_t> open;
+    for (const GraphOutput& o : outputs) {
+        XS_CHECK(o.value.node >= 0 && static_cast<size_t>(o.value.node) < nodes_.size(), "extracted: output '", o.name,
+                 "' is not a value of this graph");
+        XS_CHECK(o.value.node >= from || leaf(o.value.node), "extracted: output '", o.name, "' is computed before ",
+                 "node ", from);
+        open.push_back(o.value.node);
+    }
+    while (!open.empty()) {
+        const int32_t n = open.back();
+        open.pop_back();
+        if (need[static_cast<size_t>(n)]) continue;
+        need[static_cast<size_t>(n)] = 1;
+        for (const Value& in : nodes_[static_cast<size_t>(n)].inputs) {
+            if (in.node < from && !leaf(in.node)) {
+                cut.emplace(in.node, in.index);
+            } else {
+                open.push_back(in.node);
+            }
+        }
+    }
+    Graph out;
+    std::vector<int32_t> map(nodes_.size(), -1);
+    std::map<std::pair<int32_t, int32_t>, Value> fed;  // a cut value -> its input in the copy
+    for (const auto& [node, index] : cut) {
+        const TensorType& t = nodes_[static_cast<size_t>(node)].outputs[static_cast<size_t>(index)];
+        Node in;
+        in.kind = OpKind::Input;
+        in.attrs = InputAttrs{cut_input(Value{node, index})};
+        in.outputs = {t};
+        in.label = cut_input(Value{node, index});
+        out.nodes_.push_back(std::move(in));
+        fed[{node, index}] = Value{static_cast<int32_t>(out.nodes_.size() - 1), 0};
+    }
+    std::map<int, int> kv, conv, recurrent;  // old slot -> new
+    const auto renumber = [](std::map<int, int>& slots, int old, auto& list, const auto& from) {
+        auto [it, added] = slots.emplace(old, static_cast<int>(list.size()));
+        if (added) list.push_back(from[static_cast<size_t>(old)]);
+        return it->second;
+    };
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (!need[i]) continue;
+        Node copy = nodes_[i];
+        for (Value& in : copy.inputs) {
+            if (const auto it = fed.find({in.node, in.index}); it != fed.end()) {
+                in = it->second;
+            } else {
+                in.node = map[static_cast<size_t>(in.node)];
+            }
+        }
+        if (copy.kind == OpKind::KvCache || copy.kind == OpKind::KvRead) {
+            int& slot = std::get<KvCacheAttrs>(copy.attrs).slot;
+            slot = renumber(kv, slot, out.kv_slots_, kv_slots_);
+        } else if (copy.kind == OpKind::CausalConv || copy.kind == OpKind::DynamicConv) {
+            int& slot = std::get<StateAttrs>(copy.attrs).slot;
+            slot = renumber(conv, slot, out.conv_slots_, conv_slots_);
+        } else if (copy.kind == OpKind::GatedDelta) {
+            int& slot = std::get<StateAttrs>(copy.attrs).slot;
+            slot = renumber(recurrent, slot, out.recurrent_slots_, recurrent_slots_);
+        } else if (copy.kind == OpKind::Weight && weights != nullptr) {
+            const std::string& name = std::get<WeightAttrs>(copy.attrs).name;
+            const TensorView& v = weights->get(name);
+            XS_CHECK(v.shape == copy.outputs[0].shape, "extracted: weight '", name, "' is stored as ",
+                     shape_to_string(v.shape), ", the graph reads ", shape_to_string(copy.outputs[0].shape));
+            copy.outputs[0].dtype = v.dtype;
+        }
+        out.nodes_.push_back(std::move(copy));
+        map[i] = static_cast<int32_t>(out.nodes_.size() - 1);
+    }
+    for (const GraphOutput& o : outputs) {
+        out.outputs_.push_back({o.name, Value{map[static_cast<size_t>(o.value.node)], o.value.index}});
+    }
+    return out;
+}
+
 Graph::Scope::Scope(Graph& g, std::string_view name) : g_(g), prev_size_(g.scope_.size()) {
     if (!g_.scope_.empty()) g_.scope_ += '.';
     g_.scope_ += name;

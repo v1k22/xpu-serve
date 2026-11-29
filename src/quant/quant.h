@@ -60,6 +60,10 @@ struct AwqReport {
     double error = 0;
 };
 Quantized quantize_awq(const TensorView& w, int64_t group, const std::vector<double>& act_ms, AwqReport* report);
+// The column scales s quantize_awq picks (its alpha's, geometric mean 1): what GPTQ can round w * s at, with the
+// inputs' Hessian scaled by 1 / s on both sides (gptq_model's awq option).
+std::vector<float> awq_scales(const TensorView& w, int64_t group, const std::vector<double>& act_ms,
+                              AwqReport* report);
 
 // Float values of rows [first, first + count) of a Q8 / Q4 view, row-major into `out` (input_scales applied).
 void dequantize_rows(const TensorView& v, int64_t first, int64_t count, float* out);

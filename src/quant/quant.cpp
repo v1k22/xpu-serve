@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <cmath>
-#include <thread>
 
 #include "quant/block_decode.h"
 #include "quant/fp8.h"
 #include "util/error.h"
 #include "util/half.h"
+#include "util/parallel.h"
 
 namespace xs::quant {
 
@@ -16,14 +16,7 @@ namespace {
 // Runs fn(first_row, end_row) over `rows` split across the hardware threads.
 template <typename Fn>
 void parallel_rows(int64_t rows, Fn fn) {
-    const int64_t threads = std::clamp<int64_t>(std::thread::hardware_concurrency(), 1, 64);
-    const int64_t per = (rows + threads - 1) / threads;
-    std::vector<std::thread> pool;
-    for (int64_t first = 0; first < rows; first += per) {
-        pool.emplace_back(fn, first, std::min(rows, first + per));
-    }
-    for (std::thread& t : pool)
-        t.join();
+    parallel_ranges(rows, fn);
 }
 
 }  // namespace
@@ -198,7 +191,8 @@ double q4_scaled(const TensorView& w, int64_t group, const std::vector<float>& s
 
 }  // namespace
 
-Quantized quantize_awq(const TensorView& w, int64_t group, const std::vector<double>& act_ms, AwqReport* report) {
+std::vector<float> awq_scales(const TensorView& w, int64_t group, const std::vector<double>& act_ms,
+                              AwqReport* report) {
     XS_CHECK(w.shape.size() == 2, "quantize_awq needs a 2-D matrix, got ", dims_to_string(w.shape));
     XS_CHECK(!is_quantized(w.dtype), "quantize: the weight is already ", dtype_name(w.dtype));
     const int64_t rows = w.shape[0];
@@ -238,21 +232,31 @@ Quantized quantize_awq(const TensorView& w, int64_t group, const std::vector<dou
             r.alpha = alpha;
         }
     }
+    if (report != nullptr) *report = r;
+    return scales_for(r.alpha);
+}
+
+Quantized quantize_awq(const TensorView& w, int64_t group, const std::vector<double>& act_ms, AwqReport* report) {
+    const std::vector<float> s = awq_scales(w, group, act_ms, report);
+    std::vector<double> imp(act_ms.size());
+    double peak = 0;
+    for (const double m : act_ms)
+        peak = std::max(peak, m);
+    for (size_t c = 0; c < imp.size(); ++c)
+        imp[c] = std::max(act_ms[c], peak * 1e-8);
     Quantized q;
     q.format = DType::Q4;
     q.shape = w.shape;
-    q.rows = rows;
-    q.cols = cols;
+    q.rows = w.shape[0];
+    q.cols = w.shape[1];
     q.group = group;
-    q.codes.resize(storage_bytes(DType::Q4, rows * cols));
-    q.scales.resize(static_cast<size_t>(rows * (cols / group)));
+    q.codes.resize(storage_bytes(DType::Q4, q.rows * q.cols));
+    q.scales.resize(static_cast<size_t>(q.rows * (q.cols / group)));
     q.biases.resize(q.scales.size());
-    const std::vector<float> s = scales_for(r.alpha);
     q4_scaled(w, group, s, imp, /*clip=*/true, &q);
     q.input_scales.resize(s.size());
     for (size_t c = 0; c < s.size(); ++c)
         q.input_scales[c] = 1.0f / s[c];
-    if (report != nullptr) *report = r;
     return q;
 }
 

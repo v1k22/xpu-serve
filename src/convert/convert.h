@@ -30,7 +30,11 @@ namespace xs {
 enum class QuantMethod : uint8_t {
     Rtn,  // round to nearest
     Awq,  // q4 matmul weights: activation-aware scale and clip search from calibration (quant::quantize_awq)
+    Gptq, // q4 matmul weights: GPTQ from calibration, layer after layer (gptq_model.h); plain q4, no input scales
+    AwqGptq,  // the same with AWQ's column scales first on dense weights (input scales, as Awq stores them)
 };
+inline bool calibrates(QuantMethod m) { return m != QuantMethod::Rtn; }
+inline bool gptq_rounds(QuantMethod m) { return m == QuantMethod::Gptq || m == QuantMethod::AwqGptq; }
 
 // Which matmul weights take the requested format (the rule above).
 enum class QuantScope : uint8_t {
@@ -49,11 +53,13 @@ struct ConvertOptions {
     std::vector<std::string> q8_names;  // matmul weights whose name contains one of these take q8 instead of q4
     QuantScope scope = QuantScope::Bandwidth;
     QuantMethod method = QuantMethod::Rtn;
-    std::string calibration_text;     // AWQ: text to run through the model; empty = builtin_calibration_text()
-    std::vector<int32_t> calibration_ids;  // AWQ: token ids to use instead of tokenizing text (tests)
-    std::string backend;              // AWQ calibration backend; empty = the first of this build
+    std::string calibration_text;     // AWQ, GPTQ: text to run through the model; empty = the built-in data
+                                      // (calibration_data.h)
+    std::vector<int32_t> calibration_ids;  // AWQ, GPTQ: token ids to use instead of tokenizing text (tests)
+    std::string backend;              // calibration backend; empty = the first of this build
     std::string device;
     int64_t calibration_tokens = 8192;
+    int64_t calibration_sample = 0;   // tokens a calibration sample (0: 512 for AWQ, 2048 for GPTQ)
     std::string converter = "xpu-serve";  // recorded in the manifest, e.g. "xpu-serve 0.4.0"
 };
 
@@ -66,6 +72,9 @@ struct ConvertReport {
     int shards = 0;
     int64_t awq = 0;           // q4 tensors quantized with AWQ
     double awq_gain = 0;       // mean of 1 - error / round-to-nearest error over them (the AWQ objective)
+    int64_t gptq = 0;          // q4 tensors quantized with GPTQ
+    double gptq_objective = 0; // GPTQ's objective over round to nearest's, mean over its dense weights (sampled rows)
+    double calibration_seconds = 0;
 };
 
 ConvertReport convert_model(const ConvertOptions& options);

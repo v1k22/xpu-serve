@@ -202,10 +202,8 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       same acceptance
 - [x] Greedy decoding reads each row's argmax, not its logits (`Session::run(..., only)`; Qwen3.8 with MTP on the
       B60 42.8 to 49.5 tok/s); a verify's inputs kept for rollback with one launch a slot
-- [ ] Pending experiment: the default group of q4 (32 or 128). Qwen3.8-27B at g128 reads 15% fewer bytes (B390 with
-      MTP 19.8 against 18.0 tok/s, B60 52.9 against 49.5) and loses 5% of its accepted drafts, which come from the
-      target and not the drafter (design-spec-decode 6.1); 25 MMLU-Pro questions cannot tell the two apart (80% / 76%).
-      Measure Gemma and a larger evaluation before changing `convert`'s default
+- [x] The default group of q4 stays 32 (docs/decisions/0040): with GPTQ, Qwen3-8B's KL from f16 0.032 at 32, 0.040
+      at 64, 0.052 at 128, 890 against 859 of 1,000 MMLU answers kept, for 7 % more decode speed at 128
 - [ ] A recurrent state that lags a step behind (no replay after a rejected draft); x prepared for the matrix-engine
       GEMV by the kernel that produces it; MoE verify reading each expert once; q8 on the matrix-engine GEMV; fewer
       host round trips per round (E2B is bound by them)
@@ -434,7 +432,18 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [ ] GGUF: the tiled value-head order inside GatedDelta (four small transposes per linear layer now: 1 % of a
       decode step of Qwen3.5-4B at f16)
 - [x] Data-aware quantization: AWQ-style scale and clip search in `convert`, calibrated on our own engine
-- [ ] GPTQ; AWQ with the full activation covariance (not per channel); larger calibration sets
+- [x] GPTQ, `convert`'s q4 default (docs/decisions/0040): the LDL form (the paper's codes), act-order, a range search
+      a group, damping 0.1; calibration a layer at a time from where the last pass stopped (`StagedCalibration`), expert
+      banks an expert at a time; `--method awq-gptq` (AWQ's scales, then GPTQ under the scaled Hessian, the full
+      covariance); built-in calibration data (conversations through the model's chat template, prose; 65,536 tokens);
+      `xpu-serve perplexity` (KL from a base run). Qwen3-8B KL 0.085 to 0.032, Qwen3-30B-A3B 0.054 to 0.029
+- [ ] Calibration speed: the Hessians' products on the device instead of the host (a Gram op, f16 in, f32 out), and
+      the Cholesky factor's: Qwen3-8B converts in 7.3 minutes, most of it x^T x on the host; a 27B dense model
+      would take over half an hour
+- [ ] AWQ's input scales folded into what produces the input (a norm's weight, the rows of up_proj or v_proj), so
+      that `awq-gptq` (MMLU 919 of 1,000 against GPTQ's 890 on Qwen3-8B) costs no decode speed and can be the default
+- [ ] GPTQ for a drafter's weights (an MTP head's: read by the draft program, rounded to nearest now) and for
+      vision towers at q4
 - [x] Anthropic `/v1/messages` and `/v1/messages/count_tokens` (blocks, tools, thinking, streaming events)
 - [ ] Ollama `/api/chat` and `/api/generate`
 - [x] Constrained decoding: `response_format` `json_object` and `json_schema` (a byte grammar, masks from a trie of
@@ -571,8 +580,9 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [ ] Images (`assets`, box questions): needs the Qwen3.5 vision tower
 - [x] Packs of decision checkpoints (`convert`): q8 keeps the answers, q4 changes one in eight on 300 MMLU-Pro
       questions (answers the model is unsure of); slower than f16 on the Arc Pro B60
-- [ ] AWQ for decision checkpoints (calibrating on decision prompts): tried through the language-model path, a
-      quarter to a third less probability shift at q4
+- [ ] GPTQ and AWQ for decision checkpoints (calibrating on decision requests through their own programs, which run
+      several steps a request: needs its own calibration runner and a corpus of requests); round to nearest now. AWQ
+      tried through the language-model path: a quarter to a third less probability shift at q4
 - [ ] A prefill from quantized weights that does not dequantize every weight each step: it costs a Clef-Flash pack
       50 to 65 ms a step on the Arc Pro B60, which makes packs of decision models slower than f16
 - [ ] Batching several requests into one step

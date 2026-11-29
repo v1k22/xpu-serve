@@ -24,6 +24,8 @@ xs_add_library(xs_core DIRS util tensor io image audio graph quant models engine
                DEPS xs_json xs_stb_image xs_dr_libs xs_ggml_tables Threads::Threads)
 # The backend interface's own code (backend/backend.h), which every backend builds on.
 target_sources(xs_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/backend/session.cpp)
+# GPTQ's linear algebra: a * b + c as one fused multiply-add, which its AVX-512 and AVX2 paths are written for.
+set_source_files_properties(quant/linalg.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=fast")
 
 xs_add_library(xs_tokenizer DIRS tokenizer DEPS xs_core)
 
@@ -71,8 +73,13 @@ xs_add_library(xs_embedding DIRS embedding DEPS xs_core xs_backends xs_tokenizer
 xs_add_library(xs_server DIRS server DEPS xs_core xs_tokenizer xs_chat xs_grammar xs_policy xs_decision xs_embedding
                xs_httplib)
 
-# `convert`: checkpoint -> pack; AWQ calibration runs the model on a backend and needs the tokenizer.
-xs_add_library(xs_convert DIRS convert DEPS xs_core xs_backends xs_tokenizer)
+# `convert`: checkpoint -> pack; AWQ and GPTQ calibration runs the model on a backend and renders its built-in
+# conversations through the model's chat template.
+xs_add_library(xs_convert DIRS convert DEPS xs_core xs_backends xs_tokenizer xs_chat)
+
+# `perplexity`: a language model's perplexity over a text, and its distance from a base run's (a pack against its
+# checkpoint).
+xs_add_library(xs_eval DIRS eval DEPS xs_core xs_backends)
 
 # `--hf`: models downloaded from the Hugging Face Hub into its cache, GGUF files imported into packs.
 xs_add_library(xs_hub DIRS hub DEPS xs_core xs_convert xs_httplib OpenSSL::Crypto)
@@ -85,7 +92,7 @@ file(GLOB xs_cli_extra CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cli/*.cpp)
 list(REMOVE_ITEM xs_cli_extra ${CMAKE_CURRENT_SOURCE_DIR}/cli/main.cpp)
 target_sources(xpu-serve PRIVATE ${xs_cli_extra})
 target_link_libraries(xpu-serve PRIVATE xs_service xs_server xs_convert xs_hub xs_policy xs_decision xs_embedding
-                                        xs_warnings)
+                                        xs_eval xs_warnings)
 target_compile_definitions(xpu-serve PRIVATE XS_VERSION="${PROJECT_VERSION}")
 
 # `cmake --install build --prefix <dir>` puts the binary in <dir>/bin. It finds the oneAPI runtime as the build-tree

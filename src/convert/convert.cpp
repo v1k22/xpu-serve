@@ -2,7 +2,10 @@
 
 #include <set>
 
+#include "backend/backend.h"
 #include "convert/calibrate.h"
+#include "convert/calibration_data.h"
+#include "convert/gptq_model.h"
 #include "tokenizer/tokenizer.h"
 
 #include <algorithm>
@@ -23,6 +26,7 @@
 #include "quant/quant.h"
 #include "util/error.h"
 #include "util/log.h"
+#include "util/timer.h"
 
 namespace xs {
 
@@ -237,9 +241,10 @@ OutUnit copy_unit(const std::string& name, const TensorView& v) {
     return u;
 }
 
-// `act_ms` (AWQ calibration statistics) set: the q4 weight is quantized with quantize_awq and gets input_scales.
+// `act_ms` (AWQ calibration statistics) set: the q4 weight is quantized with quantize_awq and gets input_scales;
+// `ready` set: the weight was quantized already (GPTQ) and is written as it is.
 OutUnit quant_unit(const std::string& name, const TensorView& v, DType format, int64_t group,
-                   const std::vector<double>* act_ms, ConvertReport* report) {
+                   const std::vector<double>* act_ms, const quant::Quantized* ready, ConvertReport* report) {
     const int64_t cols = v.shape.back();
     const Dims groups = quant::component_shape(v.shape, cols / group);
     OutUnit u;
@@ -247,10 +252,15 @@ OutUnit quant_unit(const std::string& name, const TensorView& v, DType format, i
                                   format == DType::Q4 ? quant::component_shape(v.shape, cols / 2) : v.shape});
     u.tensors.push_back(OutTensor{name + ".scales", DType::F16, groups});
     if (format == DType::Q4) u.tensors.push_back(OutTensor{name + ".biases", DType::F16, groups});
-    if (act_ms != nullptr) u.tensors.push_back(OutTensor{name + ".input_scales", DType::F32, {cols}});
-    u.write = [v, format, group, act_ms, report, name](std::ostream& out) {
+    const bool input_scales = act_ms != nullptr || (ready != nullptr && !ready->input_scales.empty());
+    if (input_scales) u.tensors.push_back(OutTensor{name + ".input_scales", DType::F32, {cols}});
+    u.write = [v, format, group, act_ms, ready, input_scales, report, name](std::ostream& out) {
         quant::Quantized q;
-        if (act_ms != nullptr) {
+        if (ready != nullptr) {
+            XS_CHECK(ready->format == format && ready->group == group && ready->shape == v.shape, "convert: '", name,
+                     "' was quantized for another layout");
+            q = *ready;
+        } else if (act_ms != nullptr) {
             quant::AwqReport r;
             q = quant::quantize_awq(v, group, *act_ms, &r);
             const double gain = r.error_rtn > 0 ? 1.0 - r.error / r.error_rtn : 0.0;
@@ -265,7 +275,7 @@ OutUnit quant_unit(const std::string& name, const TensorView& v, DType format, i
             out.write(reinterpret_cast<const char*>(q.biases.data()),
                       static_cast<std::streamsize>(q.biases.size() * 2));
         }
-        if (act_ms != nullptr) {
+        if (input_scales) {
             out.write(reinterpret_cast<const char*>(q.input_scales.data()),
                       static_cast<std::streamsize>(q.input_scales.size() * sizeof(float)));
         }
@@ -310,10 +320,19 @@ ConvertReport convert_model(const ConvertOptions& o) {
              "not supported");
     }
     const bool policy = kind == ModelKind::Policy, decision = kind == ModelKind::Decision;
-    XS_CHECK(!policy || o.method == QuantMethod::Rtn, "convert: AWQ calibrates on text; policies take round to nearest");
-    XS_CHECK(!drafter || o.method == QuantMethod::Rtn, "convert: AWQ calibrates a model; a drafter takes round to nearest");
-    XS_CHECK(!decision || o.method == QuantMethod::Rtn,
-             "convert: AWQ calibrates a language model on text; a decision model takes round to nearest");
+    const char* method = o.method == QuantMethod::Awq ? "AWQ" : "GPTQ";
+    const char* method_name = o.method == QuantMethod::Awq      ? "awq"
+                              : o.method == QuantMethod::Gptq    ? "gptq"
+                              : o.method == QuantMethod::AwqGptq ? "awq-gptq"
+                                                                 : "rtn";
+    XS_CHECK(!policy || o.method == QuantMethod::Rtn, "convert: ", method,
+             " calibrates on text; policies take round to nearest");
+    XS_CHECK(!drafter || o.method == QuantMethod::Rtn, "convert: ", method,
+             " calibrates a model; a drafter takes round to nearest");
+    XS_CHECK(!decision || o.method == QuantMethod::Rtn, "convert: ", method,
+             " calibrates a language model on text; a decision model takes round to nearest");
+    XS_CHECK(!gptq_rounds(o.method) || o.format == DType::Q4,
+             "convert: GPTQ rounds q4 weights; q8 takes round to nearest");
     std::unique_ptr<Model> model;
     std::unique_ptr<Policy> policy_model;
     std::unique_ptr<DecisionModel> decision_model;
@@ -336,7 +355,9 @@ ConvertReport convert_model(const ConvertOptions& o) {
         prefix = spec->drafter_weights();
         drafter_weights = SafetensorsWeights::open_dir(o.source);
     } else {
-        model = load_model(o.source, LoadOptions{.vision = true, .speculation = true});
+        // Calibration reads the batch graph: every row's input to the output layer, not the last one's.
+        model = load_model(o.source,
+                           LoadOptions{.vision = true, .speculation = true, .batch = o.method != QuantMethod::Rtn});
     }
     const WeightStore& weights = drafter    ? *drafter_weights
                                  : policy   ? policy_model->weights()
@@ -348,24 +369,46 @@ ConvertReport convert_model(const ConvertOptions& o) {
                                                          : plan_formats(*model, o);
 
     ConvertReport report;
-    // AWQ: activation statistics for the text decoder's q4 weights.
+    // AWQ: activation statistics for the text decoder's q4 weights; GPTQ: those weights, quantized.
     std::map<std::string, std::vector<double>> act_ms;
-    if (o.method == QuantMethod::Awq && o.format == DType::Q4) {
+    std::map<std::string, quant::Quantized> gptq;
+    if (o.method != QuantMethod::Rtn && o.format == DType::Q4) {
+        Timer timer;
         std::set<std::string> q4;
         for (const auto& [name, format] : plan) {
             if (format == DType::Q4) q4.insert(name);
         }
         std::vector<int32_t> tokens = o.calibration_ids;
+        CalibrationOptions co;
         if (tokens.empty()) {
             const auto tokenizer = tok::Tokenizer::load(o.source);
-            tokens = tokenizer->encode(o.calibration_text.empty() ? builtin_calibration_text() : o.calibration_text,
-                                       false);
+            tokens = o.calibration_text.empty() ? builtin_calibration_tokens(o.source, *tokenizer)
+                                                : tokenizer->encode(o.calibration_text);
+            co.prefix = sequence_prefix(o.source, *tokenizer);
         }
-        CalibrationOptions co;
-        co.backend = o.backend;
+        co.backend = o.backend.empty() ? available_backends().front() : o.backend;
+        if (co.backend == "cpu-ref") {
+            log::warn("convert: calibrating on cpu-ref (",
+                      o.backend.empty() ? "this build has no GPU backend" : "asked",
+                      "): a model of billions of weights takes hours; --method rtn reads no data");
+        }
         co.device = o.device;
         co.max_tokens = o.calibration_tokens;
-        act_ms = input_channel_mean_squares(*model, tokens, q4, co);
+        co.sample_tokens =
+            o.calibration_sample > 0 ? o.calibration_sample : gptq_rounds(o.method) ? 2048 : 512;
+        if (o.method == QuantMethod::Awq) {
+            act_ms = input_channel_mean_squares(*model, tokens, q4, co);
+        } else {
+            GptqModelOptions go;
+            go.group = o.group;
+            go.calibration = co;
+            go.awq = o.method == QuantMethod::AwqGptq;
+            GptqModelReport gr;
+            gptq = gptq_model(*model, q4, tokens, go, &gr);
+            report.gptq = gr.weights;
+            report.gptq_objective = gr.objective;
+        }
+        report.calibration_seconds = timer.elapsed_ms() / 1000.0;
     }
     std::vector<OutUnit> units;
     std::vector<std::string> names = weights.names();
@@ -382,12 +425,12 @@ ConvertReport convert_model(const ConvertOptions& o) {
         }
         const auto stats = act_ms.find(name);
         const std::vector<double>* ms = stats == act_ms.end() ? nullptr : &stats->second;
-        units.push_back(quant_unit(name, v, it->second, o.group, ms, &report));
+        const auto rounded = gptq.find(name);
+        const quant::Quantized* ready = rounded == gptq.end() ? nullptr : &rounded->second;
+        units.push_back(quant_unit(name, v, it->second, o.group, ms, ready, &report));
         tensors[name] = {{"format", it->second == DType::Q4 ? "q4" : "q8"}, {"group", o.group}, {"shape", v.shape}};
-        if (ms != nullptr) {
-            tensors[name]["input_scales"] = true;
-            ++report.awq;
-        }
+        if (ms != nullptr || (ready != nullptr && !ready->input_scales.empty())) tensors[name]["input_scales"] = true;
+        if (ms != nullptr) ++report.awq;
         ++(it->second == DType::Q4 ? report.q4 : report.q8);
     }
 
@@ -439,8 +482,13 @@ ConvertReport convert_model(const ConvertOptions& o) {
                           {"model_type", config.value("model_type", config.value("type", ""))}};
     if (drafter) manifest["source"]["drafter"] = model->speculation()->drafter_name();
     manifest["quant"] = {{"format", o.format == DType::Q4 ? "q4" : "q8"}, {"group", o.group},
-                         {"method", report.awq > 0 ? "awq" : "rtn"}, {"min_elements", o.min_elements},
+                         {"method", report.awq > 0 || report.gptq > 0 ? method_name : "rtn"},
+                         {"min_elements", o.min_elements},
                          {"q8_names", o.q8_names}, {"scope", o.scope == QuantScope::All ? "all" : "bandwidth"}};
+    if (report.gptq > 0) {
+        manifest["quant"]["gptq"] = {{"calibration_tokens", o.calibration_tokens},
+                                     {"calibration", o.calibration_text.empty() ? "built-in" : "text"}};
+    }
     manifest["tensors"] = tensors;
     std::ofstream(o.output / kPackManifest) << manifest.dump(1) << "\n";
     return report;

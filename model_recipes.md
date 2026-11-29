@@ -9,6 +9,7 @@ APIs look; the numbers live here.
 ## Contents
 
 - [How to read a recipe](#how-to-read-a-recipe)
+- [Quantized packs](#quantized-packs)
 - [KV cache formats](#kv-cache-formats)
 - [Several requests at once](#several-requests-at-once)
 - [Language models](#language-models)
@@ -80,10 +81,10 @@ APIs look; the numbers live here.
   about two bytes of GPU memory per weight; where a model is larger than a 24 GB card, the recipe says so.
 - **Optimized** is the setting the measurements below recommend, in this order of steps:
   1. **A pack.** `xpu-serve convert` writes the checkpoint with its matmul weights quantized. On the Arc Pro B60, q8
-     decodes 1.5 to 1.7 times faster than f16 with no measurable quality loss; q4 decodes about twice as fast and
-     keeps MMLU-Pro scores, with some loss of logit fidelity on small models (Qwen3.5-4B logits cosine 0.90 to 0.96
-     at groups of 32, 0.92 to 0.96 with AWQ). Numbers: [docs/decisions/0009](docs/decisions/0009-quantized-packs.md).
-     An FP8 release converts like the original and gives the same pack
+     decodes 1.5 to 1.7 times faster than f16 with no measurable quality loss; q4 decodes about twice as fast, its
+     weights rounded by GPTQ on the model's own activations ([Quantized packs](#quantized-packs)). Some q4 numbers
+     below were measured on round-to-nearest packs, `convert`'s q4 before 2026-11-29 (`--method rtn` writes one);
+     the recipe says so where it matters. An FP8 release converts like the original and gives the same pack
      ([docs/decisions/0014](docs/decisions/0014-fp8-checkpoints.md)).
   2. **The model's drafter** (`--spec`): the output stays the model's own, at a higher speed
      ([Speculative decoding](#speculative-decoding)).
@@ -96,6 +97,35 @@ APIs look; the numbers live here.
 - Numbers are from an Intel Arc Pro B60 (a 24 GB discrete GPU) unless a line names the Arc B390 (an integrated GPU),
   at f16 compute. "MMLU-Pro (25 questions)" is a small sample (one answer is 4 points); "of 300" counts are the
   sharper measure.
+
+## Quantized packs
+
+`xpu-serve convert <checkpoint> --out <dir>` writes a q4 pack whose weights GPTQ rounds: each column's error spread
+over the columns after it under the statistics of the matmul's inputs, measured a layer at a time on the model itself
+(on the GPU, with the layers before already quantized) over built-in conversations rendered through the model's chat
+template and some prose ([docs/decisions/0040](docs/decisions/0040-gptq-q4.md)). The pack is plain q4: the kernels and
+the speed are round to nearest's.
+
+| Method (`--method`) | Qwen3-8B: KL from f16, wiki / chat | MMLU answers kept (1,000) | Decode | Convert |
+|---|---|---|---|---|
+| `rtn` (round to nearest) | 0.085 / 0.065 | 853 | 50.5 tok/s | seconds |
+| `awq` | 0.032 / 0.024 | 918 | 45.3 tok/s | 2 min |
+| `gptq` (the default for q4) | 0.032 / 0.021 | 890 | 50.7 tok/s | 7 min |
+| `awq-gptq` | 0.029 / 0.018 | 919 | 45.0 tok/s | 9 min |
+
+Groups of 32 columns, all on an Arc Pro B60. GPTQ halves the distance on Qwen3-30B-A3B too (KL 0.054 / 0.045 to 0.029
+/ 0.022, MMLU 74.9 to 75.5 % right, the same speed) and on Qwen3.5-4B (0.053 / 0.046 to 0.033 / 0.021).
+
+- `awq-gptq` is the closest pack, for 11 % less decode speed (AWQ's column scales are applied as the weights are
+  read). q8 (KL 0.0006) needs no calibration and rounds to nearest.
+- Groups of 128 read fewer bytes (7 % faster decode) at 65 % more KL with GPTQ; 32 stays the default.
+- `--calib <file>` calibrates on your own text (the model's special tokens written in it count as those tokens);
+  `--calib-tokens` (65,536 by default) trades time for closeness, about 10 % lower KL a doubling.
+- Calibration runs on a backend: without a GPU build it is cpu-ref's, hours for a model of billions of weights.
+  `--method rtn` writes the pack at once.
+- Measuring a pack: `xpu-serve perplexity <checkpoint> --text <file> --save-base base.lp`, then
+  `xpu-serve perplexity <pack> --kl-base base.lp` (KL divergence from the checkpoint over the same chunks, how often
+  both put the same token first, both perplexities).
 
 ## KV cache formats
 
@@ -350,7 +380,7 @@ xpu-serve serve ~/models/gemma-4-E2B-it-q4 --device GPU --kv-dtype i8 \
 
 - Less VRAM: `--kv-dtype i8:turbo4`, then `turbo4`, `turbo3` and `turbo2` store the KV cache in fewer bits, each at a
   growing cost in accuracy ([KV cache formats](#kv-cache-formats)).
-- `--quant q8` is the pack with no measurable loss. AWQ (`--method awq`) does not help Gemma 4 yet
+- `--quant q8` is the pack with no measurable loss. AWQ alone (`--method awq`) did not help Gemma 4 E2B
   ([docs/decisions/0009](docs/decisions/0009-quantized-packs.md)).
 - With an int8 KV cache Gemma 4 E2B changes a few answers it is unsure of
   ([docs/decisions/0010](docs/decisions/0010-int8-kv-cache.md)); leave `--kv-dtype` out where that matters.
@@ -482,7 +512,11 @@ Against Hugging Face fp32 on the CPU, at f16:
 |---|---|---|---|
 | original, cpu-ref f32 | | | cosine 1, greedy all equal |
 | q8 pack | 0.9993 to 0.99999, greedy equal on five | 0.9990 to 0.9998, greedy all equal | 0.953 to 0.9992 |
-| q4 pack | 0.940 to 0.9989 | 0.964 to 0.983 | 0.83 to 0.97 |
+| q4 pack (round to nearest) | 0.940 to 0.9989 | 0.964 to 0.983 | 0.83 to 0.97 |
+
+q4 moves this model further than it moves the Qwens: on ultrachat's test conversations through its template, against
+the q8 pack, the round-to-nearest q4 pack's KL is 1.16 (the same top token at 66 % of positions), the GPTQ pack's
+(`convert`'s q4 since 2026-11-29, 10.5 minutes) 0.42 (80 %). Where quality matters, the q8 pack.
 
 The audio clips are tones, noise and chirps the model answers with little confidence: 8-bit weights move those answers
 more than they move images (llama.cpp's Q8_0 file: 0.970 to 0.9997). On a tiny checkpoint of its layout, images and
@@ -503,14 +537,15 @@ xpu-serve serve -hf Qwen/Qwen3.5-4B --device GPU
 Optimized:
 
 ```bash
-xpu-serve convert -hf Qwen/Qwen3.5-4B --out ~/models/Qwen3.5-4B-q4 --quant q4 --method awq
+xpu-serve convert -hf Qwen/Qwen3.5-4B --out ~/models/Qwen3.5-4B-q4 --quant q4
 xpu-serve serve ~/models/Qwen3.5-4B-q4 --device GPU --spec mtp --spec-k 2 --kv-dtype i8
 ```
 
 - Less VRAM: `--kv-dtype i8:turbo4`, then `turbo4`, `turbo3` and `turbo2` store the KV cache in fewer bits, each at a
   growing cost in accuracy ([KV cache formats](#kv-cache-formats), measured on this model).
-- `--quant q8` is the pack with no measurable loss. `--method awq` calibrates q4 on the model itself (on the GPU,
-  about a minute), which helps Qwen3.5; without it q4 rounds to nearest.
+- `--quant q8` is the pack with no measurable loss. q4 is rounded by GPTQ (about 5 minutes on the B60): KL from f16
+  0.033 / 0.021 on held-out wiki text and chat against round to nearest's 0.053 / 0.046; `--method awq-gptq` 0.031
+  / 0.019 ([Quantized packs](#quantized-packs)). The MTP head is rounded to nearest.
 - Its GGUF files: [Qwen3.5-4B GGUF](#qwen35-4b-gguf).
 
 Measured:
@@ -594,9 +629,9 @@ xpu-serve serve ~/models/SenseNova-Loop-9B-q4 --device GPU --kv-dtype i8 --ctx 5
 - `--ctx` is capped at the checkpoint's `max_position_embeddings`: 262,144 in the Preview's config. The release's
   config was not read here (gated).
 
-- Closer to the original: `--quant q8` keeps 290 of the original's 300 answers below (q4: 229), at two thirds of
-  q4's speed. `--method awq` on the q4 pack keeps 252 at 11 % less decode speed, and its MTP rounds are slower still
-  (42 tok/s instead of 56).
+- Closer to the original: `--quant q8` keeps 290 of the original's 300 answers below (q4 rounded to nearest: 229;
+  `convert`'s q4 is GPTQ since, not measured here), at two thirds of q4's speed. `--method awq` on the q4 pack keeps
+  252 at 11 % less decode speed, and its MTP rounds are slower still (42 tok/s instead of 56).
 - Less VRAM: `--kv-dtype i8` stores 28 KiB a token instead of 56 (both at 64k below), `turbo4` 14.4 KiB
   ([KV cache formats](#kv-cache-formats)).
 - The MTP head's second draft is accepted less often than Qwen3.5's, so `--spec-k 2` is the best on q4 and q8 (k = 3
@@ -637,7 +672,7 @@ with thinking off (`--readout openjev`, as for [Ornith-1.5-35B-A3B](#ornith-15-3
 | *original, f32 on the CPU* | 98 | 300 | 0 |
 | f16 | 98 | 300 | 0.001 |
 | q8 pack | 95 | 290 | 0.019 |
-| q4 pack | 96 | 229 | 0.184 |
+| q4 pack (round to nearest) | 96 | 229 | 0.184 |
 | q4 pack, AWQ | 112 | 252 | 0.140 |
 
 Checked against the checkpoint's own code in fp32 (transformers 5.18): last-token logits cosine 0.999997 or better at
@@ -848,8 +883,9 @@ xpu-serve serve ~/models/Qwen3-30B-A3B-q4 --device GPU --kv-dtype i8
 
 - Less VRAM: `--kv-dtype i8:turbo4`, then `turbo4`, `turbo3` and `turbo2` store the KV cache in fewer bits, each at a
   growing cost in accuracy ([KV cache formats](#kv-cache-formats)).
-- Closer to the original at q4: `--method awq` on `convert` (2 minutes for Qwen3-8B on the B60) moves the logits
-  about half as far as round to nearest.
+- q4 is rounded by GPTQ (7 minutes for Qwen3-8B on the B60): KL from f16 on held-out text 0.032 against round to
+  nearest's 0.085, 890 of 1,000 MMLU answers kept against 853; `--method awq-gptq` keeps 919 at 11 % less decode
+  speed ([Quantized packs](#quantized-packs)). The table below is of round-to-nearest packs.
 - With thinking on, a forced tool call (`tool_choice` required or named) or a `response_format` waits for the
   thought to close: Qwen 3's template leaves `<think>` to the model, which may open it before the answer.
 
@@ -869,9 +905,9 @@ Against Hugging Face fp32 on the CPU, six prompts (last-token logits; greedy tok
 | Qwen3-0.6B, f16 and f32 | 1 | 32 of 32 on all six |
 | Qwen3-8B, f16 | 0.99999 or more | 32 of 32 on all six |
 | Qwen3-8B, q8 pack | 0.9991 to 0.99997 | 32 of 32 on all six |
-| Qwen3-8B, q4 pack | 0.896 to 0.995 | 4 to 32 |
+| Qwen3-8B, q4 pack (round to nearest) | 0.896 to 0.995 | 4 to 32 |
 | Qwen3-8B, q4 AWQ pack | 0.951 to 0.9993 | 1 to 32 |
-| Qwen3-30B-A3B, q4 pack | 0.770 to 0.997 | 13 to 32 |
+| Qwen3-30B-A3B, q4 pack (round to nearest) | 0.770 to 0.997 | 13 to 32 |
 
 The model code: tiny dense and MoE checkpoints against Hugging Face at cosine 1 (cpu-ref and the GPU, f32).
 
