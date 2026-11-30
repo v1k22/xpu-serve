@@ -2369,4 +2369,19 @@ MUJOCO_GL=egl MUJOCO_EGL_DEVICE_ID=1 python tests/parity/policy/libero_eval.py -
 ```
 
 Each LIBERO scene holds about 650 MB of the GPU it renders on (MUJOCO_EGL_DEVICE_ID picks it): ten scenes beside two
-servers fit a 24 GB B60; forty on one card ran it out of memory until the device was lost.
+servers fit a 24 GB B60; forty on one card ran it out of memory until the device was lost. On the Arc B390 each LIBERO
+process also holds about 1.7 GB of system memory: five beside one server fit a 30 GB laptop, ten did not.
+
+Measured on the Arc B390 (ptl-86, 2026-11-30; LIBERO-Spatial's 10 tasks x 50 initial states, the same episodes and
+noise seeds for each pack; LeRobot reports 97.0 % for the checkpoint):
+
+| | f16 | q8 pack | q4 pack |
+|---|---|---|---|
+| LIBERO-Spatial success | 96.6 % (483 / 500) | 96.8 % (484 / 500) | 96.8 % (484 / 500) |
+| Episodes that differ from f16 | | 4 lost, 5 gained | 6 lost, 7 gained |
+| A call, 3 cameras, p50 | 270.8 ms | 251.3 ms | 245.2 ms |
+
+f16 on LIBERO-Object: 99.6 % (498 / 500; LeRobot 99.0 %). One task (spatial 5, 37 or 38 of 50 at every precision
+and on the Arc Pro B60 too) holds the suite below 100 %. The packs change no outcome beyond chance (exact McNemar
+p = 1.0). The calls are slower than above: this build used oneAPI 2025.3, and pi05_base on it takes 281.7 ms (the
+2026-11-11 code 275.2 ms) at a steady 2.5 GHz, against 243.9 ms on this laptop on 2026-11-08 (TODO.md).

@@ -512,6 +512,10 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       kernels fewer per call, within noise: the Arc B390 pipelines small kernels, under 1 us each unprofiled;
       XS_SYCL_PROFILE's barriers make them look 10x dearer); the gated MLP in column blocks (5.5 ms slower on the
       Arc B390); the expert's keys and values made in place beside the prefix's (within noise)
+- [ ] π0.5 on the Arc B390 (ptl-86, oneAPI 2025.3, 3 cameras, f16, 2.5 GHz without throttling): HEAD takes 281.7 ms
+      with pi05_base where adea654 (2026-11-11) takes 275.2 ms on the same build (alternated launches): bisect the
+      2.4 %. Both are far from 243.9 ms on this laptop on 2026-11-08 and 215 ms on the other one: rebuild with oneAPI
+      2026.2 to tell the toolchain from the host's driver
 - [ ] π0.5 latency, next: the prefix MLP's intermediates (gate and up write 30 MB each that the product reads back;
       a GEMM that multiplies them in registers), its down projection's GEMM (~30 TFLOPS against ~50 for gate / up;
       oneMKL split-K is slower), attention at head_dim 256 without scores in memory, the fixed cost of a few-row

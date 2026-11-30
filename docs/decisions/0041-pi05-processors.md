@@ -46,7 +46,9 @@ cameras at the declared sizes, one camera, and cameras at 360 x 360 and 320 x 24
 
 Prompt token ids equal in every case.
 
-LIBERO success: see model_recipes.md (π0.5 on LIBERO).
+LIBERO success through LeRobot's own evaluation loop (Arc B390, LIBERO-Spatial, 500 episodes each, the same
+episodes and noise seeds): f16 96.6 %, q8 96.8 %, q4 96.8 % (LeRobot reports 97.0 %); f16 on LIBERO-Object 99.6 %
+(LeRobot 99.0 %). Details in model_recipes.md (π0.5 on LIBERO).
 
 ## Not done
 
