@@ -122,7 +122,7 @@ Each model's recipe has its commands and numbers.
 | all-MiniLM-L6-v2 | embedding | `sentence-transformers/all-MiniLM-L6-v2` | original | [recipe](model_recipes.md#all-minilm-l6-v2) |
 | bge-small-en-v1.5 | embedding | `BAAI/bge-small-en-v1.5` | original | [recipe](model_recipes.md#bge-small-en-v15) |
 | nomic-embed-text-v1.5 | embedding | `nomic-ai/nomic-embed-text-v1.5` | original | [recipe](model_recipes.md#nomic-embed-text-v15) |
-| Qwen-Image 2.1 | text to image | `Qwen/Qwen-Image-2.1` | original (text encoder on a second GPU) | [recipe](model_recipes.md#qwen-image-21) |
+| Qwen-Image 2.1 | text to image | `Qwen/Qwen-Image-2.1`, `unsloth/Qwen-Image-2.1-GGUF` | GGUF (Q8_0, one 24 GB card), original (text encoder on a second card) | [recipe](model_recipes.md#qwen-image-21) |
 | π0.5 | robot policy | `lerobot/pi05_base`, `lerobot/pi05_libero_finetuned_v044` | original, q8 pack | [recipe](model_recipes.md#π05) |
 
 "Original" is the Hugging Face checkpoint at f16; a model listed without it is larger than a 24 GB card at f16 and
@@ -538,6 +538,9 @@ open("fox.png","wb").write(base64.b64decode(r["data"][0]["b64_json"]))'
 - Qwen-Image 2.1 makes transparent images when the prompt asks for one (its model card's wording: "This is an RGBA
   image with transparency. ... The image has alpha channel and the background is transparent."); `background` in the
   reply says whether a pixel came out less than opaque.
+- From GGUF files: `convert <dit.gguf> <out> --base Qwen/Qwen-Image-2.1 --text-encoder <qwen3vl.gguf>` makes a
+  pipeline of unsloth's DiT file and a Qwen3-VL text decoder's file, the VAE and the processor taken from the release
+  (Q8_0 of both: 17.7 GB, one 24 GB card).
 - `run <dir> --prompt "..." --out fox.png [--size 1024x1024 --steps 40 --seed 42]` writes one image; `bench <dir>`
   times the text encoder, the prefix, a flow step and the decoder. Decision
   [0042](docs/decisions/0042-text-to-image.md) has the details.

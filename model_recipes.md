@@ -2334,10 +2334,29 @@ Checked against diffusers 0.42 in float32 on the CPU (`tests/parity/image/qwen_i
 RGBA bytes mean |diff| 0.02 to 0.38. On a tiny pipeline of the same code (two layers, random weights) at f32 the
 bytes are identical.
 
-What the GGUF files and quantization keep, measured with diffusers on one B60 (1024 x 1024, 40 steps, 4 prompts, a
-seed, LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): unsloth's
-Qwen-Image-2.1-GGUF F16 0.005, Q8_0 (7.6 GB) 0.007, Q6_K 0.013, Q5_K_M 0.024, Q4_K_M (4.2 GB) 0.086, Q2_K 0.348
-(lettering breaks). xpu-serve does not import those files yet.
+#### Qwen-Image 2.1 GGUF
+
+The default way to serve it on one 24 GB card: unsloth's DiT file at Q8_0 and a Qwen3-VL-8B-Instruct text decoder's
+file at Q8_0 (the release's text encoder is stock Qwen3-VL-8B-Instruct, byte for byte), imported into a pipeline with
+the release's VAE, processor and scheduler:
+
+```bash
+hf download unsloth/Qwen-Image-2.1-GGUF qwen-image-2.1-Q8_0.gguf --local-dir ~/models/qi-gguf
+hf download unsloth/Qwen3-VL-8B-Instruct-GGUF Qwen3-VL-8B-Instruct-Q8_0.gguf --local-dir ~/models/qi-gguf
+xpu-serve convert ~/models/qi-gguf/qwen-image-2.1-Q8_0.gguf ~/models/qwen-image-q8 --base Qwen/Qwen-Image-2.1 \
+  --text-encoder ~/models/qi-gguf/Qwen3-VL-8B-Instruct-Q8_0.gguf
+xpu-serve serve ~/models/qwen-image-q8 --device GPU.0
+```
+
+The pack is 17.7 GB (the DiT 7.2, the text encoder 8.2, the VAE 1.3 at fp32); on the device 15.4 GB of weights (the
+DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60: a 1024 x 1024 image of 40 steps in
+75.1 s (1.78 s a step). Against the release at f16 with the same seed and prompt (two cards): PSNR 43.0 dB, mean
+|pixel difference| 0.47 of 255.
+
+What each of unsloth's DiT files keeps, measured with diffusers on one B60 (1024 x 1024, 40 steps, 4 prompts, a seed,
+LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): F16 (14.2 GB) 0.005, Q8_0
+(7.6 GB) 0.007, Q6_K_XL 0.011, Q6_K 0.013, Q5_K_M 0.024, Q5_K_S 0.062, Q4_K_M (4.2 GB) 0.086, Q3_K_M 0.178, Q2_K
+(2.5 GB) 0.348, its lettering broken. Any of them imports the same way.
 
 ## Robot policy
 

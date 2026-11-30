@@ -638,11 +638,12 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       Conv2d in bands of output rows, a head past 512 channels on the GEMM path
 - [x] OpenAI's images API with vLLM-Omni's fields (seed, num_inference_steps, negative_prompt, true_cfg_scale), PNG
       and JPEG, every other field refused by name
-- [ ] GGUF files of the DiT (unsloth/Qwen-Image-2.1-GGUF: no metadata, ComfyUI's names, gate and up fused, txt_in in
-      BF16), with the release's text encoder, VAE and processor; Q8_0 as the default (LPIPS 0.007 against bf16, under
-      the 0.011 of fp16 arithmetic; 7.6 GB); Qwen3-VL GGUF files for the text encoder (`qwen3vl`)
-- [ ] q8 / q4 packs of a pipeline (`convert`: the denoiser's and the text encoder's matmuls), so one 24 GB card
-      holds the whole model
+- [x] GGUF files of the DiT (unsloth/Qwen-Image-2.1-GGUF: no metadata, ComfyUI's names, gate and up fused, txt_in in
+      BF16) and of Qwen3-VL's text decoder (`qwen3vl`), with the release's VAE and processor (`convert --base
+      --text-encoder`); Q8_0 of both on one B60, PSNR 43 dB against the release at f16
+- [ ] Serve a DiT's GGUF file by its path or `-hf unsloth/Qwen-Image-2.1-GGUF:Q8_0` (the base and the text decoder's
+      file found as companions, imported into the cache once)
+- [ ] q8 / q4 packs of the release (`convert`: the denoiser's and the text encoder's matmuls; refused by name now)
 - [ ] Speed: f16 activations in the step program (a static step per image size, or the backend's f16 planning over
       `kT`), attention after the cache without copying the step's keys (the fused kernel reading two buffers), the
       VAE's convolutions without unfolding (an implicit-GEMM kernel on the matrix engines), fused modulated norms and

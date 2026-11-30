@@ -11,6 +11,7 @@
 // A model's MTP head can come in a file of its own (`convert --mtp`): the plan then draws its tensors from two files,
 // and is the plan of a model file that held the head.
 
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <optional>
@@ -126,5 +127,17 @@ double config_number(const gguf::Value& v);
 
 // The values of rows [first, first + rows) of a float tensor (F32, F16, BF16), as f32.
 std::vector<float> float_rows(const gguf::TensorInfo& t, int64_t first, int64_t rows);
+
+// The import driver's pieces (gguf_import.cpp), for an import that writes several packs (an image pipeline's
+// components): what no importer reads but would change a file's meaning, refused (`type`: the file's general.type
+// when it says one); every row of every tensor of the files imported once; a plan written into `out` (created): its
+// tensors in one model.safetensors, config.json, its other files, and xpu_pack.json with `source` and `converter`.
+void check_file(const gguf::File& f, std::string_view type = "model");
+void check_plan_coverage(const std::vector<const gguf::File*>& files, const ImportPlan& plan);
+void write_pack(const std::filesystem::path& out, ImportPlan& plan, const nlohmann::ordered_json& source,
+                const std::string& converter);
+// A file of Qwen-Image 2.1's DiT (no metadata, the denoiser's tensors under "model.diffusion_model."), which only
+// import_image_gguf reads.
+bool is_image_denoiser_file(const gguf::File& file);
 
 }  // namespace xs::gguf_import

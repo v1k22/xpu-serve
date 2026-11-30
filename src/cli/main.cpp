@@ -378,6 +378,45 @@ bool wants_help(const Args& a, const char* command, const char* summary) {
 // `convert <file.gguf> <out-dir>` (or `--out <dir>`), or `convert --hf <org/name:QUANT> <out-dir>`: the file's tensors
 // go into the pack as it stores them, so the quantization options have nothing to choose and are refused by name.
 // `rest`: the positionals after the model.
+// A model given as a directory, a GGUF file or a Hugging Face spec (org/name, org/name:QUANT), on disk.
+hub::SourceFiles files_of(const std::string& value) {
+    hub::ModelSpec spec;
+    if (std::filesystem::exists(value)) {
+        spec.path = value;
+    } else {
+        spec.hf = value;
+    }
+    return hub::source_files(spec, hub::FileRole::Model, source_options());
+}
+
+// A DiT's GGUF file with --base: the pipeline's pack (gguf_import::import_image_gguf).
+int convert_image_gguf(const Args& a, const hub::SourceFiles& files, const std::string& out) {
+    gguf_import::ImageImportOptions o;
+    o.source = files.gguf;
+    o.base = hub::model_dir(files_of(a.get("base")), source_options()).dir;
+    if (a.has("text-encoder")) {
+        const hub::SourceFiles te = files_of(a.get("text-encoder"));
+        XS_CHECK(!te.gguf.empty(), "--text-encoder must be a GGUF file (or org/name:QUANT), got '",
+                 a.get("text-encoder"), "'");
+        o.text_encoder = te.gguf;
+    }
+    o.output = out;
+    o.converter = std::string("xpu-serve ") + XS_VERSION;
+    const gguf_import::ImportReport r = gguf_import::import_image_gguf(o);
+    std::printf("imported %s%s into a %s pipeline, %lld tensors\n", o.source.filename().string().c_str(),
+                o.text_encoder.empty() ? "" : (" and " + o.text_encoder.filename().string()).c_str(),
+                r.architecture.c_str(), static_cast<long long>(r.tensors));
+    for (const gguf_import::FormatShare& f : r.formats) {
+        std::printf("  %-8s %5lld tensors  %5.1f %% of the weights  %7.3f GB\n", f.format.c_str(),
+                    static_cast<long long>(f.tensors),
+                    r.weights > 0 ? 100.0 * static_cast<double>(f.weights) / static_cast<double>(r.weights) : 0.0,
+                    static_cast<double>(f.bytes) / 1e9);
+    }
+    std::printf("wrote %s: %.2f GB (the base's files linked where they could be)\n", o.output.string().c_str(),
+                static_cast<double>(r.output_bytes) / 1e9);
+    return 0;
+}
+
 int convert_gguf(const Args& a, const hub::SourceFiles& files, const std::vector<std::string>& rest) {
     for (const char* flag :
          {"target", "quant", "group", "q8", "scope", "method", "calib", "calib-tokens", "calib-sample", "backend",
@@ -390,6 +429,11 @@ int convert_gguf(const Args& a, const hub::SourceFiles& files, const std::vector
         fail("usage: xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>], or "
              "convert --hf <org/name:QUANT> <out-dir>");
     }
+    if (a.has("base")) {
+        XS_CHECK(!a.has("mtp") && !a.has("mmproj"), "convert: --mtp and --mmproj are a language model's, not --base's");
+        return convert_image_gguf(a, files, rest.empty() ? a.get("out") : rest[0]);
+    }
+    XS_CHECK(!a.has("text-encoder"), "convert: --text-encoder goes with --base (an image pipeline's DiT file)");
     gguf_import::ImportOptions o;
     o.source = files.gguf;
     o.output = rest.empty() ? a.get("out") : rest[0];
@@ -439,6 +483,12 @@ int cmd_convert(const std::vector<std::string>& argv) {
         .value("mmproj",
                "a GGUF file: the model's vision tower from this file of its own (llama.cpp's mmproj; default: the one "
                "beside the file, or its repository's, for a model whose import reads one)")
+        .value("base",
+               "a GGUF file of an image pipeline's DiT (Qwen-Image 2.1's): the pipeline (a directory, or org/name) "
+               "whose text encoder, VAE, processor and scheduler the pack takes")
+        .value("text-encoder",
+               "with --base: the text encoder from this GGUF file (Qwen3-VL's text decoder, or org/name:QUANT) in "
+               "place of the base's")
         .value("hf",
                "instead of <model-dir>: a Hugging Face repository, downloaded into the Hugging Face cache (org/name), "
                "or one GGUF file of it (org/name:QUANT; its MTP head too, when the repository publishes it apart)")
@@ -452,7 +502,9 @@ int cmd_convert(const std::vector<std::string>& argv) {
             "       xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>]   (a GGUF "
             "file, its tensors as the file stores them: of the options, only --out, --mtp, --mmproj and --log-level "
             "apply)\n"
-            "       xpu-serve convert --hf <org/name> --out <dir> [options], or --hf <org/name:QUANT> <out-dir>")) {
+            "       xpu-serve convert --hf <org/name> --out <dir> [options], or --hf <org/name:QUANT> <out-dir>\n"
+            "       xpu-serve convert <dit.gguf> <out-dir> --base <pipeline> [--text-encoder <text.gguf>]   (an image "
+            "pipeline from GGUF files)")) {
         return 0;
     }
     log::set_level(log::parse_level(a.get("log-level")));
@@ -461,6 +513,9 @@ int cmd_convert(const std::vector<std::string>& argv) {
     if (spec.path.empty() && spec.hf.empty()) fail("usage: xpu-serve convert <model-dir> --out <dir> [options]");
     const hub::SourceFiles files = hub::source_files(spec, hub::FileRole::Model, source_options());
     if (!files.gguf.empty()) return convert_gguf(a, files, rest);
+    if (a.has("base") || a.has("text-encoder")) {
+        fail("convert: --base and --text-encoder go with a GGUF file of an image pipeline's DiT");
+    }
     if (!rest.empty()) fail("convert: the pack of a checkpoint goes to --out <dir>");
     ConvertOptions o;
     o.source = hub::model_dir(files, source_options()).dir;

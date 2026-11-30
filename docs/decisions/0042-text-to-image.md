@@ -50,6 +50,11 @@ decoder from 64 latent channels to RGBA pixels at 16 times their size. Three thi
   other's too, by the generator's device). n images take seeds seed, seed + 1, and so on.
 - The text encoder may sit on another device (`--text-encoder-device`): the release at f16 is 31 GB, the denoiser
   and the decoder 14.7 of it.
+- GGUF files are the default way to one card. Unsloth's Qwen-Image-2.1-GGUF holds the DiT alone, without any
+  metadata (ComfyUI's layout); `convert <dit.gguf> <out> --base <pipeline> --text-encoder <qwen3vl.gguf>` makes a
+  pipeline of it and a Qwen3-VL text decoder's file, each a pack of its own, the VAE, processor and scheduler from the
+  base. Q8_0 of the DiT is within the noise of fp16 arithmetic (diffusers: LPIPS 0.007 against bf16, where fp16
+  compute of the same weights gives 0.011), Q4_K_M is not (0.086): Q8_0 is the recipe's.
 
 ## Evidence
 

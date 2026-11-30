@@ -58,4 +58,17 @@ struct ImportReport {
 
 ImportReport import_gguf(const ImportOptions& options);
 
+// A text-to-image pipeline from GGUF files (convert/gguf/qwen_image.cpp): its denoiser from a DiT's file (one without
+// metadata, as unsloth's Qwen-Image-2.1-GGUF files are), its text encoder from a text decoder's file or the base
+// pipeline's, everything else from the base pipeline (diffusers' layout: its files linked when they share a file
+// system, else copied). The pack is a pipeline of the same layout, the GGUF components packs of their own.
+struct ImageImportOptions {
+    std::filesystem::path source;        // the DiT's .gguf
+    std::filesystem::path base;          // the pipeline the rest comes from
+    std::filesystem::path text_encoder;  // a .gguf of the text encoder (Qwen3-VL's: qwen3vl), or empty: the base's
+    std::filesystem::path output;        // created; must not exist or be empty
+    std::string converter = "xpu-serve";
+};
+ImportReport import_image_gguf(const ImageImportOptions& options);
+
 }  // namespace xs::gguf_import

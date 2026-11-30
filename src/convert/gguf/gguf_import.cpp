@@ -268,6 +268,42 @@ void Architecture::add_projector(ImportPlan&, const gguf::File&, const gguf::Fil
 
 std::optional<std::string> Architecture::adapter_target(std::string_view) const { return std::nullopt; }
 
+void check_file(const gguf::File& f, std::string_view type) { check_general(f, type); }
+
+void check_plan_coverage(const std::vector<const gguf::File*>& files, const ImportPlan& plan) {
+    check_coverage(files, plan);
+}
+
+void write_pack(const fs::path& out, ImportPlan& plan, const nlohmann::ordered_json& source,
+                const std::string& converter) {
+    std::sort(plan.tensors.begin(), plan.tensors.end(),
+              [](const PackTensor& a, const PackTensor& b) { return a.name < b.name; });
+    std::vector<OutUnit> units;
+    nlohmann::ordered_json manifest_tensors = nlohmann::ordered_json::object();
+    for (size_t i = 0; i < plan.tensors.size(); ++i) {
+        const PackTensor& p = plan.tensors[i];
+        if (i > 0 && plan.tensors[i - 1].name == p.name) fail("gguf import: two tensors become '", p.name, "'");
+        units.push_back(unit(p));
+        if (p.source->dtype == DType::Block) {
+            manifest_tensors[p.name] = {{"format", block_format_name(p.source->block)}, {"shape", p.shape}};
+        }
+    }
+    fs::create_directories(out);
+    log::info("gguf: writing ", units.size(), " tensors to ", (out / "model.safetensors").string());
+    write_safetensors(out / "model.safetensors", units, {{"format", "pt"}});
+    write_json(out / "config.json", plan.config, 2);
+    for (const auto& [path, json] : plan.files) {
+        fs::create_directories((out / path).parent_path());
+        write_json(out / path, json, 2);
+    }
+    nlohmann::ordered_json manifest;
+    manifest["pack_version"] = kPackVersion;
+    manifest["converter"] = converter;
+    manifest["source"] = source;
+    manifest["tensors"] = std::move(manifest_tensors);
+    write_json(out / kPackManifest, manifest, 1);
+}
+
 ImportReport import_gguf(const ImportOptions& o) {
     if (fs::exists(o.output) && !fs::is_empty(o.output)) {
         fail("convert: '", o.output.string(), "' exists and is not empty");
@@ -280,6 +316,10 @@ ImportReport import_gguf(const ImportOptions& o) {
         mtp.emplace(o.mtp);
         check_general(*mtp);
         files.push_back(&*mtp);
+    }
+    if (file.find("general.architecture") == nullptr && is_image_denoiser_file(file)) {
+        fail("'", o.source.filename().string(), "' is Qwen-Image 2.1's DiT alone: import it into a pipeline with ",
+             "`xpu-serve convert <file.gguf> <out-dir> --base Qwen/Qwen-Image-2.1 [--text-encoder <qwen3vl.gguf>]`");
     }
     const std::string architecture(file.get_string("general.architecture"));
     const Architecture& arch = find_architecture(architecture);
@@ -314,27 +354,18 @@ ImportReport import_gguf(const ImportOptions& o) {
                   plan.left_out.front()->name, " to ", plan.left_out.back()->name);
     }
 
-    std::sort(plan.tensors.begin(), plan.tensors.end(),
-              [](const PackTensor& a, const PackTensor& b) { return a.name < b.name; });
-    std::vector<OutUnit> units;
-    nlohmann::ordered_json manifest_tensors = nlohmann::ordered_json::object();
-    for (size_t i = 0; i < plan.tensors.size(); ++i) {
-        const PackTensor& p = plan.tensors[i];
-        if (i > 0 && plan.tensors[i - 1].name == p.name) fail("gguf import: two tensors become '", p.name, "'");
-        units.push_back(unit(p));
-        if (p.source->dtype == DType::Block) {
-            manifest_tensors[p.name] = {{"format", block_format_name(p.source->block)}, {"shape", p.shape}};
-        }
+    nlohmann::ordered_json source;
+    source["name"] = source_name(file);
+    source["format"] = "gguf";
+    source["model_type"] = plan.config.value("model_type", "");
+    source["general.architecture"] = architecture;
+    for (const char* key : {"general.name", "general.quantized_by"}) {
+        if (const gguf::Value* v = file.find(key)) source[key] = std::string(v->as_string());
     }
-
-    fs::create_directories(o.output);
-    log::info("gguf: writing ", units.size(), " tensors to ", (o.output / "model.safetensors").string());
-    write_safetensors(o.output / "model.safetensors", units, {{"format", "pt"}});
-    write_json(o.output / "config.json", plan.config, 2);
-    for (const auto& [path, json] : plan.files) {
-        fs::create_directories((o.output / path).parent_path());
-        write_json(o.output / path, json, 2);
-    }
+    if (const gguf::Value* v = file.find("general.file_type")) source["general.file_type"] = v->as_int();
+    if (mtp) source["mtp"] = source_name(*mtp);
+    if (mmproj) source["mmproj"] = source_name(*mmproj);
+    write_pack(o.output, plan, source, o.converter);
     if (tokenizer) {
         const fs::path dir = o.output / plan.tokenizer_dir;
         fs::create_directories(dir);
@@ -350,24 +381,6 @@ ImportReport import_gguf(const ImportOptions& o) {
         // than when the pack is served.
         tok::Tokenizer::load(dir);
     }
-
-    nlohmann::ordered_json manifest;
-    manifest["pack_version"] = kPackVersion;
-    manifest["converter"] = o.converter;
-    nlohmann::ordered_json source;
-    source["name"] = source_name(file);
-    source["format"] = "gguf";
-    source["model_type"] = plan.config.value("model_type", "");
-    source["general.architecture"] = architecture;
-    for (const char* key : {"general.name", "general.quantized_by"}) {
-        if (const gguf::Value* v = file.find(key)) source[key] = std::string(v->as_string());
-    }
-    if (const gguf::Value* v = file.find("general.file_type")) source["general.file_type"] = v->as_int();
-    if (mtp) source["mtp"] = source_name(*mtp);
-    if (mmproj) source["mmproj"] = source_name(*mmproj);
-    manifest["source"] = std::move(source);
-    manifest["tensors"] = std::move(manifest_tensors);
-    write_json(o.output / kPackManifest, manifest, 1);
 
     ImportReport report;
     report.architecture = architecture;

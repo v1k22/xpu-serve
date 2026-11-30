@@ -22,6 +22,7 @@
 #include "models/config_util.h"
 #include "models/decision.h"
 #include "models/model.h"
+#include "models/image_model.h"
 #include "models/policy.h"
 #include "quant/quant.h"
 #include "util/error.h"
@@ -307,7 +308,9 @@ std::map<std::string, DType> plan_graph_formats(const graph::Graph& g, const Wei
 ConvertReport convert_model(const ConvertOptions& o) {
     XS_CHECK(o.format == DType::Q4 || o.format == DType::Q8, "convert: the format must be q4 or q8, got ",
              dtype_name(o.format));
-    if (!fs::exists(o.source / "config.json")) fail("convert: '", o.source.string(), "' has no config.json");
+    if (!fs::exists(o.source / "config.json") && !is_image_pipeline(o.source)) {
+        fail("convert: '", o.source.string(), "' has no config.json");
+    }
     if (fs::exists(o.source / kPackManifest)) fail("convert: '", o.source.string(), "' is already a pack");
     if (fs::exists(o.output) && !fs::is_empty(o.output)) {
         fail("convert: '", o.output.string(), "' exists and is not empty");
@@ -316,6 +319,10 @@ ConvertReport convert_model(const ConvertOptions& o) {
 
     const bool drafter = !o.target.empty();
     const ModelKind kind = drafter ? ModelKind::Language : model_kind(o.source);
+    if (kind == ModelKind::Image) {
+        fail("convert: '", o.source.string(), "' is an image pipeline: q8 / q4 packs of one are not supported yet; ",
+             "its DiT's GGUF files import with --base");
+    }
     if (kind == ModelKind::Embedding) {
         fail("convert: '", o.source.string(), "' is an embedding model, served from its checkpoint: packs of one are ",
              "not supported");
