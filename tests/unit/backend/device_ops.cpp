@@ -110,9 +110,9 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         w.add("wg", rng.uniform(DType::F16, {n, k}, 2.0f * scale));
         w.add("wu", rng.uniform(DType::F16, {n, k}, scale));
         w.add("wd", rng.uniform(DType::F16, {d, n}, 1.0f / std::sqrt(static_cast<float>(n))));
-        // 50 rows: the GEMMs and the product pass; 200 and 700 the two shapes of geglu_gemm's work-groups (and row
-        // tails); x straight from an input (converted for the kernel) or computed (kept in f16); the product read by
-        // a residual GEMM (kept in f16) or an output (f32)
+        // 50 rows: few_gemm_geglu; 200 and 700 the two shapes of geglu_gemm's work-groups (and row tails); x
+        // straight from an input (converted for the kernel) or computed (kept in f16); the product read by a residual
+        // GEMM (kept in f16) or an output (f32)
         for (const int64_t m : {50, 200, 700}) {
             for (const bool computed : {false, true}) {
                 for (const bool to_output : {false, true}) {
@@ -199,6 +199,48 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
             const dev::Tolerance tol = dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3});
             CHECK(dev::close("packed q, k, v", out.at("qkv"), qkv, tol));
             CHECK(dev::close("packed gelu, residual", out.at("out"), expected, tol));
+        }
+    }
+
+    TEST_CASE("few-row packed GEMMs: matmuls of one x in one launch (f32 and f16 outputs), gated residuals") {
+        test::TensorRng rng(56);
+        const int64_t k = 256, n = 192, d = 64;
+        test::MemoryWeights w;
+        const float sk = 1.0f / std::sqrt(static_cast<float>(k));
+        for (const char* name : {"wa", "wb", "wc"}) w.add(name, rng.uniform(DType::F16, {n, k}, sk));
+        w.add("wr", rng.uniform(DType::F16, {d, n}, 1.0f / std::sqrt(static_cast<float>(n))));
+        const HostTensor gate = rng.uniform(DType::F32, {d});
+        for (const int64_t m : {12, 50, 64}) {  // row tiles of 2, 7 and 8
+            CAPTURE(m);
+            const HostTensor x = rng.uniform(DType::F32, {m, k});
+            const HostTensor res = rng.uniform(DType::F32, {m, d});
+            Graph g;
+            const std::vector<float> zero(static_cast<size_t>(k), 0.0f);
+            const Value xv =
+                g.add(g.input("x", DType::F32, {m, k}), g.constant(HostTensor::from_vector(DType::F32, {k}, zero)));
+            const Value a = g.matmul(xv, g.weight(w, "wa"));
+            const Value b = g.matmul(xv, g.weight(w, "wb"));
+            const Value c = g.matmul(xv, g.weight(w, "wc"));
+            g.output("a", a);  // f32
+            // b read by a GEMM (kept in f16), c by a gated residual: one launch writes a, b and c
+            const Value r = g.matmul(b, g.weight(w, "wr"));
+            const Value h = g.add(g.input("res", DType::F32, {m, d}), g.mul(r, g.constant(gate)));
+            g.output("h", h);
+            g.output("c", g.mul(c, c));
+            const TensorMap out = dev::run(g, w, {{"x", x}, {"res", res}});
+            const Tensor64 x64 = to_f64(x);
+            const Tensor64 a64 = test::ref::matmul(x64, to_f64(w.tensor("wa")));
+            const Tensor64 b64 = test::ref::matmul(x64, to_f64(w.tensor("wb")));
+            const Tensor64 c64 = test::ref::matmul(x64, to_f64(w.tensor("wc")));
+            const Tensor64 r64 = test::ref::matmul(b64, to_f64(w.tensor("wr")));
+            Tensor64 h64 = to_f64(res);
+            for (int64_t i = 0; i < h64.numel(); ++i) h64[i] += static_cast<double>(gate.data<float>()[i % d]) * r64[i];
+            Tensor64 cc = c64;
+            for (double& v : cc.data) v *= v;
+            const dev::Tolerance tol = dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3});
+            CHECK(dev::close("few a", out.at("a"), a64, tol));
+            CHECK(dev::close("few gated residual", out.at("h"), h64, tol));
+            CHECK(dev::close("few c", out.at("c"), cc, dev::tolerance({1e-5, 1e-4}, {8e-3, 8e-3})));
         }
     }
 

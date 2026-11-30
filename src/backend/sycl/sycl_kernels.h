@@ -382,6 +382,38 @@ bool packed_gemm_fits(int64_t m, std::span<const int64_t> ns, int64_t k, PackedE
 void packed_gemm(sycl::queue& q, const half* x, const void* packed, std::span<const PackedPart> parts, int64_t m,
                  int64_t k, PackedEpi epi);
 
+// Few-row GEMMs (kGemvMaxRows < M <= kQuantGemmMaxRows) for f16 weights packed once in their streaming order
+// (sycl_few_gemm.cpp): x f16 [M, K] (64-byte aligned) times several weights of one x, each its own output and dtype
+// (few_gemm_parts); out_f32 = r + g[n] * (x @ W^T) (few_gemm_residual, r and out distinct); f16 gelu_tanh(x @ Wg^T)
+// * (x @ Wu^T) (few_gemm_geglu). A layout is for NQ feature tiles a work-group: 1 for parts and the residual, 2 for
+// the GeGLU pair (its N_packed twice N). The partial sums of a K split add in a fixed order.
+struct FewLayout {
+    int nq = 2;
+    int split = 1;
+    int steps = 0;
+    int L = 0;  // K steps a sub-group
+    int U = 0;  // units (feature groups x split)
+    int64_t rows = 0;  // of 16 dwords
+};
+struct FewOut {
+    void* y = nullptr;
+    int64_t n = 0;
+    bool f16 = false;
+};
+FewLayout few_gemm_layout(int64_t n_packed, int64_t k, int nq);
+size_t few_gemm_bytes(const FewLayout& l);
+bool few_gemm_fits(int64_t m, int64_t n_packed, int64_t k, int nq);
+void few_gemm_pack(sycl::queue& q, std::span<const half* const> w, std::span<const int64_t> ns, int64_t k,
+                   const FewLayout& l, void* packed);
+void few_gemm_pack_geglu(sycl::queue& q, const half* wg, const half* wu, int64_t n, int64_t k, const FewLayout& l,
+                         void* packed);
+void few_gemm_parts(sycl::queue& q, const half* x, int64_t m, int64_t k, const void* packed, const FewLayout& l,
+                    std::span<const FewOut> outs);
+void few_gemm_residual(sycl::queue& q, const half* x, int64_t m, int64_t k, const void* packed, const FewLayout& l,
+                       int64_t n, const float* r, const float* g, float* out);
+void few_gemm_geglu(sycl::queue& q, const half* x, int64_t m, int64_t k, const void* packed, const FewLayout& l,
+                    int64_t n, half* out);
+
 // y [M, N] = gelu_tanh(x @ Wg^T) * (x @ Wu^T) on the matrix engines, neither product written (sycl_geglu_gemm.cpp):
 // x f16 [M, K], the pair packed by geglu_pack from Wg, Wu f16 [N, K] into geglu_packed_bytes(N, K) of device memory.
 bool geglu_gemm_fits(int64_t m, int64_t n, int64_t k);

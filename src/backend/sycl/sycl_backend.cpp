@@ -1507,6 +1507,7 @@ private:
         act_mul_.assign(nodes.size(), -1);
         geglu_.assign(nodes.size(), 0);
         packed_only_.assign(nodes.size(), 0);
+        packed_mm_.assign(nodes.size(), 0);
         conv_silu_.assign(nodes.size(), 0);
         norm_bias_.assign(nodes.size(), -1);
         norm_shift_.assign(nodes.size(), 0);
@@ -1690,12 +1691,84 @@ private:
             if (std::any_of(d.begin(), d.end(), [](int64_t v) { return v == kT || v == kL; })) return 0;
             return numel(d) / k;
         };
-        // a weight leaf of f16 read by this matmul alone
+        // a weight leaf of f16 (its other readers may take the plain one: settle_packed)
         const auto own_weight = [&](const Value& w) {
             const auto wn = static_cast<size_t>(w.node);
-            return nodes[wn].kind == OpKind::Weight && readers[wn] == 1 && dtype_[wn][0] == DType::F16 &&
-                   graph_.type(w).shape.size() == 2;
+            return nodes[wn].kind == OpKind::Weight && dtype_[wn][0] == DType::F16 && graph_.type(w).shape.size() == 2;
         };
+        // a few rows: gated residuals Add(h, Mul(x @ W^T, g)) with g a [N] row, as one launch each
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& a = nodes[i];
+            if (a.kind != OpKind::Add || fused_[i] != Fused::No || mm_add_[i] >= 0 || norm_bias_[i] >= 0 ||
+                act_mul_[i] >= 0)
+                continue;
+            for (size_t side = 0; side < 2; ++side) {
+                const Value h = a.inputs[side];
+                const auto mul = static_cast<size_t>(a.inputs[1 - side].node);
+                if (a.inputs[1 - side].index != 0 || nodes[mul].kind != OpKind::Mul || readers[mul] != 1 ||
+                    fused_[mul] != Fused::No || act_mul_[mul] >= 0 || geglu_[mul] != 0)
+                    continue;
+                for (size_t s2 = 0; s2 < 2; ++s2) {
+                    const auto mm = static_cast<size_t>(nodes[mul].inputs[s2].node);
+                    const Value gv = nodes[mul].inputs[1 - s2];
+                    if (nodes[mul].inputs[s2].index != 0 || nodes[mm].kind != OpKind::MatMul || readers[mm] != 1 ||
+                        fused_[mm] != Fused::No || !own_weight(nodes[mm].inputs[1]))
+                        continue;
+                    const Dims& ws = graph_.type(nodes[mm].inputs[1]).shape;
+                    const int64_t m = static_rows(nodes[mm].inputs[0], ws[1]);
+                    const OpKind gk = nodes[static_cast<size_t>(gv.node)].kind;
+                    if (m == 0 || (gk != OpKind::Constant && gk != OpKind::Weight) || dt(gv) != DType::F32 ||
+                        graph_.type(gv).shape != Dims{ws[0]} || dt(h) != DType::F32 ||
+                        graph_.type(h).shape != graph_.type(Value{static_cast<int32_t>(mm), 0}).shape ||
+                        !sycl_be::few_gemm_fits(m, ws[0], ws[1], 1))
+                        continue;
+                    PackedGroup grp{static_cast<int32_t>(i), nodes[mm].inputs[0], ws[1], sycl_be::PackedEpi::F32,
+                                    {PackedMember{static_cast<int32_t>(i), nodes[mm].inputs[1], Value{-1, 0}, ws[0]}}};
+                    grp.kind = PackedKind::FewResidual;
+                    grp.r = h;
+                    grp.g = gv;
+                    pk_of_[i] = static_cast<int32_t>(pk_groups_.size());
+                    pk_groups_.push_back(grp);
+                    fused_[mm] = Fused::Skip;
+                    fused_[mul] = Fused::Skip;
+                    packed_mm_[mm] = 1;
+                    reads_[mm].clear();
+                    reads_[mul].clear();
+                    reads_[i] = {nodes[mm].inputs[0], nodes[mm].inputs[1], h, gv};
+                    break;
+                }
+                if (pk_of_[i] >= 0) break;
+            }
+        }
+        // a few rows: matmuls of one x in one launch, each output in its own dtype
+        std::map<std::pair<int32_t, int32_t>, size_t> few_open;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& mm = nodes[i];
+            if (mm.kind != OpKind::MatMul || fused_[i] != Fused::No || !own_weight(mm.inputs[1])) continue;
+            const Dims& ws = graph_.type(mm.inputs[1]).shape;
+            const int64_t m = static_rows(mm.inputs[0], ws[1]);
+            if (m == 0 || !sycl_be::few_gemm_fits(m, ws[0], ws[1], 1)) continue;
+            const auto key = std::make_pair(mm.inputs[0].node, mm.inputs[0].index);
+            auto it = few_open.find(key);
+            if (it != few_open.end()) {
+                const PackedGroup& g = pk_groups_[it->second];
+                int64_t n = ws[0];
+                for (const PackedMember& p : g.parts) n += p.n;
+                if (g.k != ws[1] || g.parts.size() >= 4 || !sycl_be::few_gemm_fits(m, n, ws[1], 1)) it = few_open.end();
+            }
+            if (it == few_open.end()) {
+                it = few_open.insert_or_assign(key, pk_groups_.size()).first;
+                PackedGroup grp{static_cast<int32_t>(i), mm.inputs[0], ws[1], sycl_be::PackedEpi::F16, {}};
+                grp.kind = PackedKind::FewParts;
+                pk_groups_.push_back(grp);
+            }
+            PackedGroup& g = pk_groups_[it->second];
+            g.parts.push_back(PackedMember{static_cast<int32_t>(i), mm.inputs[1], Value{-1, 0}, ws[0]});
+            g.lead = std::min(g.lead, static_cast<int32_t>(i));
+            pk_of_[i] = static_cast<int32_t>(it->second);
+            packed_mm_[i] = 1;
+            reads_[i] = {mm.inputs[0], mm.inputs[1]};
+        }
         // residual GEMMs that accumulate in place
         for (size_t i = 0; i < nodes.size(); ++i) {
             if (mm_add_[i] < 0) continue;
@@ -1707,6 +1780,7 @@ private:
             const std::span<const int64_t> ns(&n, 1);
             if (m == 0 || !sycl_be::packed_gemm_fits(m, ns, ws[1], sycl_be::PackedEpi::AccF32)) continue;
             pk_of_[i] = static_cast<int32_t>(pk_groups_.size());
+            packed_mm_[static_cast<size_t>(mm_add_[i])] = 1;
             pk_groups_.push_back(PackedGroup{static_cast<int32_t>(i), reads_[i][1], ws[1], sycl_be::PackedEpi::AccF32,
                                              {PackedMember{static_cast<int32_t>(i), w, Value{-1, 0}, n}}});
         }
@@ -1774,6 +1848,7 @@ private:
             g.parts.push_back(PackedMember{static_cast<int32_t>(out), mm.inputs[1], bias, n});
             g.lead = std::min(g.lead, static_cast<int32_t>(out));
             pk_of_[out] = static_cast<int32_t>(it->second);
+            packed_mm_[i] = 1;
             fused_[i] = out != i ? Fused::Skip : Fused::No;
             if (out != i) reads_[i].clear();
             if (gelu) {  // the bias Add runs in the epilogue too
@@ -1784,8 +1859,27 @@ private:
             reads_[out] = {mm.inputs[0], mm.inputs[1]};
             if (bias.node >= 0) reads_[out].push_back(bias);
         }
-        for (const PackedGroup& g : pk_groups_) {
-            for (const PackedMember& p : g.parts) packed_only_[static_cast<size_t>(p.weight.node)] = 1;
+    }
+
+    // A weight goes to the device only packed when every op that reads it is a matmul a packed kernel runs (a flow
+    // step's layers read the same weights); otherwise its plain copy is uploaded too.
+    void settle_packed() {
+        const auto& nodes = graph_.nodes();
+        packed_only_.assign(nodes.size(), 0);
+        std::vector<uint8_t> plain(nodes.size(), 0);  // read by something else
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            for (size_t k = 0; k < nodes[i].inputs.size(); ++k) {
+                const auto w = static_cast<size_t>(nodes[i].inputs[k].node);
+                if (nodes[w].kind != OpKind::Weight) continue;
+                if (nodes[i].kind == OpKind::MatMul && k == 1 && packed_mm_[i] != 0) {
+                    packed_only_[w] = 1;
+                } else {
+                    plain[w] = 1;
+                }
+            }
+        }
+        for (size_t w = 0; w < nodes.size(); ++w) {
+            if (plain[w] != 0) packed_only_[w] = 0;
         }
     }
 
@@ -1794,7 +1888,7 @@ private:
     void finish_packed() {
         for (size_t g = 0; g < pk_groups_.size(); ++g) {
             PackedGroup& grp = pk_groups_[g];
-            if (grp.epi == sycl_be::PackedEpi::AccF32) continue;
+            if (grp.epi == sycl_be::PackedEpi::AccF32 || grp.kind != PackedKind::Packed) continue;
             const auto dtype_of = [&](const PackedMember& p) { return dtype_[static_cast<size_t>(p.out)][0]; };
             const auto folded = [&](const PackedMember& p) {
                 return graph_.nodes()[static_cast<size_t>(p.out)].kind != OpKind::MatMul;
@@ -1811,8 +1905,8 @@ private:
                 }
                 const auto out = static_cast<size_t>(p.out);  // a plain matmul again
                 pk_of_[out] = -1;
+                packed_mm_[out] = 0;
                 reads_[out] = graph_.nodes()[out].inputs;
-                packed_only_[static_cast<size_t>(p.weight.node)] = 0;
             }
             XS_CHECK(std::all_of(kept.begin(), kept.end(), [&](const PackedMember& p) { return dtype_of(p) == want; }),
                      "sycl: the folded outputs of a packed GEMM differ in dtype");
@@ -1820,6 +1914,7 @@ private:
             grp.lead = grp.parts.empty() ? -1 : grp.parts[0].out;
             for (const PackedMember& p : grp.parts) grp.lead = std::min(grp.lead, p.out);
         }
+        settle_packed();
     }
 
     // Trees of elementwise ops that no other fusion claimed run as one elementwise program each (a gated residual
@@ -2006,21 +2101,28 @@ private:
                 continue;
             const auto wg = static_cast<size_t>(g.inputs[1].node);
             const auto wu = static_cast<size_t>(u.inputs[1].node);
-            if (nodes[wg].kind != OpKind::Weight || nodes[wu].kind != OpKind::Weight || readers[wg] != 1 ||
-                readers[wu] != 1 || dtype_[wg][0] != DType::F16 || dtype_[wu][0] != DType::F16)
+            if (nodes[wg].kind != OpKind::Weight || nodes[wu].kind != OpKind::Weight || dtype_[wg][0] != DType::F16 ||
+                dtype_[wu][0] != DType::F16)
                 continue;
             const Dims& ws = graph_.type(g.inputs[1]).shape;
             const Dims& x = graph_.type(g.inputs[0]).shape;
             if (graph_.type(u.inputs[1]).shape != ws || ws.size() != 2 ||
-                std::any_of(x.begin(), x.end(), [](int64_t v) { return v == kT || v == kL; }) ||
-                !sycl_be::geglu_gemm_fits(numel(x) / ws[1], ws[0], ws[1]))
+                std::any_of(x.begin(), x.end(), [](int64_t v) { return v == kT || v == kL; }))
                 continue;
+            const int64_t m = numel(x) / ws[1];
+            int8_t kind = 0;  // 1: geglu_gemm; 2: few_gemm_geglu (a few rows, bound by the weights' bytes)
+            if (sycl_be::geglu_gemm_fits(m, ws[0], ws[1])) {
+                kind = 1;
+            } else if (sycl_be::few_gemm_fits(m, 2 * ws[0], ws[1], 2)) {
+                kind = 2;
+            }
+            if (kind == 0) continue;
             fused_[gm] = Fused::Skip;
             fused_[um] = Fused::Skip;
             act_mul_[i] = -1;
-            geglu_[i] = 1;
-            packed_only_[wg] = 1;
-            packed_only_[wu] = 1;
+            geglu_[i] = kind;
+            packed_mm_[gm] = 1;
+            packed_mm_[um] = 1;
             reads_[i] = {g.inputs[0], g.inputs[1], u.inputs[1]};
             reads_[gm].clear();
             reads_[um].clear();
@@ -2117,7 +2219,10 @@ private:
                                   k == OpKind::Rope || k == OpKind::Reshape || k == OpKind::Slice ||
                                   k == OpKind::Transpose || k == OpKind::Concat ||
                                   (k == OpKind::MatMul && (gemm_matmul(i) || quant_matmul(i))) || fused_attention(i);
-            half[i] = producer && fused_[i] == Fused::No && mm_add_[i] < 0 && dtype_[i][0] == DType::F32 && output[i] == 0 &&
+            const bool f32_out =  // a gated residual's kernel writes f32
+                pk_of_[i] >= 0 && pk_groups_[static_cast<size_t>(pk_of_[i])].kind == PackedKind::FewResidual;
+            half[i] = producer && !f32_out && fused_[i] == Fused::No && mm_add_[i] < 0 && dtype_[i][0] == DType::F32 &&
+                      output[i] == 0 &&
                       nodes[i].outputs.size() == 1 && static_shape(nodes[i].outputs[0].shape) && !readers[i].empty();
         }
         for (bool changed = true; changed;) {
@@ -2398,9 +2503,15 @@ private:
                 key_name += ":" + std::get<graph::WeightAttrs>(graph_.node(p.weight).attrs).name;
                 ns.push_back(p.n);
             }
+            if (g.kind != PackedKind::Packed) key_name = "few" + key_name;
             const auto key = std::make_pair(key_name, DType::F16);
             if (const auto it = shared_.weights.find(key); it != shared_.weights.end()) {
                 g.weights = it->second.ptr;
+                if (g.kind != PackedKind::Packed) {
+                    int64_t n = 0;
+                    for (const int64_t v : ns) n += v;
+                    g.few = sycl_be::few_gemm_layout(n, g.k, 1);
+                }
                 continue;
             }
             std::vector<DeviceBuffer> unpacked;
@@ -2414,8 +2525,16 @@ private:
                 unpacked.push_back(upload_f16(name, view));
                 ws.push_back(reinterpret_cast<const half*>(unpacked.back().get()));
             }
-            shared_.weight_buffers.emplace_back(q_, sycl_be::packed_gemm_bytes(ns, g.k));
-            sycl_be::packed_gemm_pack(q_, ws, ns, g.k, shared_.weight_buffers.back().get());
+            if (g.kind == PackedKind::Packed) {
+                shared_.weight_buffers.emplace_back(q_, sycl_be::packed_gemm_bytes(ns, g.k));
+                sycl_be::packed_gemm_pack(q_, ws, ns, g.k, shared_.weight_buffers.back().get());
+            } else {
+                int64_t n = 0;
+                for (const int64_t v : ns) n += v;
+                g.few = sycl_be::few_gemm_layout(n, g.k, 1);
+                shared_.weight_buffers.emplace_back(q_, sycl_be::few_gemm_bytes(g.few));
+                sycl_be::few_gemm_pack(q_, ws, ns, g.k, g.few, shared_.weight_buffers.back().get());
+            }
             q_.wait_and_throw();
             g.weights = shared_.weight_buffers.back().get();
             shared_.weights[key] = SharedLeaf{g.weights, {}};
@@ -2429,12 +2548,16 @@ private:
     void upload_geglu(const WeightStore& weights, size_t& uploaded, size_t& bytes) {
         const auto& nodes = graph_.nodes();
         geglu_w_.assign(nodes.size(), nullptr);
+        geglu_few_.assign(nodes.size(), sycl_be::FewLayout{});
         for (size_t i = 0; i < nodes.size(); ++i) {
             if (geglu_[i] == 0) continue;
+            const Dims& wshape = graph_.type(reads_[i][1]).shape;
+            if (geglu_[i] == 2) geglu_few_[i] = sycl_be::few_gemm_layout(2 * wshape[0], wshape[1], 2);
             const auto name = [&](size_t k) {
                 return std::get<graph::WeightAttrs>(graph_.node(reads_[i][k]).attrs).name;
             };
-            const auto key = std::make_pair("geglu:" + name(1) + "|" + name(2), DType::F16);
+            const std::string kind = geglu_[i] == 2 ? "few-geglu:" : "geglu:";
+            const auto key = std::make_pair(kind + name(1) + "|" + name(2), DType::F16);
             if (const auto it = shared_.weights.find(key); it != shared_.weights.end()) {
                 geglu_w_[i] = it->second.ptr;
                 continue;
@@ -2448,9 +2571,16 @@ private:
             };
             const DeviceBuffer gate = unpacked(1);
             const DeviceBuffer up = unpacked(2);
-            shared_.weight_buffers.emplace_back(q_, sycl_be::geglu_packed_bytes(ws[0], ws[1]));
-            sycl_be::geglu_pack(q_, reinterpret_cast<const half*>(gate.get()), reinterpret_cast<const half*>(up.get()),
-                                shared_.weight_buffers.back().get(), ws[0], ws[1]);
+            const auto* gp = reinterpret_cast<const half*>(gate.get());
+            const auto* upp = reinterpret_cast<const half*>(up.get());
+            if (geglu_[i] == 2) {
+                shared_.weight_buffers.emplace_back(q_, sycl_be::few_gemm_bytes(geglu_few_[i]));
+                sycl_be::few_gemm_pack_geglu(q_, gp, upp, ws[0], ws[1], geglu_few_[i],
+                                             shared_.weight_buffers.back().get());
+            } else {
+                shared_.weight_buffers.emplace_back(q_, sycl_be::geglu_packed_bytes(ws[0], ws[1]));
+                sycl_be::geglu_pack(q_, gp, upp, shared_.weight_buffers.back().get(), ws[0], ws[1]);
+            }
             q_.wait_and_throw();
             geglu_w_[i] = shared_.weight_buffers.back().get();
             shared_.weights[key] = SharedLeaf{geglu_w_[i], {}};
@@ -3001,6 +3131,18 @@ private:
                         auto* t = static_cast<half*>(get(static_cast<size_t>(m * ws[1]) * sizeof(half)));
                         sycl_be::to_half(q_, read_f32(0), t, m * ws[1]);
                         x = t;
+                    }
+                    if (geglu_[i] == 2) {  // a few rows: f16 out, else through scratch
+                        if (dt(Value{static_cast<int32_t>(i), 0}) == DType::F16) {
+                            sycl_be::few_gemm_geglu(q_, x, m, ws[1], geglu_w_[i], geglu_few_[i], ws[0],
+                                                    reinterpret_cast<half*>(out_raw));
+                        } else {
+                            auto* t = static_cast<half*>(get(static_cast<size_t>(out_n) * sizeof(half)));
+                            sycl_be::few_gemm_geglu(q_, x, m, ws[1], geglu_w_[i], geglu_few_[i], ws[0], t);
+                            q_.parallel_for(sycl::range<1>(static_cast<size_t>(out_n)),
+                                            [=](sycl::id<1> j) { out[j] = static_cast<float>(t[j]); });
+                        }
+                        return;
                     }
                     with_out([&](auto* y) { sycl_be::geglu_gemm(q_, x, geglu_w_[i], y, m, ws[0], ws[1]); });
                     return;
@@ -3553,6 +3695,23 @@ private:
             sycl_be::to_half(q_, reinterpret_cast<const float*>(ptr(p, g.x)), t, m * g.k);
             x = t;
         }
+        if (g.kind == PackedKind::FewParts) {
+            std::vector<sycl_be::FewOut> outs;
+            for (const PackedMember& pm : g.parts) {
+                outs.push_back(sycl_be::FewOut{ptr(p, Value{pm.out, 0}), pm.n, dt(Value{pm.out, 0}) == DType::F16});
+            }
+            sycl_be::few_gemm_parts(q_, x, m, g.k, g.weights, g.few, outs);
+            return;
+        }
+        if (g.kind == PackedKind::FewResidual) {
+            XS_CHECK(dt(g.r) == DType::F32 && dt(g.g) == DType::F32 && dt(out0) == DType::F32,
+                     "sycl: a gated residual in f16");
+            sycl_be::few_gemm_residual(q_, x, m, g.k, g.weights, g.few, g.parts[0].n,
+                                       reinterpret_cast<const float*>(ptr(p, g.r)),
+                                       reinterpret_cast<const float*>(ptr(p, g.g)),
+                                       reinterpret_cast<float*>(ptr(p, out0)));
+            return;
+        }
         std::vector<sycl_be::PackedPart> parts;
         for (const PackedMember& pm : g.parts) {
             parts.push_back(sycl_be::PackedPart{ptr(p, Value{pm.out, 0}),
@@ -3589,7 +3748,7 @@ private:
         };
         if (pk_of_[i] >= 0) {  // a packed GEMM (plan_packed): its parts' N
             const PackedGroup& g = pk_groups_[static_cast<size_t>(pk_of_[i])];
-            key = "Packed";
+            key = g.kind == PackedKind::Packed ? "Packed" : g.kind == PackedKind::FewParts ? "Few" : "FewResidual";
             for (const PackedMember& pm : g.parts) key += str_cat(pm.out == g.parts[0].out ? " " : "+", pm.n);
             const char* epi[] = {"", "", " acc", " gelu"};
             return str_cat(key, "x", g.k, epi[static_cast<int>(g.epi)]);
@@ -3728,7 +3887,8 @@ private:
     std::vector<std::vector<Value>> reads_;  // what each node reads on the device (its inputs, or a fusion's)
     std::vector<int8_t> act_mul_;            // Mul run as act(reads[0]) * reads[1]: the UnaryOp, or -1
     std::vector<int8_t> geglu_;              // Mul run as geglu_gemm (plan_geglu): 1
-    std::vector<uint8_t> packed_only_;       // a weight the device holds only packed into a GeGLU pair's
+    std::vector<uint8_t> packed_only_;       // a weight the device holds only packed (settle_packed)
+    std::vector<uint8_t> packed_mm_;         // a matmul a packed kernel runs (GeGLU pairs, plan_packed)
     std::vector<char*> geglu_w_;             // a GeGLU Mul's packed weights
     struct PackedMember {
         int32_t out;  // the node whose value the part writes
@@ -3736,14 +3896,24 @@ private:
         Value bias;  // node -1: none
         int64_t n;
     };
+    enum class PackedKind : uint8_t {
+        Packed,       // sycl_be::packed_gemm
+        FewParts,     // sycl_be::few_gemm_parts: each output its own dtype
+        FewResidual,  // sycl_be::few_gemm_residual: out = r + g * (x @ W^T)
+    };
     struct PackedGroup {  // plan_packed
         int32_t lead;     // the output node that runs the launch
         Value x;
         int64_t k;
         sycl_be::PackedEpi epi;  // AccF32, F16 (stores: f16 or f32 by the outputs' dtypes) or GeluF16
         std::vector<PackedMember> parts;
+        PackedKind kind = PackedKind::Packed;
+        Value r{-1, 0};  // FewResidual: the residual and the gate row
+        Value g{-1, 0};
         char* weights = nullptr;  // upload_packed
+        sycl_be::FewLayout few;
     };
+    std::vector<sycl_be::FewLayout> geglu_few_;  // a few-row GeGLU Mul's layout
     std::vector<int32_t> pk_of_;  // an output node's PackedGroup, or -1
     std::vector<PackedGroup> pk_groups_;
     std::vector<uint8_t> conv_silu_;         // CausalConv that applies the SiLU after it
