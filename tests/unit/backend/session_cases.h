@@ -8,6 +8,7 @@
 #include <doctest/doctest.h>
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -400,6 +401,95 @@ inline void shared_kv_slot(const Env& env) {
     const auto wide = reader(2 * kD);
     const Graph* mismatched[] = {first.get(), wide.get()};
     CHECK_THROWS_AS(env.compile(mismatched, MemoryWeights{}, 0, 1), xs::Error);
+}
+
+// Attention after a cache (AttentionAttrs::after_cache): a writer keys a prefix into a slot once, a reader attends to
+// that prefix and its step's own keys, every key visible, run again and again over the same prefix (a denoising
+// loop's flow steps) and over two sequences' prefixes; with a bias over the cache's rows. Planted: the step's keys
+// left out, causal.
+inline void after_cache(const Env& env, int64_t d = 64) {
+    constexpr int64_t kHkv = 4, kHq = 4;
+    auto writer = std::make_unique<Graph>();
+    {
+        const int slot = writer->add_kv_slot(kHkv, d, 0, "prefix");
+        const auto [k_all, v_all] = writer->kv_cache(slot, writer->input("k", DType::F32, {kT, kHkv, d}),
+                                                      writer->input("v", DType::F32, {kT, kHkv, d}));
+        writer->output("out", writer->attention(writer->input("q", DType::F32, {kT, kHq, d}), k_all, v_all,
+                                                graph::AttentionAttrs{0.125f}));
+    }
+    const auto reader = [&](bool bias) {
+        auto g = std::make_unique<Graph>();
+        const int slot = g->add_kv_slot(kHkv, d, 0, "prefix");
+        const auto [k_cache, v_cache] = g->kv_read(slot);
+        graph::AttentionAttrs a{0.125f};
+        a.causal = false;
+        a.after_cache = true;
+        const Value cache_bias = bias ? g->input("bias", DType::F32, {graph::kL}) : Value{};
+        g->output("out", g->attention_after_cache(g->input("q", DType::F32, {kT, kHq, d}), k_cache, v_cache,
+                                                  g->input("k", DType::F32, {kT, kHkv, d}),
+                                                  g->input("v", DType::F32, {kT, kHkv, d}), cache_bias, a));
+        return g;
+    };
+    const auto plain = reader(false), biased = reader(true);
+    const Graph* programs[] = {writer.get(), plain.get(), biased.get()};
+    const auto session = env.compile(programs, MemoryWeights{}, 0, 2);
+    TensorRng rng(47);
+    const auto join = [](const HostTensor& a, const HostTensor& b) {
+        Tensor64 all = to_f64(a);
+        const Tensor64 t = to_f64(b);
+        all.shape[0] += t.shape[0];
+        all.data.insert(all.data.end(), t.data.begin(), t.data.end());
+        return all;
+    };
+    std::vector<std::pair<HostTensor, HostTensor>> prefixes;
+    for (const int64_t len : {int64_t{37}, int64_t{5}}) {  // a prefix a sequence
+        session->use(static_cast<int64_t>(prefixes.size()));
+        prefixes.emplace_back(rng.uniform(DType::F32, {len, kHkv, d}), rng.uniform(DType::F32, {len, kHkv, d}));
+        TensorMap out;
+        session->run(0, {{"k", prefixes.back().first}, {"v", prefixes.back().second},
+                         {"q", rng.uniform(DType::F32, {len, kHq, d})}}, out);
+    }
+    for (int step = 0; step < 3; ++step) {
+        for (int64_t seq = 0; seq < 2; ++seq) {
+            for (const bool bias : {false, true}) {
+                CAPTURE(step);
+                CAPTURE(seq);
+                CAPTURE(bias);
+                session->use(seq);
+                const auto& [pk, pv] = prefixes[static_cast<size_t>(seq)];
+                const int64_t tokens = step == 2 ? 1 : 70 + 13 * step;
+                const HostTensor q = rng.uniform(DType::F32, {tokens, kHq, d});
+                const HostTensor k = rng.uniform(DType::F32, {tokens, kHkv, d});
+                const HostTensor v = rng.uniform(DType::F32, {tokens, kHkv, d});
+                TensorMap in{{"q", q}, {"k", k}, {"v", v}};
+                ref::AttentionSpec spec;
+                spec.scale = 0.125;
+                spec.causal = false;
+                if (bias) {
+                    std::vector<float> b(static_cast<size_t>(pk.dim(0)), 0.0f);
+                    for (size_t i = 0; i < b.size(); i += 3) b[i] = -std::numeric_limits<float>::infinity();
+                    b[1] = 0.75f;
+                    in["bias"] = make_tensor(DType::F32, {pk.dim(0)}, b);
+                    spec.key_bias.assign(b.begin(), b.end());
+                    spec.key_bias.resize(static_cast<size_t>(pk.dim(0) + tokens), 0.0);
+                }
+                TensorMap out;
+                session->run(bias ? 2 : 1, in, out);
+                CHECK(session->num_cached(0) == pk.dim(0));  // the reader appends nothing
+                const Tensor64 ref_out = ref::attention(to_f64(q), join(pk, k), join(pv, v), spec);
+                CHECK(all_close(out.at("out"), ref_out, env.atol, env.rtol));
+                if (!bias && step == 0) {
+                    ref::AttentionSpec cache_only = spec;  // planted: the step's own keys left out
+                    CHECK_FALSE(all_close(out.at("out"), ref::attention(to_f64(q), to_f64(pk), to_f64(pv), cache_only),
+                                          env.atol, env.rtol));
+                    ref::AttentionSpec causal = spec;  // planted: causal over the prefix and the step
+                    causal.causal = true;
+                    CHECK_FALSE(all_close(out.at("out"), ref::attention(to_f64(q), join(pk, k), join(pv, v), causal),
+                                          env.atol, env.rtol));
+                }
+            }
+        }
+    }
 }
 
 // Three sequences of one session, each with its conv, recurrent and KV state, run in turns: each gives what a session

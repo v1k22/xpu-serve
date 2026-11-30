@@ -109,7 +109,8 @@ void gather_bits(sycl::queue& q, const uint32_t* table, const I* ids, uint32_t* 
 // device): one section, pair i rotated by positions[:, pair_axes[i]] and inv_freq [rotary / 2].
 template <typename I, typename Y>
 void rope(sycl::queue& q, const float* x, const I* positions, const float* inv_freq, Y* y, int64_t tokens,
-          int64_t heads, int64_t dim, int64_t rotary, int64_t sections, const int32_t* pair_axes = nullptr);
+          int64_t heads, int64_t dim, int64_t rotary, int64_t sections, const int32_t* pair_axes = nullptr,
+          bool interleaved = false);
 
 // For each of `outer` blocks: rows [begin, begin + len) of `dim` rows of `inner` elements of `elem` bytes.
 void slice(sycl::queue& q, const void* x, void* y, size_t elem, int64_t outer, int64_t dim, int64_t begin, int64_t len,

@@ -26,6 +26,9 @@
 #include "embedding/runner.h"
 #include "embedding/service.h"
 #include "eval/perplexity.h"
+#include "image/encode.h"
+#include "imagegen/runner.h"
+#include "imagegen/service.h"
 #include "hub/model_source.h"
 #include "models/letter_readout/letter_readout.h"
 #include "models/policy.h"
@@ -110,6 +113,8 @@ void add_engine_options(Args& a) {
                "bench --prompts: that many at a time",
                "1")
         .value("backend-opt", "backend options as key=value[,key=value]")
+        .value("text-encoder-device",
+               "image models: the device of the text encoder, e.g. GPU.1 (default: --device's)")
         .value("spec",
                "speculative decoding: off | mtp (the model's MTP head, or a Gemma 4 assistant with --drafter) | "
                "dflash | dspine (a block drafter checkpoint with --drafter) | dspark (Inkling 2's own drafter) | "
@@ -291,6 +296,42 @@ EmbeddingRunnerOptions embedding_options(const Args& a, const ServiceOptions& so
     o.session.max_context = so.engine.max_context;
     o.model_id = so.model_id;
     return o;
+}
+
+// The runtime of a text-to-image model: its text encoder on --text-encoder-device when given (a second GPU, where the
+// device holds the denoiser and the text encoder together only quantized).
+ImageRunnerOptions image_options(const Args& a, const ServiceOptions& so) {
+    if (!so.spec.empty()) fail("--spec is for language models: an image model generates no text");
+    for (const char* flag : {"readout", "set-size", "drafter", "lora"}) {
+        if (a.has(flag)) fail("--", flag, " does not apply to an image model");
+    }
+    ImageRunnerOptions o;
+    o.backend = so.backend;
+    o.session = so.session;
+    o.text_encoder_device = a.get("text-encoder-device");
+    return o;
+}
+
+// --size WIDTHxHEIGHT, or the model's default (0x0).
+std::pair<int64_t, int64_t> image_size(const Args& a) {
+    if (!a.has("size")) return {0, 0};
+    long long w = 0, h = 0;
+    char tail = 0;
+    if (std::sscanf(a.get("size").c_str(), "%lldx%lld%c", &w, &h, &tail) != 2 || w <= 0 || h <= 0) {
+        fail("--size must be WIDTHxHEIGHT, e.g. 1024x1024; got '", a.get("size"), "'");
+    }
+    return {w, h};
+}
+
+ImageRequest image_request(const Args& a) {
+    ImageRequest r;
+    r.prompt = a.get("prompt");
+    std::tie(r.width, r.height) = image_size(a);
+    r.steps = a.has("steps") ? a.get_int("steps") : 0;
+    r.negative_prompt = a.get("negative-prompt");
+    if (a.has("cfg-scale")) r.guidance = static_cast<float>(a.get_double("cfg-scale"));
+    if (a.has("seed")) r.seed = static_cast<uint64_t>(a.get_int("seed"));
+    return r;
 }
 
 // Flags of other kinds of model, refused by name rather than ignored.
@@ -533,6 +574,13 @@ int cmd_serve(const std::vector<std::string>& argv) {
         srv.run();
         return 0;
     }
+    if (model_kind(dir) == ModelKind::Image) {  // the images API; /ready once warmed up
+        auto images = ImageService::create(ImageRunner::create(dir, image_options(a, so)));
+        server::Server srv(*images, opts);
+        log::info("serving image model ", images->spec().id, " on http://", opts.host, ":", opts.port);
+        srv.run();
+        return 0;
+    }
     if (model_kind(dir) == ModelKind::Embedding) {  // the embeddings API
         auto embeddings = EmbeddingService::create(tok::Tokenizer::load(dir),
                                                    EmbeddingRunner::create(dir, embedding_options(a, so)));
@@ -681,6 +729,35 @@ int run_embedding(const Args& a, const std::string& dir) {
     return 0;
 }
 
+// One image from --prompt, written to --out (PNG, or JPEG by the extension).
+int run_image(const Args& a, const std::string& dir) {
+    refuse_flags(a, {"image", "audio", "request", "system", "raw", "think", "max-tokens", "temperature", "top-k",
+                     "top-p"},
+                 "an image model");
+    XS_CHECK(a.has("prompt"), "an image model draws a prompt: --prompt \"...\"");
+    auto runner = ImageRunner::create(dir, image_options(a, service_options(a)));
+    const ImageResult r = runner->generate(image_request(a));
+    const std::string out = a.get("out");
+    std::string ext = std::filesystem::path(out).extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    XS_CHECK(ext == ".png" || ext == ".jpg" || ext == ".jpeg", "--out must name a .png or .jpg file, got '", out, "'");
+    std::vector<uint8_t> bytes;
+    if (ext == ".png") {
+        bytes = image::encode_png(r.pixels, r.width, r.height, static_cast<int>(r.channels));
+    } else {
+        bytes = image::encode_jpeg(r.pixels, r.width, r.height, static_cast<int>(r.channels), 95);
+    }
+    std::ofstream f(out, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    XS_CHECK(f.good(), "could not write ", out);
+    const ImageTiming& t = r.timing;
+    std::fprintf(stderr, "[%s: %lldx%lld, %d steps, %.0f ms: text %.0f, prefix %.0f, steps %.0f (%.0f a step), "
+                 "decoder %.0f]\n",
+                 out.c_str(), static_cast<long long>(r.width), static_cast<long long>(r.height), t.steps, t.total_ms,
+                 t.encode_ms, t.prefix_ms, t.denoise_ms, t.denoise_ms / t.steps, t.decode_ms);
+    return 0;
+}
+
 int cmd_run(const std::vector<std::string>& argv) {
     Args a;
     add_engine_options(a);
@@ -690,7 +767,12 @@ int cmd_run(const std::vector<std::string>& argv) {
         .value("temperature", "sampling temperature (default: the model's)")
         .value("top-k", "top-k (default: the model's)")
         .value("top-p", "top-p (default: the model's)")
-        .value("seed", "sampling seed")
+        .value("seed", "sampling seed; an image model: the noise's")
+        .value("out", "image models: the image file to write (.png or .jpg)", "out.png")
+        .value("negative-prompt", "image models: what to steer away from (with --cfg-scale above 1)")
+        .value("cfg-scale", "image models: classifier-free guidance scale (true CFG; above 1 with a negative prompt)")
+        .value("size", "image models: WIDTHxHEIGHT (default: the model's)")
+        .value("steps", "image models: denoising steps (default: the model's)")
         .value("image", "image file(s) for the first message, comma-separated (PNG, JPEG, BMP, GIF)")
         .value("audio", "audio file(s) for the first message, comma-separated (WAV, MP3, FLAC)")
         .value("request",
@@ -703,6 +785,7 @@ int cmd_run(const std::vector<std::string>& argv) {
     log::set_level(log::parse_level(a.get("log-level")));
     const std::string dir = model_arg(a, "run").dir.string();
     if (model_kind(dir) == ModelKind::Embedding) return run_embedding(a, dir);
+    if (model_kind(dir) == ModelKind::Image) return run_image(a, dir);
     if (decides(a, dir)) return run_decision(a, dir);
     refuse_flags(a, {"set-size"}, "a language model");
     auto service = EngineService::create(dir, service_options(a));
@@ -1020,6 +1103,45 @@ int bench_prompts(EngineService& service, const std::string& path, int n_gen, in
     return 0;
 }
 
+// Speed of an image model: generations of one prompt at --size and --steps after untimed ones, each phase's median.
+int bench_image(const Args& a, const std::string& dir) {
+    refuse_flags(a, {"prompt-tokens", "gen-tokens", "prompts", "cameras", "request", "state-tokens", "batch"},
+                 "an image model");
+    const ServiceOptions so = service_options(a);
+    auto runner = ImageRunner::create(dir, image_options(a, so));
+    const ImageModelSpec& spec = runner->spec();
+    ImageRequest r = image_request(a);
+    if (r.prompt.empty()) r.prompt = "A lighthouse on a cliff at dusk, waves breaking below, oil painting";
+    r = resolve_image_request(spec, r);
+    const int runs = a.get_int("runs"), warmup = a.get_int("warmup");
+    XS_CHECK(runs >= 1 && warmup >= 0, "--runs must be at least 1, --warmup at least 0");
+    for (int i = 0; i < warmup; ++i) runner->generate(r);
+    std::vector<double> total, encode, prefix, steps, decode;
+    for (int run = 0; run < runs; ++run) {
+        r.seed = static_cast<uint64_t>(run);
+        const ImageTiming t = runner->generate(r).timing;
+        total.push_back(t.total_ms);
+        encode.push_back(t.encode_ms);
+        prefix.push_back(t.prefix_ms);
+        steps.push_back(t.denoise_ms / t.steps);
+        decode.push_back(t.decode_ms);
+        if (a.has("verbose")) {
+            std::printf("run %d: %.0f ms (text %.0f, prefix %.0f, steps %.0f, decoder %.0f)\n", run, t.total_ms,
+                        t.encode_ms, t.prefix_ms, t.denoise_ms, t.decode_ms);
+        }
+    }
+    std::printf("%s (%s): %lldx%lld, %d steps%s, %s %s %s\n", spec.id.c_str(), spec.arch.c_str(),
+                static_cast<long long>(r.width), static_cast<long long>(r.height), r.steps,
+                r.guidance > 1.0f ? ", guided" : "", so.backend.c_str(),
+                so.session.device.empty() ? "default" : so.session.device.c_str(),
+                std::string(dtype_name(so.session.precision)).c_str());
+    std::printf("p50 of %d runs after %d untimed: %.0f ms an image | text %.1f ms, prefix %.1f ms, %.1f ms a step, "
+                "decoder %.1f ms\n",
+                runs, warmup, percentile(total, 0.5), percentile(encode, 0.5), percentile(prefix, 0.5),
+                percentile(steps, 0.5), percentile(decode, 0.5));
+    return 0;
+}
+
 int cmd_bench(const std::vector<std::string>& argv) {
     Args a;
     add_engine_options(a);
@@ -1030,7 +1152,11 @@ int cmd_bench(const std::vector<std::string>& argv) {
                "--gen-tokens until the end of the turn; instead of --prompt-tokens")
         .value("runs", "timed runs (embedding models: per length, 20 by default)", "3")
         .value("cameras", "policies: cameras present, the first N (default: all)", "0")
-        .value("steps", "policies: flow steps (default: the checkpoint's)", "0")
+        .value("steps", "policies: flow steps (default: the checkpoint's); image models: denoising steps", "0")
+        .value("size", "image models: WIDTHxHEIGHT (default: the model's)")
+        .value("negative-prompt", "image models: a negative prompt (with --cfg-scale above 1)")
+        .value("cfg-scale", "image models: classifier-free guidance scale")
+        .value("prompt", "image models: the prompt (default: a short one)")
         .value("warmup", "policies and embedding models: untimed runs after compiling", "3")
         .value("batch", "embedding models: texts in the request that measures throughput", "32")
         .value("request",
@@ -1047,6 +1173,7 @@ int cmd_bench(const std::vector<std::string>& argv) {
     const std::string dir = model_arg(a, "bench").dir.string();
     if (model_kind(dir) == ModelKind::Policy) return bench_policy(a, dir);
     if (model_kind(dir) == ModelKind::Embedding) return bench_embedding(a, dir);
+    if (model_kind(dir) == ModelKind::Image) return bench_image(a, dir);
     if (decides(a, dir)) return bench_decision(a, dir);
     refuse_flags(a, {"set-size"}, "a language model");
     auto service = EngineService::create(dir, service_options(a));

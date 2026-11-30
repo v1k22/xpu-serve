@@ -1,7 +1,8 @@
 #pragma once
 
 // Multimodal RoPE cases (Rope with pair_axes), shared by the cpu-ref and device op tests: Qwen3-Omni's interleaved
-// sections over (t, h, w), Qwen3-VL's 2-D vision rotary over (h, w), and plain RoPE as equal positions on every axis.
+// sections over (t, h, w), Qwen3-VL's 2-D vision rotary over (h, w), plain RoPE as equal positions on every axis, and
+// Qwen-Image's frame / height / width sections over pairs of adjacent channels, with negative positions.
 
 #include <cmath>
 #include <string>
@@ -19,6 +20,9 @@ struct Case {
     std::vector<int> axes;       // [dim / 2]
     std::vector<float> inv_freq;  // [dim / 2]
     bool equal_positions = false;  // every axis the same position: plain RoPE
+    bool interleaved = false;      // pairs of adjacent channels
+    int32_t min_position = 0;
+    ref::RopeLayout layout() const { return interleaved ? ref::RopeLayout::Interleaved : ref::RopeLayout::RotateHalf; }
 };
 
 inline std::vector<float> freqs(int64_t n, double theta, int64_t period) {
@@ -40,12 +44,26 @@ inline std::vector<Case> cases() {
     out.push_back({"vision h/w", 3, 32, 2, vision, freqs(16, 1e4, 8)});
     out.push_back({"equal positions are plain RoPE", 2, 64, 3, ref::interleaved_mrope_axes(32, 10, 10),
                    freqs(32, 1e6, 32), true});
+    // Qwen-Image 2.1's (axes 16, 56, 56 of a head of 128) at a small head: sections of 4, 6 and 6 pairs, each with
+    // its own frequencies; an image's rows and columns centred on 0.
+    std::vector<int> sections(16, 0);
+    std::vector<float> f;
+    for (const auto& [axis, n] : {std::pair<int, int>{0, 4}, {1, 6}, {2, 6}}) {
+        for (int i = 0; i < n; ++i) {
+            sections[f.size()] = axis;
+            f.push_back(static_cast<float>(std::pow(1e4, -2.0 * i / (2.0 * n))));
+        }
+    }
+    Case image{"interleaved pairs, frame / height / width", 3, 32, 3, sections, f};
+    image.interleaved = true;
+    image.min_position = -40;
+    out.push_back(image);
     return out;
 }
 
 // positions [T, axes] for a case: random per axis, or the same on every axis.
 inline HostTensor positions(TensorRng& rng, const Case& c, int64_t tokens) {
-    HostTensor p = rng.ints(DType::I32, {tokens, c.axes_count}, 0, 300);
+    HostTensor p = rng.ints(DType::I32, {tokens, c.axes_count}, c.min_position, 300);
     if (c.equal_positions) {
         for (int64_t t = 0; t < tokens; ++t) {
             int32_t* row = p.data<int32_t>() + t * c.axes_count;
@@ -71,7 +89,7 @@ inline graph::Graph graph_of(const Case& c) {
     const graph::Value freq = g.constant(make_tensor(DType::F32, {half}, c.inv_freq));
     const graph::Value table = g.constant(make_tensor(DType::I32, {half}, axes));
     g.output("out", g.rope(g.input("x", DType::F32, {graph::kT, c.heads, c.dim}),
-                           g.input("pos", DType::I32, {graph::kT, c.axes_count}), freq, 0, table));
+                           g.input("pos", DType::I32, {graph::kT, c.axes_count}), freq, 0, table, c.interleaved));
     return g;
 }
 

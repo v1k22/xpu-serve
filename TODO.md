@@ -627,6 +627,31 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 
 ---
 
+## Text to image (`POST /v1/images/generations`) — docs/decisions/0042
+
+- [x] `ImageModel` as a fifth model kind (a diffusers pipeline: model_index.json and a folder a component); the
+      runtime and its service (`src/imagegen/`); `run --prompt --out`, `bench`, `serve`; `--text-encoder-device`
+- [x] Qwen-Image 2.1: Qwen3-VL's text decoder, the DiT as a prefix program and a step program over one session's KV
+      slots (guidance on a second sequence), the VAE's decoder, the flow schedule; parity with diffusers in fp32 on a
+      tiny pipeline (cpu-ref and the B60, f32 and f16) and the release (the B60, f16)
+- [x] IR: RoPE over adjacent pairs; attention after a cache (the prefix's keys and the step's); the SYCL backend's
+      Conv2d in bands of output rows, a head past 512 channels on the GEMM path
+- [x] OpenAI's images API with vLLM-Omni's fields (seed, num_inference_steps, negative_prompt, true_cfg_scale), PNG
+      and JPEG, every other field refused by name
+- [ ] GGUF files of the DiT (unsloth/Qwen-Image-2.1-GGUF: no metadata, ComfyUI's names, gate and up fused, txt_in in
+      BF16), with the release's text encoder, VAE and processor; Q8_0 as the default (LPIPS 0.007 against bf16, under
+      the 0.011 of fp16 arithmetic; 7.6 GB); Qwen3-VL GGUF files for the text encoder (`qwen3vl`)
+- [ ] q8 / q4 packs of a pipeline (`convert`: the denoiser's and the text encoder's matmuls), so one 24 GB card
+      holds the whole model
+- [ ] Speed: f16 activations in the step program (a static step per image size, or the backend's f16 planning over
+      `kT`), attention after the cache without copying the step's keys (the fused kernel reading two buffers), the
+      VAE's convolutions without unfolding (an implicit-GEMM kernel on the matrix engines), fused modulated norms and
+      gated residuals; 1.73 s a step at 1024 x 1024 on the B60 against diffusers' 1.19
+- [ ] Image editing (`/v1/images/edits`): condition images through Qwen3-VL's vision tower and the VAE's encoder (up
+      to 10), RGBA layers; the Turbo variants (fixed sigmas) and LoRA adapters
+- **Done when:** a client of OpenAI's images API gets Qwen-Image 2.1's images from one B60 at least as fast as
+  vLLM-Omni on two.
+
 ## World models
 
 - [ ] `WorldModel` kind and `world/` runtime; first model: V-JEPA 2-AC (planning, batch axis) or Matrix-Game

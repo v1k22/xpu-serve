@@ -86,8 +86,8 @@ public:
 };
 
 // What a checkpoint directory holds: a language model (models/model.h), a robot policy, a decision model
-// (models/decision.h) or an embedding model (models/embedding.h).
-enum class ModelKind : uint8_t { Language, Policy, Decision, Embedding };
+// (models/decision.h), an embedding model (models/embedding.h) or a text-to-image pipeline (models/image_model.h).
+enum class ModelKind : uint8_t { Language, Policy, Decision, Embedding, Image };
 ModelKind model_kind(const std::filesystem::path& dir);
 
 // Reads <dir>/config.json (LeRobot layout: "type") and dispatches on the policy type. Throws xs::Error naming

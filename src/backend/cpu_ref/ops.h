@@ -35,9 +35,10 @@ HostTensor reshape(const HostTensor& x, const Dims& shape);
 HostTensor slice(const HostTensor& x, int axis, int64_t begin, int64_t end);
 // Any dtype.
 HostTensor transpose(const HostTensor& x, const std::vector<int>& perm);
-// positions [T] or [T, S] (axial sections); rotary_dim 0 = the whole head dim.
+// positions [T] or [T, S] (axial sections); rotary_dim 0 = the whole head dim; interleaved: channel 2c pairs with
+// 2c + 1 within a section, else c with c + width / 2.
 HostTensor rope(const HostTensor& x, const HostTensor& positions, const HostTensor& inv_freq, int64_t rotary_dim = 0,
-                const HostTensor* pair_axes = nullptr);
+                const HostTensor* pair_axes = nullptr, bool interleaved = false);
 // x [T, C], w [C, K], state [(K-1) * C] row-major (updated in place to the last K-1 inputs).
 HostTensor causal_conv(const HostTensor& x, const HostTensor& w, std::vector<float>& state);
 // x [T, C], w [K, C], taps [T, G, K], state as causal_conv's.

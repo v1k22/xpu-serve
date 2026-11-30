@@ -604,7 +604,7 @@ Value Graph::transpose(Value x, std::vector<int> perm) {
                     "transpose");
 }
 
-Value Graph::rope(Value x, Value positions, Value inv_freq, int64_t rotary_dim, Value pair_axes) {
+Value Graph::rope(Value x, Value positions, Value inv_freq, int64_t rotary_dim, Value pair_axes, bool interleaved) {
     const Dims& xs = type(x).shape;
     const TensorType& pt = type(positions);
     const TensorType& ft = type(inv_freq);
@@ -639,15 +639,17 @@ Value Graph::rope(Value x, Value positions, Value inv_freq, int64_t rotary_dim, 
             }
         }
         return add_node(OpKind::Rope, {x, positions, inv_freq, pair_axes},
-                        RopeAttrs{rotary_dim == head_dim ? 0 : rotary_dim}, {TensorType{DType::F32, xs}}, "rope");
+                        RopeAttrs{rotary_dim == head_dim ? 0 : rotary_dim, interleaved}, {TensorType{DType::F32, xs}},
+                        "rope");
     }
     XS_CHECK(rotated % (2 * sections) == 0, "rope rotary dim ", rotated, " does not split into ", sections,
              " sections of even width");
     const int64_t pairs = rotated / (2 * sections);
     XS_CHECK(ft.shape == Dims{pairs} && ft.dtype == DType::F32, "rope inv_freq must be [", pairs, "] f32, got ",
              dtype_name(ft.dtype), shape_to_string(ft.shape));
-    return add_node(OpKind::Rope, {x, positions, inv_freq}, RopeAttrs{rotary_dim == head_dim ? 0 : rotary_dim},
-                    {TensorType{DType::F32, xs}}, "rope");
+    return add_node(OpKind::Rope, {x, positions, inv_freq},
+                    RopeAttrs{rotary_dim == head_dim ? 0 : rotary_dim, interleaved}, {TensorType{DType::F32, xs}},
+                    "rope");
 }
 
 int Graph::add_kv_slot(int64_t num_kv_heads, int64_t head_dim, int64_t sliding_window, std::string label) {
@@ -711,6 +713,7 @@ Value Graph::attention(Value q, Value k_all, Value v_all, const AttentionAttrs& 
     XS_CHECK(qs[1] % ks[1] == 0, "attention heads ", qs[1], " not a multiple of kv heads ", ks[1]);
     XS_CHECK(attrs.sliding_window >= 0 && attrs.softcap >= 0.0f && attrs.block >= 0, "invalid attention attributes");
     XS_CHECK(!attrs.grouped, "attention in groups takes the tokens' groups (attention_in_groups)");
+    XS_CHECK(!attrs.after_cache, "attention after a cache takes the step's keys and values (attention_after_cache)");
     XS_CHECK(!attrs.reaching, "attention reaching ahead takes each query's reach (attention_reaching)");
     XS_CHECK(attrs.rel_extent == 0, "attention with a relative bias takes it and its sink (attention_relative)");
     if (attrs.block > 0) {
@@ -766,6 +769,33 @@ Value Graph::attention_reaching(Value q, Value k_all, Value v_all, Value reach, 
     Node& n = nodes_[static_cast<size_t>(out.node)];
     n.attrs = attrs;
     n.inputs.push_back(reach);
+    return out;
+}
+
+Value Graph::attention_after_cache(Value q, Value k, Value v, Value k_step, Value v_step, Value cache_bias,
+                                   const AttentionAttrs& attrs) {
+    XS_CHECK(attrs.after_cache && !attrs.causal && attrs.sliding_window == 0 && attrs.block == 0 && !attrs.grouped &&
+                 !attrs.reaching && attrs.rel_extent == 0 && !attrs.anchored && attrs.softcap == 0.0f,
+             "attention after a cache is not causal, without a window, block, groups, reach, relative bias or softcap");
+    AttentionAttrs plain = attrs;
+    plain.after_cache = false;
+    const Value out = attention(q, k, v, plain);
+    const Dims& qs = type(q).shape;
+    const Dims& ks = type(k).shape;
+    const Dims own{qs[0], ks[1], ks[2]};
+    XS_CHECK(type(k_step).shape == own && type(v_step).shape == own, "attention after a cache takes the step's k "
+             "and v as ", shape_to_string(own), ", got ", shape_to_string(type(k_step).shape), " and ",
+             shape_to_string(type(v_step).shape), " (", where(k_step), ")");
+    Node& n = nodes_[static_cast<size_t>(out.node)];
+    n.attrs = attrs;
+    n.inputs.push_back(k_step);
+    n.inputs.push_back(v_step);
+    if (cache_bias.valid()) {
+        const TensorType& bt = type(cache_bias);
+        XS_CHECK(bt.dtype == DType::F32 && bt.shape == Dims{ks[0]}, "attention after a cache: cache_bias must be f32 [",
+                 dim_to_string(ks[0]), "], got ", shape_to_string(bt.shape), " (", where(cache_bias), ")");
+        nodes_[static_cast<size_t>(out.node)].inputs.push_back(cache_bias);
+    }
     return out;
 }
 
@@ -989,7 +1019,7 @@ std::string attrs_to_string(const Attrs& a) {
             } else if constexpr (std::is_same_v<T, KvCacheAttrs>) {
                 os << "slot=" << v.slot;
             } else if constexpr (std::is_same_v<T, RopeAttrs>) {
-                os << "rotary_dim=" << v.rotary_dim;
+                os << "rotary_dim=" << v.rotary_dim << (v.interleaved ? " interleaved" : "");
             } else if constexpr (std::is_same_v<T, StateAttrs>) {
                 os << "slot=" << v.slot << " l2norm_eps=" << v.qk_l2norm_eps;
             } else if constexpr (std::is_same_v<T, TopKAttrs>) {
@@ -1007,6 +1037,7 @@ std::string attrs_to_string(const Attrs& a) {
                    << " causal=" << v.causal;
                 if (v.rel_extent > 0) os << " rel_extent=" << v.rel_extent;
                 if (v.anchored) os << " anchored";
+                if (v.after_cache) os << " after_cache";
             } else if constexpr (std::is_same_v<T, L2ClipAttrs>) {
                 os << "threshold=" << v.threshold << " eps=" << v.eps;
             }

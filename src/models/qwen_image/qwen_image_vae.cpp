@@ -1,0 +1,155 @@
+// Qwen-Image 2.1's VAE decoder (AutoencoderKLQwenImage21.decode of one frame) for one image size: latent tokens to
+// pixels. NCHW with a batch of one; each causal 3-D convolution of the release is its image's 2-D one.
+
+#include <cmath>
+
+#include "models/qwen_image/qwen_image.h"
+#include "util/error.h"
+
+namespace xs::qwen_image {
+namespace {
+
+using graph::AttentionAttrs;
+using graph::Conv2dAttrs;
+using graph::Graph;
+using graph::Value;
+
+class Decoder {
+public:
+    Decoder(Graph& g, const VaeConfig& c, const WeightStore& w) : g_(g), c_(c), w_(w) {}
+
+    Value weight(const std::string& name) const { return g_.weight(w_, name); }
+    const Dims& shape(Value x) const { return g_.type(x).shape; }
+
+    Value conv(Value x, const std::string& name, int64_t kernel) const {
+        Conv2dAttrs a;
+        a.pad_top = a.pad_bottom = a.pad_left = a.pad_right = kernel / 2;
+        return g_.conv2d(x, weight(name + ".weight"), weight(name + ".bias"), a);
+    }
+
+    // [1, C, H, W] <-> [H * W, C]: a pixel's channels as a row.
+    Value rows(Value x) const {
+        const Dims& s = shape(x);
+        return g_.transpose(g_.reshape(x, {s[1], s[2] * s[3]}), {1, 0});
+    }
+    Value image(Value r, int64_t height, int64_t width) const {
+        return g_.reshape(g_.transpose(r, {1, 0}), {1, shape(r)[1], height, width});
+    }
+
+    // QwenImage21RMS_norm: F.normalize over the channels times sqrt(C) times gamma, which is an RMS norm over each
+    // pixel's channels; its eps keeps F.normalize's (a norm under 1e-12 is taken as 1e-12) out of reach.
+    Value channel_norm_rows(Value r, const std::string& gamma) const {
+        const int64_t ch = shape(r)[1];
+        const Value w = g_.reshape(weight(gamma), {ch});
+        return g_.rms_norm(r, w, 1e-24f / static_cast<float>(ch));
+    }
+    Value channel_norm(Value x, const std::string& gamma) const {
+        const Dims& s = shape(x);
+        return image(channel_norm_rows(rows(x), gamma), s[2], s[3]);
+    }
+
+    // QwenImage21ResidualBlock: shortcut (a 1x1 convolution when the channels change), norm, SiLU, conv, norm, SiLU,
+    // conv.
+    Value residual(Value x, const std::string& p, int64_t in, int64_t out) const {
+        const Value h = in == out ? x : conv(x, p + "conv_shortcut", 1);
+        Value y = conv(g_.silu(channel_norm(x, p + "norm1.gamma")), p + "conv1", 3);
+        y = conv(g_.silu(channel_norm(y, p + "norm2.gamma")), p + "conv2", 3);
+        return g_.add(y, h);
+    }
+
+    // QwenImage21AttentionBlock: one head over every pixel, its 1x1 projections as matmuls over the pixels' rows.
+    Value attention(Value x, const std::string& p) const {
+        const Dims& s = shape(x);
+        const int64_t ch = s[1], pixels = s[2] * s[3];
+        const Value r = channel_norm_rows(rows(x), p + "norm.gamma");
+        const Value qkv =
+            g_.add(g_.matmul(r, g_.reshape(weight(p + "to_qkv.weight"), {3 * ch, ch})), weight(p + "to_qkv.bias"));
+        const auto head = [&](int64_t part) {
+            return g_.reshape(g_.slice(qkv, 1, part * ch, (part + 1) * ch), {pixels, 1, ch});
+        };
+        AttentionAttrs a;
+        a.causal = false;
+        a.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(ch)));
+        const Value att = g_.reshape(g_.attention(head(0), head(1), head(2), a), {pixels, ch});
+        const Value o =
+            g_.add(g_.matmul(att, g_.reshape(weight(p + "proj.weight"), {ch, ch})), weight(p + "proj.bias"));
+        return g_.add(image(o, s[2], s[3]), x);
+    }
+
+    // nearest-exact x2 (each pixel a 2x2 block): [C, H, 1, W, 1] times ones [2, 1, 2].
+    Value upsample(Value x) const {
+        const Dims& s = shape(x);
+        const Value ones = g_.constant(HostTensor::from_vector(DType::F32, {1, 1, 2, 1, 2}, std::vector<float>(4, 1)));
+        const Value up = g_.mul(g_.reshape(x, {s[1], s[2], 1, s[3], 1}), ones);
+        return g_.reshape(up, {1, s[1], 2 * s[2], 2 * s[3]});
+    }
+
+    // QwenImage21DupUp3D of one frame (first_chunk): out[c, 2h + i, 2w + j] = x[k / r, h, w] for the row k = c ft 4 +
+    // (ft - 1) 4 + 2i + j of x's channels each repeated r = out ft 4 / in times (ft: the block's frame factor).
+    Value dup_up(Value x, int64_t in, int64_t out, int64_t ft) const {
+        const Dims& s = shape(x);
+        const int64_t r = out * ft * 4 / in;
+        std::vector<int32_t> ids;
+        for (int64_t c = 0; c < out; ++c) {
+            for (int64_t ij = 0; ij < 4; ++ij)
+                ids.push_back(static_cast<int32_t>((c * ft * 4 + (ft - 1) * 4 + ij) / r));
+        }
+        const Value table = g_.reshape(x, {in, s[2] * s[3]});
+        const Value picked = g_.gather(table, g_.constant(HostTensor::from_vector(DType::I32, {out * 4}, ids)));
+        const Value moved = g_.transpose(g_.reshape(picked, {out, 2, 2, s[2], s[3]}), {0, 3, 1, 4, 2});
+        return g_.reshape(moved, {1, out, 2 * s[2], 2 * s[3]});
+    }
+
+    Value decode(Value latents, int64_t h, int64_t w) const {
+        const int64_t z = c_.z_dim;
+        // Unpack the tokens (row-major over the grid) and undo the latents' normalization: z * std + mean.
+        Value x = g_.reshape(g_.transpose(latents, {1, 0}), {1, z, h, w});
+        x = g_.add(g_.mul(x, g_.constant(HostTensor::from_vector(DType::F32, {1, z, 1, 1}, c_.latents_std))),
+                   g_.constant(HostTensor::from_vector(DType::F32, {1, z, 1, 1}, c_.latents_mean)));
+        x = conv(x, "post_quant_conv", 1);
+        x = conv(x, "decoder.conv_in", 3);
+        {
+            Graph::Scope s(g_, "mid");
+            const int64_t ch = c_.up_in(0);
+            x = residual(x, "decoder.mid_block.resnets.0.", ch, ch);
+            x = attention(x, "decoder.mid_block.attentions.0.");
+            x = residual(x, "decoder.mid_block.resnets.1.", ch, ch);
+        }
+        for (size_t i = 0; i < c_.levels(); ++i) {
+            Graph::Scope s(g_, "up." + std::to_string(i));
+            const std::string p = "decoder.up_blocks." + std::to_string(i) + ".";
+            const int64_t in = c_.up_in(i), out = c_.up_out(i);
+            const Value block_in = x;
+            for (int64_t j = 0; j <= c_.res_blocks; ++j) {
+                x = residual(x, p + "resnets." + std::to_string(j) + ".", j == 0 ? in : out, out);
+            }
+            if (i + 1 == c_.levels()) continue;  // the last block keeps its resolution
+            x = conv(upsample(x), p + "upsampler.resample.1", 3);
+            x = g_.add(x, dup_up(block_in, in, out, c_.temporal_upsample[i] ? 2 : 1));
+        }
+        x = conv(g_.silu(channel_norm(x, "decoder.norm_out.gamma")), "decoder.conv_out", 3);
+        const Dims& s = shape(x);
+        return g_.reshape(g_.clamp(x, -1.0f, 1.0f), {s[1], s[2], s[3]});
+    }
+
+private:
+    Graph& g_;
+    const VaeConfig& c_;
+    const WeightStore& w_;
+};
+
+}  // namespace
+
+graph::Graph decoder_program(const VaeConfig& c, const WeightStore& w, int64_t width, int64_t height) {
+    XS_CHECK(width > 0 && height > 0 && width % c.scale == 0 && height % c.scale == 0, "qwen_image: a ", width, "x",
+             height, " image is not a whole number of ", c.scale, "-pixel latents");
+    const int64_t h = height / c.scale, wd = width / c.scale;
+    Graph g;
+    const Value latents = g.input("latents", DType::F32, {h * wd, c.z_dim});
+    Decoder d(g, c, w);
+    g.output("image", d.decode(latents, h, wd));
+    g.validate();
+    return g;
+}
+
+}  // namespace xs::qwen_image

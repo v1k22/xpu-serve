@@ -197,18 +197,22 @@ inline Tensor64 axial_rope(const Tensor64& x, const std::vector<std::vector<int6
 }
 
 // Multimodal RoPE as transformers' Qwen3-Omni and Qwen3-VL compute it: cos and sin of [D/2] angles, angle i =
-// positions[t][axes[i]] * inv_freq[i], laid out cat(angles, angles) over the head (rotate-half).
+// positions[t][axes[i]] * inv_freq[i], laid out cat(angles, angles) over the head (rotate-half). Interleaved:
+// Qwen-Image's complex form, angle i over the pair of channels (2i, 2i + 1).
 inline Tensor64 multimodal_rope(const Tensor64& x, const std::vector<std::vector<int64_t>>& positions,
-                                const std::vector<double>& inv_freq, const std::vector<int>& axes) {
+                                const std::vector<double>& inv_freq, const std::vector<int>& axes,
+                                RopeLayout layout = RopeLayout::RotateHalf) {
     const int64_t heads = x.shape[1], dim = x.shape[2], half = dim / 2;
+    const bool pairs = layout == RopeLayout::Interleaved;
     Tensor64 out(x.shape);
     for (size_t t = 0; t < positions.size(); ++t) {
         for (int64_t h = 0; h < heads; ++h) {
             const int64_t base = (static_cast<int64_t>(t) * heads + h) * dim;
             for (int64_t d = 0; d < dim; ++d) {
-                const auto i = static_cast<size_t>(d % half);
+                const auto i = static_cast<size_t>(pairs ? d / 2 : d % half);
                 const double angle = static_cast<double>(positions[t][static_cast<size_t>(axes[i])]) * inv_freq[i];
-                const double rotated = d < half ? -x[base + d + half] : x[base + d - half];
+                const double rotated = pairs ? (d % 2 == 0 ? -x[base + d + 1] : x[base + d - 1])
+                                             : (d < half ? -x[base + d + half] : x[base + d - half]);
                 out[base + d] = x[base + d] * std::cos(angle) + rotated * std::sin(angle);
             }
         }

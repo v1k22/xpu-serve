@@ -41,6 +41,10 @@ TEST_SUITE("device programs" * doctest::skip(!dev::enabled())) {
     TEST_CASE("a run asked for some outputs: just those, the state advanced all the same") {
         xs::test::session::requested_outputs(device_env());
     }
+    TEST_CASE("attention after a cache: a prefix keyed once, read with each step's own keys, over two sequences") {
+        xs::test::session::after_cache(device_env());
+        xs::test::session::after_cache(device_env(), 128);
+    }
     TEST_CASE("programs share KV slots by label; KvRead attends without appending") {
         xs::test::session::shared_kv_slot(device_env());
     }

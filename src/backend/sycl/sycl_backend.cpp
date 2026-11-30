@@ -408,6 +408,8 @@ public:
           kv_format_(options.kv),
           max_context_(options.max_context),
           window_kv_(options.window_kv),
+          conv_band_(options.extra.count("conv_band") != 0 ? std::stoll(options.extra.at("conv_band"))
+                                                           : sycl_be::kConvBandBytes),
           profiling_(env_flag("XS_SYCL_PROFILE")),
           timeline_(timeline_path()),
           sync_(env_flag("XS_SYCL_SYNC")),
@@ -1457,10 +1459,17 @@ private:
                     need(1, is_fp(1) || dt(n.inputs[1]) == kKvCodes, "f16, f32 or a quantized KV slot");
                     need(2, dt(n.inputs[2]) == dt(n.inputs[1]), "the dtype of k");
                     const int64_t d = graph_.type(n.inputs[0]).shape.back();
-                    XS_CHECK(d % 8 == 0 && d <= 512, where(i), ": head_dim ", d,
-                             " is not supported (a multiple of 8, at most 512)");
+                    // Past 512 only the GEMM path runs it (a VAE's single head over its channels): not over a
+                    // quantized cache, whose kernels read at most 512.
+                    XS_CHECK(d % 8 == 0 && (d <= 512 || is_fp(1)), where(i), ": head_dim ", d,
+                             " is not supported (a multiple of 8, at most 512 over a quantized KV cache)");
                     const auto& attrs = std::get<graph::AttentionAttrs>(n.attrs);
-                    if (attrs.grouped || attrs.reaching) {
+                    if (attrs.after_cache) {  // the cache's k and v, then the step's, and the cache's bias
+                        need(1, is_fp(1), "f16 or f32 (a quantized KV cache is not read after a cache)");
+                        need(3, is_f32(3), "f32");
+                        need(4, is_f32(4), "f32");
+                        if (n.inputs.size() == 6) need(5, is_f32(5), "f32");
+                    } else if (attrs.grouped || attrs.reaching) {
                         need(3, dt(n.inputs[3]) == DType::I32, "i32");
                     } else {  // a key bias, or a relative bias and a sink
                         for (size_t k = 3; k < n.inputs.size(); ++k)
@@ -2191,9 +2200,14 @@ private:
             const Dims& x = graph_.type(n.inputs[0]).shape;
             return static_shape(x) && numel(x) / x.back() > sycl_be::kGemvMaxRows;
         };
+        const auto after_cache = [&](size_t a) {
+            return nodes[a].kind == OpKind::Attention && std::get<graph::AttentionAttrs>(nodes[a].attrs).after_cache;
+        };
         const auto gemm_attention = [&](size_t a) {
             const Node& n = nodes[a];
-            if (n.kind != OpKind::Attention || attention_.path == sycl_be::AttentionPath::Rows) return false;
+            if (n.kind != OpKind::Attention || attention_.path == sycl_be::AttentionPath::Rows || after_cache(a)) {
+                return false;
+            }
             const Dims& q = graph_.type(n.inputs[0]).shape;
             const Dims& k = graph_.type(n.inputs[1]).shape;
             if (!static_shape(q) || !static_shape(k) || dt(n.inputs[1]) == kKvCodes) return false;
@@ -2205,7 +2219,7 @@ private:
         // attention whose fused kernels write f16 (sycl_be::attention_half_out): q, k and v in f16, static shapes
         const auto fused_attention = [&](size_t a) {
             const Node& n = nodes[a];
-            if (n.kind != OpKind::Attention || dt(n.inputs[1]) == kKvCodes) return false;
+            if (n.kind != OpKind::Attention || dt(n.inputs[1]) == kKvCodes || after_cache(a)) return false;
             const Dims& q = graph_.type(n.inputs[0]).shape;
             const Dims& k = graph_.type(n.inputs[1]).shape;
             if (!static_shape(q) || !static_shape(k)) return false;
@@ -3278,16 +3292,16 @@ private:
                 const int64_t rows = x.size() == 4 ? x[0] * x[1] : x[0];
                 const int64_t heads = x[x.size() - 2], dim = x.back();
                 const int64_t sections = pos.size() == x.size() - 1 ? pos.back() : 1;
-                const int64_t rotary_attr = std::get<graph::RopeAttrs>(n.attrs).rotary_dim;
-                const int64_t rotary = rotary_attr == 0 ? dim : rotary_attr;
+                const auto& ra = std::get<graph::RopeAttrs>(n.attrs);
+                const int64_t rotary = ra.rotary_dim == 0 ? dim : ra.rotary_dim;
                 const auto* axes = n.inputs.size() == 4 ? reinterpret_cast<const int32_t*>(in_ptr(3)) : nullptr;
                 with_out([&](auto* y) {
                     if (in_dt(1) == DType::I32) {
                         sycl_be::rope(q_, in_f32(0), reinterpret_cast<const int32_t*>(in_ptr(1)), in_f32(2), y, rows,
-                                      heads, dim, rotary, sections, axes);
+                                      heads, dim, rotary, sections, axes, ra.interleaved);
                     } else {
                         sycl_be::rope(q_, in_f32(0), reinterpret_cast<const int64_t*>(in_ptr(1)), in_f32(2), y, rows,
-                                      heads, dim, rotary, sections, axes);
+                                      heads, dim, rotary, sections, axes, ra.interleaved);
                     }
                 });
                 return;
@@ -3333,6 +3347,12 @@ private:
                 const auto& a = std::get<graph::AttentionAttrs>(n.attrs);
                 const Dims& qs = in_shape(0);
                 const Dims& ks = in_shape(1);
+                if (a.after_cache) {
+                    attention_after_cache(i, in_f32(0), in_ptr(1), in_ptr(2), in_f32(3), in_f32(4),
+                                          n.inputs.size() == 6 ? in_f32(5) : nullptr, qs,
+                                          ks[0] == kL ? step.kv_len - kv_base(n.inputs[1]) : ks[0], out);
+                    return;
+                }
                 sycl_be::AttentionShape s = attention_shape(
                     i, qs, ks, ks[0] == kL && qs.size() != 4 ? step.kv_len - kv_base(n.inputs[1]) : ks[0]);
                 s.groups = nullptr;
@@ -3471,9 +3491,10 @@ private:
                                        std::get<graph::Conv2dAttrs>(n.attrs)};
                 const float* bias = n.inputs.size() == 3 ? in_f32(2) : nullptr;
                 if (in_dt(1) == DType::F16) {
-                    sycl_be::conv2d(q_, *this, in_f32(0), reinterpret_cast<const half*>(in_ptr(1)), bias, out, s);
+                    sycl_be::conv2d(q_, *this, in_f32(0), reinterpret_cast<const half*>(in_ptr(1)), bias, out, s,
+                                    conv_band_);
                 } else {
-                    sycl_be::conv2d(q_, *this, in_f32(0), in_f32(1), bias, out, s);
+                    sycl_be::conv2d(q_, *this, in_f32(0), in_f32(1), bias, out, s, conv_band_);
                 }
                 return;
             }
@@ -3649,6 +3670,49 @@ private:
 
     // Attention node i's shape for q and k of shapes qs and ks with kv_len keys ([T, R, H, D] q: T * R queries over
     // N * R keys). Its optional operands are marked present by a placeholder address: the launch sets the real ones.
+    // Attention over a cache's keys and then the step's (AttentionAttrs::after_cache): both copied into one buffer in
+    // the cache's type, read by the paths of attention over one buffer.
+    void attention_after_cache(size_t i, const float* qp, const char* k_cache, const char* v_cache, const float* k_step,
+                               const float* v_step, const float* cache_bias, const Dims& qs, int64_t cache, float* out) {
+        const Node& n = graph_.nodes()[i];
+        const DType kv = dt(n.inputs[1]);
+        const Dims& ks = graph_.type(n.inputs[1]).shape;
+        const int64_t tokens = qs[0], row = ks[1] * ks[2], total = cache + tokens;
+        const size_t elem = dtype_size(kv);
+        const auto align = [](size_t b) { return (b + 255) & ~size_t{255}; };
+        const size_t part = align(static_cast<size_t>(total * row) * elem);
+        const size_t bias_bytes = cache_bias != nullptr ? align(static_cast<size_t>(total) * sizeof(float)) : 0;
+        auto* base = static_cast<char*>(shared_.kv_scratch.get(2 * part + bias_bytes));
+        char* k_all = base;
+        char* v_all = base + part;
+        const size_t cache_bytes = static_cast<size_t>(cache * row) * elem;
+        if (cache_bytes > 0) {
+            q_.memcpy(k_all, k_cache, cache_bytes);
+            q_.memcpy(v_all, v_cache, cache_bytes);
+        }
+        if (kv == DType::F16) {
+            sycl_be::to_half(q_, k_step, reinterpret_cast<half*>(k_all + cache_bytes), tokens * row);
+            sycl_be::to_half(q_, v_step, reinterpret_cast<half*>(v_all + cache_bytes), tokens * row);
+        } else {
+            q_.memcpy(k_all + cache_bytes, k_step, static_cast<size_t>(tokens * row) * sizeof(float));
+            q_.memcpy(v_all + cache_bytes, v_step, static_cast<size_t>(tokens * row) * sizeof(float));
+        }
+        sycl_be::AttentionShape s = attention_shape(i, qs, Dims{total, ks[1], ks[2]}, total);
+        if (cache_bias != nullptr) {
+            auto* bias = reinterpret_cast<float*>(base + 2 * part);
+            q_.memcpy(bias, cache_bias, static_cast<size_t>(cache) * sizeof(float));
+            q_.memset(bias + cache, 0, static_cast<size_t>(tokens) * sizeof(float));
+            s.key_bias = bias;
+        }
+        if (kv == DType::F16) {
+            sycl_be::attention(q_, *this, qp, reinterpret_cast<const half*>(k_all),
+                               reinterpret_cast<const half*>(v_all), out, s, attention_);
+        } else {
+            sycl_be::attention(q_, *this, qp, reinterpret_cast<const float*>(k_all),
+                               reinterpret_cast<const float*>(v_all), out, s, attention_);
+        }
+    }
+
     sycl_be::AttentionShape attention_shape(size_t i, const Dims& qs, const Dims& ks, int64_t kv_len) const {
         static const float kPresent[1] = {0.0f};
         const Node& n = graph_.nodes()[i];
@@ -3874,6 +3938,7 @@ private:
     const quant::KvFormats kv_format_;  // of the KV slots that only attention reads (SessionOptions::kv)
     const int64_t max_context_;
     const bool window_kv_;  // SessionOptions::window_kv
+    const int64_t conv_band_;  // bytes of unfolded patches a Conv2d pass holds (backend option conv_band)
     const bool profiling_;
     const std::string timeline_;  // XS_SYCL_TIMELINE
     int runs_ = 0;                // of this program (its first is not on the timeline)
@@ -4187,6 +4252,12 @@ public:
                 tiled_rows = std::stoll(value);
                 continue;
             }
+            if (key == "conv_band") {  // bytes of unfolded patches a Conv2d pass holds (SyclProgram reads it)
+                const bool digits = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
+                XS_CHECK(digits && value.size() <= 12 && std::stoll(value) > 0, "sycl backend option conv_band=", value,
+                         " is not a byte count");
+                continue;
+            }
             if (key == "kv_chunk") {  // keys a chunk of a quantized cache on the fused kernel (0: whole)
                 const bool digits = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
                 XS_CHECK(digits && value.size() <= 9, "sycl backend option kv_chunk=", value, " is not a key count");
@@ -4195,7 +4266,7 @@ public:
             }
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
-                     "' (known: attention, block, few_rows, gemv, kv_chunk, tiled_rows)");
+                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, tiled_rows)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;

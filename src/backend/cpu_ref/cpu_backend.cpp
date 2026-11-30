@@ -490,9 +490,9 @@ class CpuProgram {
                 const bool axial = pos.rank() + 1 == shape.size();
                 const HostTensor flat_pos = pos.reshaped(axial ? Dims{rows, pos.shape().back()} : Dims{rows});
                 const HostTensor flat_x = x.reshaped({rows, shape[shape.size() - 2], shape.back()});
-                const int64_t rotary = std::get<graph::RopeAttrs>(n.attrs).rotary_dim;
-                const HostTensor out =
-                    cpu_ref::rope(flat_x, flat_pos, f32(2), rotary, n.inputs.size() == 4 ? &in(3) : nullptr);
+                const auto& ra = std::get<graph::RopeAttrs>(n.attrs);
+                const HostTensor out = cpu_ref::rope(flat_x, flat_pos, f32(2), ra.rotary_dim,
+                                                     n.inputs.size() == 4 ? &in(3) : nullptr, ra.interleaved);
                 return {out.reshaped(shape)};
             }
             case OpKind::CausalConv: {
@@ -534,6 +534,18 @@ class CpuProgram {
                         cpu_ref::attention(*pool_, f32(0).reshaped(rows(qs)), f32(1).reshaped(rows(ks)),
                                            f32(2).reshaped(rows(ks)), a, n.inputs.size() == 4 ? &bias : nullptr);
                     return {out.reshaped(qs)};
+                }
+                if (a.after_cache) {  // the cache's keys, then the step's: one attention over both
+                    const HostTensor k = cpu_ref::concat({f32(1), f32(3)}, 0);
+                    const HostTensor v = cpu_ref::concat({f32(2), f32(4)}, 0);
+                    graph::AttentionAttrs plain = a;
+                    plain.after_cache = false;
+                    if (n.inputs.size() == 5) return {cpu_ref::attention(*pool_, f32(0), k, v, plain)};
+                    HostTensor bias(DType::F32, {k.dim(0)});
+                    const HostTensor cache_bias = f32(5);
+                    std::fill(bias.data<float>(), bias.data<float>() + bias.numel(), 0.0f);
+                    std::copy_n(cache_bias.data<float>(), cache_bias.numel(), bias.data<float>());
+                    return {cpu_ref::attention(*pool_, f32(0), k, v, plain, &bias)};
                 }
                 if (a.grouped) return {cpu_ref::attention(*pool_, f32(0), f32(1), f32(2), a, nullptr, &in(3))};
                 if (a.reaching) {

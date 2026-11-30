@@ -9,8 +9,8 @@ One repo, one binary: the model code, the engine, the tokenizer, chat templates 
 live here, and the math runs on Intel GPUs through our SYCL backend (our own kernels, oneMKL for large matmuls). Read
 [DESIGN.md](DESIGN.md) for the why and [TODO.md](TODO.md) for the plan.
 
-**Status: v0.4.** Language models, decision models, embedding models and a robot policy, one request at a time, on
-Intel GPUs. **[model_recipes.md](model_recipes.md) has the commands for every model (the reference setting and the
+**Status: v0.4.** Language models, decision models, embedding models, a text-to-image model and a robot policy, one
+request at a time, on Intel GPUs. **[model_recipes.md](model_recipes.md) has the commands for every model (the reference setting and the
 optimized one) and what was measured**; this page says what is supported and how the APIs look.
 [CLAUDE.md](CLAUDE.md) maps the code.
 
@@ -68,6 +68,8 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Decision models** behind the System One API (`POST /v1/systemone`): Clef-Flash, Clef, pplx-decider-flash,
   OpenJev, d1, Laya, Julia-1, or any chat model read at the option letters
 - ✅ **Embedding models** behind `/v1/embeddings`: all-MiniLM-L6-v2, bge-small-en-v1.5, nomic-embed-text-v1.5
+- ✅ **Text to image** (Qwen-Image 2.1, RGBA) behind OpenAI's images API (`/v1/images/generations`), with
+  vLLM-Omni's diffusion fields (seed, steps, negative prompt and guidance)
 - ✅ **Robot policy** (π0.5) behind the policy API
 - ✅ **Several requests at once** (`--sequences N`): each its own cached prompt, their decode steps run as one
   ([how it scales](model_recipes.md#several-requests-at-once))
@@ -84,7 +86,7 @@ Not yet:
   drafter's verifies).
 - One model across two GPUs.
 - Timestamps and translation of speech; speech output; video input; images for SenseNova Loop; images from remote
-  URLs.
+  URLs; image editing (`/v1/images/edits`).
 - The prompt's log-probabilities (`echo`, `prompt_logprobs`), `best_of` and beam search, a rerank API.
 
 ## Supported models
@@ -120,6 +122,7 @@ Each model's recipe has its commands and numbers.
 | all-MiniLM-L6-v2 | embedding | `sentence-transformers/all-MiniLM-L6-v2` | original | [recipe](model_recipes.md#all-minilm-l6-v2) |
 | bge-small-en-v1.5 | embedding | `BAAI/bge-small-en-v1.5` | original | [recipe](model_recipes.md#bge-small-en-v15) |
 | nomic-embed-text-v1.5 | embedding | `nomic-ai/nomic-embed-text-v1.5` | original | [recipe](model_recipes.md#nomic-embed-text-v15) |
+| Qwen-Image 2.1 | text to image | `Qwen/Qwen-Image-2.1` | original (text encoder on a second GPU) | [recipe](model_recipes.md#qwen-image-21) |
 | π0.5 | robot policy | `lerobot/pi05_base`, `lerobot/pi05_libero_finetuned_v044` | original, q8 pack | [recipe](model_recipes.md#π05) |
 
 "Original" is the Hugging Face checkpoint at f16; a model listed without it is larger than a 24 GB card at f16 and
@@ -508,6 +511,37 @@ curl -s http://127.0.0.1:8080/v1/embeddings -H 'Content-Type: application/json' 
 `xpu-serve bench <dir>` reports the latency of one text at several lengths and the throughput of a batch; `run <dir>
 --prompt "..."` prints one embedding. Decision [0017](docs/decisions/0017-embedding-models.md) has the details.
 
+### Images
+
+A text-to-image pipeline (diffusers' layout: `model_index.json` and a folder a component) is served behind OpenAI's
+images API, the one vLLM-Omni serves it behind, with vLLM-Omni's fields for the diffusion:
+
+```bash
+xpu-serve serve -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU.1
+curl -s http://127.0.0.1:8080/v1/images/generations -H 'Content-Type: application/json' -d '{
+  "prompt": "A red fox asleep in fresh snow, ink wash painting", "size": "1024x1024", "seed": 42,
+  "num_inference_steps": 40}' | python3 -c 'import json,sys,base64; r=json.load(sys.stdin);
+open("fox.png","wb").write(base64.b64decode(r["data"][0]["b64_json"]))'
+```
+
+```json
+{"created": 1796068000, "data": [{"b64_json": "iVBORw0KGgo...", "revised_prompt": null}],
+ "output_format": "png", "size": "1024x1024", "background": "opaque"}
+```
+
+- OpenAI's fields: `prompt`, `n` (up to 10, seeds seed, seed + 1, ...), `size` (`WIDTHxHEIGHT`, multiples of 32, up
+  to the release's largest, 2528 x 1696; or `auto`), `response_format` (`b64_json`), `output_format` (`png` with the
+  model's alpha, or `jpeg`), `output_compression`, `background` (`auto`, or `opaque`: the alpha dropped), `quality`
+  (`auto`), `user`. vLLM-Omni's: `seed`, `num_inference_steps` (40 by default), `negative_prompt` with
+  `true_cfg_scale` above 1 (classifier-free guidance; off by default, as the pipeline's). Anything else is refused
+  with a 400 naming the field.
+- Qwen-Image 2.1 makes transparent images when the prompt asks for one (its model card's wording: "This is an RGBA
+  image with transparency. ... The image has alpha channel and the background is transparent."); `background` in the
+  reply says whether a pixel came out less than opaque.
+- `run <dir> --prompt "..." --out fox.png [--size 1024x1024 --steps 40 --seed 42]` writes one image; `bench <dir>`
+  times the text encoder, the prefix, a flow step and the decoder. Decision
+  [0042](docs/decisions/0042-text-to-image.md) has the details.
+
 ### Decisions: the System One API
 
 A decision model answers typed questions about a state instead of writing text: a yes / no (`noul`), a `choice`
@@ -593,6 +627,7 @@ Every layer is tested against a reference:
 | Robot policy (π0.5) | LeRobot's whole pipeline in fp32 (its processors too): actions and prompt token ids, all cameras, one, cameras resized | `tests/unit/model/policy_parity.cpp` |
 | Decision models | the checkpoint's own Python code in fp32: prompt token ids and every option's probability | `tests/unit/model/decision_parity.cpp` |
 | Embedding models | sentence-transformers in fp32: token ids, hidden states and embeddings | `tests/unit/model/embedding_parity.cpp` |
+| Text to image (Qwen-Image 2.1) | diffusers' pipeline in fp32: prompt ids, text rows, the first step's velocity, the decoder's image, latents and RGBA bytes end to end | `tests/unit/model/image_parity.cpp` |
 | GGUF block formats | ggml's own dequantization, bit for bit | `tests/unit/quant/test_block_decode.cpp` |
 | System One API | the API's schema and error bodies; 25 decisions with accepted answers through a running server | `tests/unit/server/test_systemone_http.cpp`, `tests/e2e/` |
 

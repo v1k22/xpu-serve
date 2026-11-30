@@ -102,14 +102,19 @@ TEST_SUITE("cpu-ref encoder ops") {
             const HostTensor out = run_out(test::mrope::graph_of(c), {{"x", x}, {"pos", pos}});
             const std::vector<double> freq64(c.inv_freq.begin(), c.inv_freq.end());
             const auto rows = test::mrope::rows(pos);
-            CHECK(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, c.axes), kAtol, kRtol));
+            CHECK(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, c.axes, c.layout()), kAtol,
+                                  kRtol));
+            if (c.interleaved) {  // planted bug: the rotate-half pairs
+                CHECK_FALSE(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, c.axes), kAtol,
+                                            kRtol));
+            }
             if (c.equal_positions) {  // the three axes agree: 1-D RoPE over the whole head
                 std::vector<int64_t> first;
                 for (const auto& r : rows) first.push_back(r[0]);
                 CHECK(test::all_close(out, test::ref::rope(to_f64(x), first, freq64), kAtol, kRtol));
             } else {  // planted bug: every frequency on the first axis
                 const std::vector<int> first_axis(c.axes.size(), 0);
-                CHECK_FALSE(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, first_axis), kAtol,
+                CHECK_FALSE(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, first_axis, c.layout()), kAtol,
                                             kRtol));
             }
         }

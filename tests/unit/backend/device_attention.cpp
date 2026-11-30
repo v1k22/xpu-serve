@@ -136,6 +136,29 @@ TEST_SUITE("device attention" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("a single head wider than the fused kernels': 1152 channels over an image's pixels (a VAE's)") {
+        test::TensorRng rng(73);
+        for (const int64_t tokens : {int64_t{16}, int64_t{300}}) {
+            CAPTURE(tokens);
+            const int64_t d = 1152;
+            const HostTensor q = rng.uniform(DType::F32, {tokens, 1, d});
+            const HostTensor k = rng.uniform(DType::F32, {tokens, 1, d});
+            const HostTensor v = rng.uniform(DType::F32, {tokens, 1, d});
+            graph::AttentionAttrs attrs;
+            attrs.causal = false;
+            attrs.scale = 1.0f / std::sqrt(static_cast<float>(d));
+            graph::Graph g;
+            g.output("out", g.attention(g.input("q", DType::F32, {tokens, 1, d}), g.input("k", DType::F32, {tokens, 1, d}),
+                                        g.input("v", DType::F32, {tokens, 1, d}), attrs));
+            const HostTensor out = dev::run(g, test::MemoryWeights{}, {{"q", q}, {"k", k}, {"v", v}}).at("out");
+            test::ref::AttentionSpec spec;
+            spec.scale = attrs.scale;
+            spec.causal = false;
+            CHECK(dev::close("attention d1152", out, test::ref::attention(to_f64(q), to_f64(k), to_f64(v), spec),
+                             kAttention));
+        }
+    }
+
     TEST_CASE("reaching ahead (an image's rows both ways) on every lowering, with an f16 and a quantized cache") {
         for (const test::reaching::Case& c : test::reaching::cases()) {
             for (const std::string& impl : dev::attention_impls()) {

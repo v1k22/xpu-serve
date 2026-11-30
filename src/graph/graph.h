@@ -127,6 +127,9 @@ enum class OpKind : uint8_t {
 // With pair_axes (multimodal RoPE: positions [T, S] on S axes, e.g. time, height, width), the R channels are one
 // section whose frequencies each read an axis: channel c < R/2 pairs with c + R/2 and both rotate by
 // positions[:, pair_axes[c]] * inv_freq[c], inv_freq [R/2]; every pair_axes value in [0, S).
+// Interleaved (RopeAttrs::interleaved; the GPT-J / complex form, x read as complex numbers of adjacent channels):
+// the same angles, but within a section channel 2c pairs with 2c + 1 (with pair_axes: channels 2c and 2c + 1 rotate
+// by positions[:, pair_axes[c]] * inv_freq[c]).
 
 std::string_view op_name(OpKind kind);
 
@@ -168,6 +171,7 @@ struct KvCacheAttrs {
 };
 struct RopeAttrs {
     int64_t rotary_dim = 0;  // 0 = the whole head dim
+    bool interleaved = false;  // pairs of adjacent channels (see Rope above)
 };
 struct TopKAttrs {
     int64_t k = 1;
@@ -226,6 +230,11 @@ struct StateAttrs {  // CausalConv, DynamicConv and GatedDelta: the slot that ca
 // p_i - j < sliding_window or p_i - j <= back[i]); the window never bounds the keys ahead. (Gemma 4's sliding layers
 // keep the window over an image's keys behind, back 0; Gemma 4 12B's lets an image see itself whole.) No block,
 // groups, key bias or relative bias.
+// Not causal over a cache and the step (`after_cache`; a prefix another program keyed once, read by every step of a
+// denoising loop): q [T, Hq, D], k and v a cache's [L, Hkv, D] (a KvRead's, or any static length), and a fourth and
+// fifth input k_step, v_step [T, Hkv, D], the step's own. The keys are the cache's L, then the step's T, every one
+// visible to every query; an optional sixth input cache_bias [L] f32 is added to the scores of the cache's keys (-inf:
+// a row the cache holds as padding). No window, block, groups, reach, relative bias or softcap.
 // scores = scale * q.k (f32); if softcap > 0: scores = softcap * tanh(scores / softcap); softmax in f32.
 struct AttentionAttrs {
     float scale = 1.0f;
@@ -237,6 +246,7 @@ struct AttentionAttrs {
     int64_t rel_extent = 0;
     bool anchored = false;
     bool reaching = false;
+    bool after_cache = false;
 };
 
 using Attrs = std::variant<std::monostate, InputAttrs, WeightAttrs, ConstantAttrs, ScaleAttrs, SoftcapAttrs,
@@ -318,7 +328,8 @@ public:
     Value reshape(Value x, Dims shape);
     Value slice(Value x, int axis, int64_t begin, int64_t end = kSliceEnd);
     Value transpose(Value x, std::vector<int> perm);
-    Value rope(Value x, Value positions, Value inv_freq, int64_t rotary_dim = 0, Value pair_axes = {});
+    Value rope(Value x, Value positions, Value inv_freq, int64_t rotary_dim = 0, Value pair_axes = {},
+               bool interleaved = false);
     int add_kv_slot(int64_t num_kv_heads, int64_t head_dim, int64_t sliding_window, std::string label);
     std::pair<Value, Value> kv_cache(int slot, Value k, Value v);
     std::pair<Value, Value> kv_read(int slot);
@@ -332,6 +343,10 @@ public:
     // Causal attention whose query i also sees the step's keys up to reach[i][1] past its position and, past a
     // sliding window, those reach[i][0] behind it, reach [T, 2] i32 (AttentionAttrs::reaching).
     Value attention_reaching(Value q, Value k_all, Value v_all, Value reach, const AttentionAttrs& attrs);
+    // Attention over a cache's keys k, v [L, Hkv, D] and then the step's own k_step, v_step [T, Hkv, D], every key
+    // visible; cache_bias [L] f32 (optional) added to the cache keys' scores (AttentionAttrs::after_cache).
+    Value attention_after_cache(Value q, Value k, Value v, Value k_step, Value v_step, Value cache_bias,
+                                const AttentionAttrs& attrs);
     int add_conv_slot(int64_t channels, int64_t kernel, std::string label);
     Value causal_conv(int slot, Value x, Value w);
     // The slot is a conv slot of x's channels and w's taps (add_conv_slot).

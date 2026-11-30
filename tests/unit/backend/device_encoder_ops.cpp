@@ -134,10 +134,14 @@ TEST_SUITE("device encoder ops" * doctest::skip(!dev::enabled())) {
             const HostTensor out = run_out(test::mrope::graph_of(c), {{"x", x}, {"pos", pos}});
             const std::vector<double> freq64(c.inv_freq.begin(), c.inv_freq.end());
             const auto rows = test::mrope::rows(pos);
-            CHECK(dev::close("mrope", out, test::ref::multimodal_rope(to_f64(x), rows, freq64, c.axes), tol));
+            CHECK(dev::close("mrope", out, test::ref::multimodal_rope(to_f64(x), rows, freq64, c.axes, c.layout()), tol));
+            if (c.interleaved) {  // planted bug: the rotate-half pairs
+                CHECK_FALSE(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, c.axes), tol.atol,
+                                            tol.rtol));
+            }
             if (!c.equal_positions) {
                 const std::vector<int> first_axis(c.axes.size(), 0);
-                CHECK_FALSE(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, first_axis),
+                CHECK_FALSE(test::all_close(out, test::ref::multimodal_rope(to_f64(x), rows, freq64, first_axis, c.layout()),
                                             tol.atol, tol.rtol));
             }
         }

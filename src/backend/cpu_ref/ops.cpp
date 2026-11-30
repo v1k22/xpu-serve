@@ -341,7 +341,7 @@ HostTensor transpose(const HostTensor& x, const std::vector<int>& perm) {
 }
 
 HostTensor rope(const HostTensor& x, const HostTensor& positions, const HostTensor& inv_freq, int64_t rotary_dim,
-                const HostTensor* pair_axes) {
+                const HostTensor* pair_axes, bool interleaved) {
     check_f32(x, "rope x");
     check_f32(inv_freq, "rope inv_freq");
     const int64_t tokens = x.dim(0);
@@ -361,12 +361,13 @@ HostTensor rope(const HostTensor& x, const HostTensor& positions, const HostTens
                 const double pos = static_cast<double>(int_at(positions, t * sections + axis));
                 const double angle = pos * inv_freq.data<float>()[i];
                 const double c = std::cos(angle), sn = std::sin(angle);
+                const int64_t lo = interleaved ? 2 * i : i, hi = interleaved ? 2 * i + 1 : half + i;
                 for (int64_t h = 0; h < heads; ++h) {
                     const int64_t base = (t * heads + h) * dim;
-                    const double x1 = x.data<float>()[base + i];
-                    const double x2 = x.data<float>()[base + half + i];
-                    out.data<float>()[base + i] = static_cast<float>(x1 * c - x2 * sn);
-                    out.data<float>()[base + half + i] = static_cast<float>(x2 * c + x1 * sn);
+                    const double x1 = x.data<float>()[base + lo];
+                    const double x2 = x.data<float>()[base + hi];
+                    out.data<float>()[base + lo] = static_cast<float>(x1 * c - x2 * sn);
+                    out.data<float>()[base + hi] = static_cast<float>(x2 * c + x1 * sn);
                 }
             }
         }
@@ -385,12 +386,13 @@ HostTensor rope(const HostTensor& x, const HostTensor& positions, const HostTens
                 const double angle = pos * inv_freq.data<float>()[i];
                 const double c = std::cos(angle);
                 const double sn = std::sin(angle);
+                const int64_t lo = interleaved ? 2 * i : i, hi = interleaved ? 2 * i + 1 : half + i;
                 for (int64_t h = 0; h < heads; ++h) {
                     const int64_t base = (t * heads + h) * dim + s * width;
-                    const double x1 = x.data<float>()[base + i];
-                    const double x2 = x.data<float>()[base + half + i];
-                    out.data<float>()[base + i] = static_cast<float>(x1 * c - x2 * sn);
-                    out.data<float>()[base + half + i] = static_cast<float>(x2 * c + x1 * sn);
+                    const double x1 = x.data<float>()[base + lo];
+                    const double x2 = x.data<float>()[base + hi];
+                    out.data<float>()[base + lo] = static_cast<float>(x1 * c - x2 * sn);
+                    out.data<float>()[base + hi] = static_cast<float>(x2 * c + x1 * sn);
                 }
             }
         }

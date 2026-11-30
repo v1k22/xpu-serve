@@ -6,10 +6,13 @@ namespace dev = xs::test::device;
 
 namespace {
 
-xs::test::conv::Env device_env() {
+// `band`: the backend's conv_band option (bytes of patches a pass holds), small to cut every case into bands.
+xs::test::conv::Env device_env(const std::string& band = "") {
     xs::test::conv::Env env;
-    env.compile = [](const xs::graph::Graph& g, const xs::WeightStore& w) {
-        return dev::backend().compile(g, w, dev::options());
+    env.compile = [band](const xs::graph::Graph& g, const xs::WeightStore& w) {
+        xs::SessionOptions o = dev::options();
+        if (!band.empty()) o.extra["conv_band"] = band;
+        return dev::backend().compile(g, w, o);
     };
     // f16: the patches and weights are rounded to f16 for the GEMM (products accumulate in f32)
     const dev::Tolerance t = dev::tolerance({1e-5, 1e-4}, {1e-2, 1e-2});
@@ -25,4 +28,10 @@ TEST_SUITE("device conv ops" * doctest::skip(!dev::enabled())) {
         xs::test::conv::cases(device_env());
     }
     TEST_CASE("conv2d: a flipped kernel is not the op") { xs::test::conv::flipped_kernel_differs(device_env()); }
+    TEST_CASE("conv2d in bands of output rows: one row, a few, a band past a batch's images") {
+        for (const char* band : {"1", "3000", "40000"}) {
+            CAPTURE(band);
+            xs::test::conv::cases(device_env(band));
+        }
+    }
 }

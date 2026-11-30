@@ -43,6 +43,29 @@ const std::vector<std::string> kGemmaGguf = {
 }  // namespace
 
 TEST_SUITE("hub select") {
+    TEST_CASE("a diffusers pipeline: every component's folder, no pictures") {
+        const RepoListing l = listing(
+            "Qwen/Qwen-Image-2.1",
+            {".gitattributes", "LICENSE", "README.md", "assets/qr.png", "model_index.json",
+             "processor/chat_template.jinja", "processor/tokenizer.json", "processor/tokenizer_config.json",
+             "scheduler/scheduler_config.json", "text_encoder/config.json",
+             "text_encoder/model-00001-of-00004.safetensors", "text_encoder/model-00004-of-00004.safetensors",
+             "text_encoder/model.safetensors.index.json", "transformer/config.json",
+             "transformer/diffusion_pytorch_model-00001-of-00002.safetensors",
+             "transformer/diffusion_pytorch_model.safetensors.index.json", "vae/config.json",
+             "vae/diffusion_pytorch_model.safetensors"});
+        const Selection s = select_files(l, parse_hub_spec("Qwen/Qwen-Image-2.1"), FileRole::Model);
+        CHECK(s.gguf.empty());
+        for (const char* p : {"model_index.json", "processor/tokenizer.json", "scheduler/scheduler_config.json",
+                              "text_encoder/model-00004-of-00004.safetensors", "transformer/config.json",
+                              "vae/diffusion_pytorch_model.safetensors"}) {
+            CAPTURE(p);
+            CHECK(has(s, p));
+        }
+        CHECK_FALSE(has(s, "assets/qr.png"));
+        CHECK_FALSE(has(s, ".gitattributes"));
+    }
+
     TEST_CASE("specs: org/name, :QUANT, @revision; anything else refused by name") {
         HubSpec s = parse_hub_spec("Qwen/Qwen3.5-4B");
         CHECK(s.repo == "Qwen/Qwen3.5-4B");

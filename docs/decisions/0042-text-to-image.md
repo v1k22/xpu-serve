@@ -1,0 +1,75 @@
+# 0042: Text-to-image models (Qwen-Image 2.1) and the images API
+
+Status: **accepted**, done · 2026-11-30
+
+## Context
+
+Qwen-Image 2.1 (`Qwen/Qwen-Image-2.1`, diffusers' QwenImage21Pipeline) is a diffusion pipeline, not a step graph
+the engine advances a token at a time: a text encoder (stock Qwen3-VL-8B-Instruct: every one of its 750 tensors is
+byte-identical to that release's), a 7B single-stream DiT run 40 times over the image's latent tokens, and a VAE
+decoder from 64 latent channels to RGBA pixels at 16 times their size. Three things shaped how it fits:
+
+- The DiT's sequence is the prompt's rows, then the image's tokens: text rows causal, the image block bidirectional
+  and seeing every text row. Text rows are modulated from t = 0 (`causal_condition`), so their keys and values are the
+  same at every flow step; the pipeline computes them once (its prefix KV cache) and every later step runs only the
+  image's tokens. A program unrolling every step would be one program per size, step count and prompt length, each
+  compiled and each holding its own copy of 14 GB of weights (a session uploads its weights).
+- The step attends to the prefix's keys and its own, every key visible. The IR's Concat cannot join a cache of `kL`
+  rows with a step of `kT`, and appending the step's keys to the cache would keep 32 layers of them (2 GB at 1024 x
+  1024, 8.6 GB at 2048 x 2048) for the step's length.
+- vLLM serves it in vLLM-Omni behind OpenAI's Images API (`POST /v1/images/generations`) with diffusion fields of its
+  own; Google's Gemini API offers the same endpoint in its OpenAI compatibility layer.
+
+## Decision
+
+- A model kind of its own (`ModelKind::Image`, `models/image_model.h`): a pipeline in diffusers' layout
+  (model_index.json and a folder a component) whose model code builds the text encoder's program, the denoiser's two
+  programs and a decoder program per image size; the image runtime (`src/imagegen/`) runs the schedule.
+- The denoiser is two programs of one session: the prefix program keys a prompt's rows into a KV slot a layer (causal,
+  through the cache, as a decoder's prefill), the step program reads them (`KvRead`) and runs one flow step over the
+  image's tokens, `kT` of them: any size, any step count, any prompt length, compiled once. Guidance (a negative
+  prompt with `true_cfg_scale` above 1) keys the negative prompt into a second sequence of the session and runs each
+  step on both; the Euler update and the guidance mix are host work between steps (a few MB a step).
+- Two IR extensions: attention after a cache (`AttentionAttrs::after_cache`, `Graph::attention_after_cache`: the
+  cache's keys, then the step's own, every key visible, an optional bias over the cache's rows), which the SYCL
+  backend runs by copying both into one buffer for its attention paths; and RoPE over pairs of adjacent channels
+  (`RopeAttrs::interleaved`, the complex form Qwen-Image rotates its three axes with).
+- The SYCL backend's Conv2d unfolds a band of output rows at a time (256 MiB of patches, `--backend-opt conv_band`),
+  and its GEMM attention path takes a head past 512 channels over an unquantized cache (the VAE's one head of 1152).
+- The images API is OpenAI's, with vLLM-Omni's extension fields under their names: `prompt`, `n`, `size`,
+  `response_format` (b64_json), `output_format` (png, jpeg), `output_compression`, `background` (auto, opaque),
+  `quality` (auto), `user`; and `seed`, `num_inference_steps`, `negative_prompt`, `true_cfg_scale`. Everything else
+  is refused by name, a field the API does not have included: a URL response (nothing hosts images), a transparent
+  background on request (the model makes one when the prompt asks, which `background` in the reply reports), WebP
+  and GIF, streaming and partial images, qualities and styles, `guidance_scale` (this model reads `true_cfg_scale`),
+  vLLM-Omni's LoRA, layers and VAE settings. A size must be a multiple of 32 on each side (vLLM rounds it down; a
+  refusal is never a silent change) and at most the release's largest (2528 x 1696). A negative prompt without
+  guidance is refused where the pipeline would ignore it.
+- The noise comes from the request's seed through a 64-bit Mersenne Twister and Box-Muller, the same on every
+  platform; it is not torch's generator, so a seed does not give vLLM's or diffusers' image (theirs differ from each
+  other's too, by the generator's device). n images take seeds seed, seed + 1, and so on.
+- The text encoder may sit on another device (`--text-encoder-device`): the release at f16 is 31 GB, the denoiser
+  and the decoder 14.7 of it.
+
+## Evidence
+
+A tiny pipeline (`tests/parity/image/qwen_image_reference.py --make-tiny`: the release's processor and configs, two
+layers, random weights) against diffusers 0.42 in float32 on cpu-ref: the prompt's tokens identical, text rows within
+3e-7, the first step's velocity within 1.2e-6, the decoder's image within 2.5e-6, end to end (guided, non-square,
+empty prompt) latents within 2.7e-6 and the RGBA bytes identical (one byte of 24,576 off by one). On the Arc Pro B60
+at f32 the same; at f16 the latents' cosine 1 and the bytes within 1 (mean 0.05).
+
+The release at f16 on two Arc Pro B60s (the denoiser and decoder on one, the text encoder on the other) against
+diffusers in float32 on the CPU, 256 x 256 and 384 x 256 with 2 to 4 steps: the first step's velocity cosine 1.0000
+(max |diff| 0.010), the decoder's image cosine 1.0000, the latents cosine 0.99998 to 1.0000, the RGBA bytes mean
+|diff| 0.02 to 0.38. A 1024 x 1024 image of 40 steps: 73 s (1.73 s a step, the decoder 3.8 s) where diffusers in bf16
+on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B60s 54 s.
+
+## Consequences
+
+- Text to image only: image editing (`/v1/images/edits`: condition images through Qwen3-VL's vision tower and the
+  VAE's encoder, up to 10 of them) and the RGBA layer edits are not read yet.
+- A size the runtime has not decoded before compiles a decoder program (a few hundred ms; two sizes kept).
+- Speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
+  planning does not take), attention after the cache copies the step's keys into one buffer, and the decoder's
+  convolutions go through unfolded patches and oneMKL.

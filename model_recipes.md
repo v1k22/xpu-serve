@@ -2301,6 +2301,44 @@ Measured: 2.0 ms per text of 16 tokens, 3.1 ms at 128, 9.6 ms at 512, 627 ms at 
 Checked as all-MiniLM-L6-v2, with its own modeling code, on 16 texts up to 8,192 tokens: 5.4e-7 (f16), 1.1e-10
 (f32).
 
+## Text to image
+
+A diffusers pipeline served behind OpenAI's images API ([README](README.md#images)).
+
+### Qwen-Image 2.1
+
+`Qwen/Qwen-Image-2.1` (QwenImage21Pipeline, Qwen Research License): a 7B single-stream DiT, stock Qwen3-VL-8B-Instruct as
+its text encoder, a VAE that decodes RGBA at 16 times the latent grid. 33 GB in bf16, 31 GB on the device at f16: the
+denoiser and the decoder (14.7 GB) on one 24 GB card, the text encoder (16.4 GB) on a second.
+
+```bash
+xpu-serve serve -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU.1
+curl -s http://127.0.0.1:8080/v1/images/generations -H 'Content-Type: application/json' \
+  -d '{"prompt": "A lighthouse on a cliff in a storm at dusk, oil painting", "size": "1024x1024", "seed": 7}'
+xpu-serve run -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU.1 --size 1536x1024 \
+  --prompt "A koi pond at night seen from above, ukiyo-e woodblock print" --out koi.png
+xpu-serve bench -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU.1 --size 1024x1024 --runs 2
+```
+
+Defaults are the pipeline's: 1024 x 1024, 40 steps, no guidance (`true_cfg_scale` with a `negative_prompt` turns it
+on and runs each step twice).
+
+Measured on two Arc Pro B60s (b60-dgpu, 2026-11-30; the text encoder on the second), a 1024 x 1024 image of 40
+steps: 73.2 s (text encoder 0.15 s, prefix 0.24 s, 1.73 s a flow step, decoder 3.8 s). For scale, on the same cards:
+diffusers 0.42 in bf16 on one B60, 48 s (1.19 s a step, decoder 0.7 s); vLLM-Omni 0.34 with both B60s (tensor
+parallel 2, its text encoder too), 54.5 s; 2048 x 2048, 240 s.
+
+Checked against diffusers 0.42 in float32 on the CPU (`tests/parity/image/qwen_image_reference.py`), 256 x 256 and
+384 x 256, 2 to 4 steps, one case with guidance: the prompt's tokens identical, the first step's velocity cosine
+1.0000 (max |diff| 0.010) and the decoder's image cosine 1.0000 at f16, latents end to end cosine 0.99998 to 1.0000,
+RGBA bytes mean |diff| 0.02 to 0.38. On a tiny pipeline of the same code (two layers, random weights) at f32 the
+bytes are identical.
+
+What the GGUF files and quantization keep, measured with diffusers on one B60 (1024 x 1024, 40 steps, 4 prompts, a
+seed, LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): unsloth's
+Qwen-Image-2.1-GGUF F16 0.005, Q8_0 (7.6 GB) 0.007, Q6_K 0.013, Q5_K_M 0.024, Q4_K_M (4.2 GB) 0.086, Q2_K 0.348
+(lettering breaks). xpu-serve does not import those files yet.
+
 ## Robot policy
 
 ### π0.5

@@ -9,6 +9,7 @@
 #include "models/decision.h"
 #include "models/embedding.h"
 #include "models/gemma4/gemma4.h"
+#include "models/image_model.h"
 #include "models/laya/laya.h"
 #include "models/inkling2/inkling2.h"
 #include "models/lfm3/lfm3.h"
@@ -22,6 +23,7 @@
 #include "models/qwen3_5/qwen3_5.h"
 #include "models/qwen3_asr/qwen3_asr.h"
 #include "models/qwen3_omni/qwen3_omni.h"
+#include "models/qwen_image/qwen_image.h"
 #include "util/error.h"
 
 namespace xs {
@@ -114,6 +116,8 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOp
 ModelKind model_kind(const std::filesystem::path& dir) {
     // Laya and Julia-1 keep their encoder's config.json in a folder; Laya's variants have none at the top.
     if (laya::is_checkpoint(dir)) return ModelKind::Decision;
+    // A diffusers pipeline keeps a config.json per component and model_index.json at the top.
+    if (is_image_pipeline(dir)) return ModelKind::Image;
     const auto config = cfg::read_json(dir / "config.json");
     // LeRobot policies name their type under "type"; Hugging Face models under "model_type".
     if (config.contains("type") && !config.contains("model_type")) return ModelKind::Policy;
@@ -226,6 +230,29 @@ std::vector<int> Policy::camera_indices(const Observation& obs) const {
     XS_CHECK(!out.empty(), "an observation needs at least one camera");
     std::sort(out.begin(), out.end());
     return out;
+}
+
+const char* image_component_name(ImageComponent c) {
+    switch (c) {
+        case ImageComponent::TextEncoder: return "text_encoder";
+        case ImageComponent::Denoiser: return "transformer";
+        case ImageComponent::Decoder: return "vae";
+    }
+    return "?";
+}
+
+std::vector<std::string> supported_image_pipelines() { return {"QwenImage21Pipeline"}; }
+
+bool is_image_pipeline(const std::filesystem::path& dir) { return std::filesystem::exists(dir / "model_index.json"); }
+
+std::unique_ptr<ImageModel> load_image_model(const std::filesystem::path& dir) {
+    if (!std::filesystem::is_directory(dir)) fail("model directory '", dir.string(), "' does not exist");
+    const auto index = cfg::read_json(dir / "model_index.json");
+    const std::string cls = cfg::get_string(index, "_class_name", "model_index.json");
+    if (cls == "QwenImage21Pipeline") return qwen_image::load(dir);
+    std::string list;
+    for (const auto& t : supported_image_pipelines()) list += (list.empty() ? "" : ", ") + t;
+    fail("the pipeline ", cls, " is not supported (supported: ", list, ")");
 }
 
 }  // namespace xs
