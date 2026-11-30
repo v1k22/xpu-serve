@@ -3,13 +3,14 @@
 // The image runtime: one text-to-image model on a device (its text encoder on the same device or another). It
 // tokenizes the prompt, runs the text encoder, keys the prompt's rows into the denoiser's KV slots (the negative
 // prompt's into a second sequence for guidance), runs the flow schedule a step a run with the Euler update and
-// classifier-free guidance on the host, and decodes the latents with a decoder program per image size (the last few
-// sizes kept compiled). Calls run one at a time.
+// classifier-free guidance on the host, and decodes the latents with the decoder's stages for the image's size (the
+// last few sizes kept compiled), the later stages over windows of rows. Calls run one at a time.
 
 #include <cstdint>
 #include <filesystem>
 #include <list>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +27,10 @@ struct ImageRunnerOptions {
     std::string backend = "sycl";
     SessionOptions session;           // the denoiser's and the decoder's device and precision
     std::string text_encoder_device;  // empty: session.device
-    size_t decoders = 2;              // decoder programs (one per image size) kept compiled
+    size_t decoders = 2;              // decoders (one per image size) kept compiled
+    // The decoder's windows: the most elements one of a window's values holds; 0 runs each stage over its whole
+    // input; below 0 sizes them to the device memory left beside the weights (each stage whole where that fits).
+    int64_t decoder_band_elements = -1;
 };
 
 struct ImageRequest {
@@ -81,7 +85,11 @@ public:
 
 private:
     ImageRunner() = default;
-    Session& decoder(int64_t width, int64_t height, double* compile_ms);
+    struct Decoder {
+        std::vector<DecoderStage> stages;
+        std::unique_ptr<Session> session;  // the stages' programs in order
+    };
+    Decoder& decoder(int64_t width, int64_t height, double* compile_ms);
 
     std::unique_ptr<ImageModel> model_;
     std::unique_ptr<tok::Tokenizer> tokenizer_;
@@ -89,8 +97,13 @@ private:
     ImageRunnerOptions options_;
     std::unique_ptr<Session> text_;
     std::unique_ptr<Session> denoiser_;
-    std::list<std::pair<std::pair<int64_t, int64_t>, std::unique_ptr<Session>>> decoders_;  // most recent first
+    std::list<std::pair<std::pair<int64_t, int64_t>, Decoder>> decoders_;  // most recent first
 };
+
+// The decoder's stages (ImageModel::decoder) compiled in `session` as its programs in order, run over `latents`: a
+// stage with windows runs over windows of `window` rows, each giving the output rows of the input rows it owns (at
+// least `halo` rows from each of its edges inside the input). Returns the last stage's "image".
+HostTensor run_decoder(Session& session, std::span<const DecoderStage> stages, const HostTensor& latents);
 
 // Initial latents of `shape` from `seed`: standard normal values, the same on every platform (Box-Muller over a
 // 64-bit Mersenne Twister).

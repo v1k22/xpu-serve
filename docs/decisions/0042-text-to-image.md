@@ -74,7 +74,22 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
 
 - Text to image only: image editing (`/v1/images/edits`: condition images through Qwen3-VL's vision tower and the
   VAE's encoder, up to 10 of them) and the RGBA layer edits are not read yet.
-- A size the runtime has not decoded before compiles a decoder program (a few hundred ms; two sizes kept).
+- A size the runtime has not decoded before compiles a decoder (a few hundred ms; two sizes kept).
+- The decoder runs in stages so its memory stays bounded at any size. The VAE's decoder takes 5.2 GB of activations
+  at 1024 x 1024 and four times that at 2048 x 2048, where one B60 holds 23 GB in all and the Q8_0 pipeline's weights
+  take 16. Past the mid block (whose attention reads every pixel) each layer reads a pixel and the pixels a row
+  around it, so an up block over a window of rows gives the whole block's output for the rows 7 rows (its six 3x3
+  convolutions and the upsampler's) inside each cut edge: `ImageModel::decoder` returns stages, the head with the up
+  blocks that fit whole as one program and each block that does not over even windows of rows (`DecoderStage`), and
+  the runtime (`run_decoder`) takes each output row from a window it is far enough inside. The image is the whole
+  decoder's: identical on cpu-ref (a test plants a halo one row short). The windows are sized to the memory the
+  device has left once the denoiser's values are freed (`Session::release_scratch`, `free_device_bytes`); each
+  boundary between stages goes through the host, about 0.35 s a GB each way on that box's PCIe link, so a stage runs
+  whole where it fits. The alternative, diffusers' tiled decoding (tiles of 256 pixels blended over 64), changes the
+  image (each tile's attention sees only the tile) and was not taken.
+- The SYCL backend refuses an allocation past what the device holds (global_mem_size less 1/128, by device): Level
+  Zero hands out more and then loses the device at the first kernel that touches the rest (UR_RESULT_ERROR_DEVICE_LOST
+  for every session on it), which a 1536 x 1024 image did before the stages.
 - Speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
   planning does not take), attention after the cache copies the step's keys into one buffer, and the decoder's
   convolutions go through unfolded patches and oneMKL.

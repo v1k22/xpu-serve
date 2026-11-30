@@ -641,6 +641,11 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [x] GGUF files of the DiT (unsloth/Qwen-Image-2.1-GGUF: no metadata, ComfyUI's names, gate and up fused, txt_in in
       BF16) and of Qwen3-VL's text decoder (`qwen3vl`), with the release's VAE and processor (`convert --base
       --text-encoder`); Q8_0 of both on one B60, PSNR 43 dB against the release at f16
+- [x] Every size on one B60 at Q8_0 (up to 2528 x 1696): the decoder in stages, its up blocks over windows of rows
+      sized to the memory left (the whole decoder's image), the denoiser's values freed for it; the SYCL backend
+      refuses an allocation past what the device holds instead of losing the device
+- [ ] The decoder's stage boundaries stay on the device (they go through the host now: 6 s of a 1536 x 1024 decode,
+      9.7 s, against 3.3 s for 1024 x 1024 whole); f16 activations in its convolutions would halve its memory
 - [ ] Serve a DiT's GGUF file by its path or `-hf unsloth/Qwen-Image-2.1-GGUF:Q8_0` (the base and the text decoder's
       file found as companions, imported into the cache once)
 - [ ] q8 / q4 packs of the release (`convert`: the denoiser's and the text encoder's matmuls; refused by name now)

@@ -124,6 +124,11 @@ public:
     // and recurrent state are left to restore_state of a snapshot `from` took at `tokens`, which must follow when the
     // program has such state.
     virtual void copy_prefix(size_t program, int64_t from, int64_t tokens) = 0;
+    // Frees the device memory a run's values take until the next run takes it again (the slots' state stays): for a
+    // session that sits idle while another one on its device runs.
+    virtual void release_scratch() {}
+    // The device memory this process can still take on the session's device; -1 when the backend knows no bound.
+    virtual int64_t free_device_bytes() const { return -1; }
 };
 
 class Backend {

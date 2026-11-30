@@ -4,8 +4,9 @@
 // The model code builds each component's programs: the text encoder's (a decoder over the prompt's tokens), the
 // denoiser's (a prefix program that keys the prompt's rows into KV slots once, and a step program that runs the
 // image's latent tokens through every layer over those keys and their own: one flow step a run) and the decoder's
-// (latent tokens to pixels, a program per image size). The image runtime (src/imagegen/) tokenizes, runs the flow
-// schedule's steps on the host (guidance included) and turns the decoder's output into an image.
+// (latent tokens to pixels: stages of programs per image size, the later ones over windows of rows so its memory
+// stays bounded at any size). The image runtime (src/imagegen/) tokenizes, runs the flow schedule's steps on the host
+// (guidance included) and turns the decoder's output into an image.
 
 #include <cstdint>
 #include <filesystem>
@@ -44,6 +45,20 @@ struct ImageModelSpec {
     std::string tokenizer_dir;      // the tokenizer's folder, relative to the model's
 };
 
+// One stage of a decoder (ImageModel::decoder). The first stage's input is "latents" [tokens, latent_channels] (the
+// denoiser's), each stage's output "x" [1, C, rows, columns] is the next one's input "x", and the last one's output
+// is "image" [channels, height, width], values in [-1, 1]. A stage whose program reads `window` rows, fewer than its
+// input's `rows`, runs over windows of them: a window's output rows that come from input rows at least `halo` rows
+// from both of its edges inside the input are the whole stage's (an edge of the input is no cut), so the runtime
+// takes each output row from a window where that holds (run_decoder).
+struct DecoderStage {
+    graph::Graph program;
+    int64_t rows = 0;    // of the stage's input
+    int64_t window = 0;  // input rows a run reads: `rows` for a stage run whole
+    int64_t halo = 0;
+    int64_t scale = 1;  // output rows per input row
+};
+
 // A prompt as the text encoder reads it.
 struct PromptTokens {
     std::vector<int32_t> ids;
@@ -79,9 +94,9 @@ public:
     // [tokens, latent_channels] of an image of this size.
     virtual Dims latent_shape(int64_t width, int64_t height) const = 0;
 
-    // The decoder for one image size: input "latents" [tokens, latent_channels] (the denoiser's), output "image"
-    // [channels, height, width], values in [-1, 1].
-    virtual graph::Graph decoder(int64_t width, int64_t height) const = 0;
+    // The decoder for one image size as stages (DecoderStage); a stage run in windows reads as many rows as keep its
+    // widest value within `band_elements` elements, 0 runs each stage whole.
+    virtual std::vector<DecoderStage> decoder(int64_t width, int64_t height, int64_t band_elements) const = 0;
 };
 
 // Reads <dir>/model_index.json and dispatches on the pipeline class. Throws xs::Error naming unsupported pipelines,

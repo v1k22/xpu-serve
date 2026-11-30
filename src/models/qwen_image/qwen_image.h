@@ -97,7 +97,10 @@ std::unique_ptr<ImageModel> load(const std::filesystem::path& dir);
 
 // The graph builders (qwen_image_dit.cpp, qwen_image_vae.cpp) over a component's weights.
 std::vector<graph::Graph> denoiser_programs(const DitConfig& c, const WeightStore& w);
-graph::Graph decoder_program(const VaeConfig& c, const WeightStore& w, int64_t width, int64_t height);
+// The decoder's stages for one image size (ImageModel::decoder): the up blocks in windows of rows whose widest value
+// holds at most `band_elements` elements, 0 for each whole.
+std::vector<DecoderStage> decoder_stages(const VaeConfig& c, const WeightStore& w, int64_t width, int64_t height,
+                                         int64_t band_elements);
 // The denoiser programs' host inputs.
 void prefix_inputs(const DitConfig& c, const HostTensor& rows, TensorMap& inputs);
 void step_inputs(const DitConfig& c, const VaeConfig& vae, int64_t width, int64_t height, int64_t prompt_rows,

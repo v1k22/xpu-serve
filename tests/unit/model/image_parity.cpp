@@ -97,15 +97,30 @@ TEST_CASE("image pipeline: the denoiser's first velocity and the decoder's image
         MESSAGE(name, ": velocity at sigma ", sigmas[0], " cosine ", v.cosine, ", max |diff| ", v.max_abs);
         CHECK(v.cosine >= min_cos);
 
-        const auto dec_graph = model->decoder(w, h);
-        auto dec = backend->compile(dec_graph, model->weights(xs::ImageComponent::Decoder), xs::test::parity_options());
-        xs::TensorMap din, dout;
-        din["latents"] = tensor(c, "latents", {tokens, channels});
-        dec->run(din, dout);
-        const xs::HostTensor decoded = tensor(c, "decoded", {model->spec().channels, h, w});
-        const Compare d = compare(values(dout.at("image")), values(decoded));
-        MESSAGE(name, ": decoder cosine ", d.cosine, ", max |diff| ", d.max_abs);
-        CHECK(d.cosine >= min_cos);
+        // the decoder whole, and with its up blocks in the smallest windows it takes
+        std::vector<float> whole;
+        for (const int64_t band : {int64_t{0}, int64_t{1}}) {
+            const std::vector<xs::DecoderStage> stages = model->decoder(w, h, band);
+            std::vector<const xs::graph::Graph*> stage_list;
+            for (const auto& s : stages)
+                stage_list.push_back(&s.program);
+            auto dec =
+                backend->compile(stage_list, model->weights(xs::ImageComponent::Decoder), xs::test::parity_options());
+            const xs::HostTensor image = xs::run_decoder(*dec, stages, tensor(c, "latents", {tokens, channels}));
+            const xs::HostTensor decoded = tensor(c, "decoded", {model->spec().channels, h, w});
+            const Compare d = compare(values(image), values(decoded));
+            MESSAGE(name, band == 0 ? ": decoder" : ": decoder in windows", " cosine ", d.cosine, ", max |diff| ",
+                    d.max_abs);
+            CHECK(d.cosine >= min_cos);
+            if (band == 0) {
+                const auto got = values(image);
+                whole.assign(got.begin(), got.end());
+            } else {
+                const Compare b = compare(values(image), whole);
+                MESSAGE(name, ": windows against whole: max |diff| ", b.max_abs);
+                if (f32() && env_or("XS_PARITY_BACKEND", "cpu-ref") == "cpu-ref") CHECK(b.max_abs == 0.0);
+            }
+        }
     }
 }
 

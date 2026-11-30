@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <random>
 
 #include "tokenizer/tokenizer.h"
@@ -24,6 +25,21 @@ void euler(HostTensor& latents, const HostTensor& velocity, float dt) {
     const float* v = velocity.data<float>();
     for (int64_t i = 0; i < latents.numel(); ++i)
         x[i] += dt * v[i];
+}
+
+// Rows [from, from + n) of x into rows [to, to + n) of y: rows are the second-to-last axis, the axes before it one.
+void copy_rows(const HostTensor& x, int64_t from, HostTensor& y, int64_t to, int64_t n) {
+    const size_t r = x.rank();
+    const int64_t xrows = x.dim(r - 2), yrows = y.dim(r - 2), row = x.dim(r - 1) * dtype_size(x.dtype());
+    const int64_t outer = x.numel() / (xrows * x.dim(r - 1));
+    XS_CHECK(r == y.rank() && x.dtype() == y.dtype() && x.dim(r - 1) == y.dim(r - 1) &&
+                 outer * yrows * y.dim(r - 1) == y.numel() && from >= 0 && to >= 0 && from + n <= xrows &&
+                 to + n <= yrows,
+             "image: rows of ", dims_to_string(x.shape()), " into ", dims_to_string(y.shape()));
+    const auto* src = static_cast<const char*>(x.raw());
+    auto* dst = static_cast<char*>(y.raw());
+    for (int64_t o = 0; o < outer; ++o)
+        std::memcpy(dst + (o * yrows + to) * row, src + (o * xrows + from) * row, static_cast<size_t>(n * row));
 }
 
 // v_neg + scale (v - v_neg), the pipeline's true CFG.
@@ -55,6 +71,46 @@ ImageRequest resolve_image_request(const ImageModelSpec& spec, ImageRequest r) {
              "a negative prompt is read only with a guidance scale "
              "above 1 (true CFG)");
     return r;
+}
+
+HostTensor run_decoder(Session& session, std::span<const DecoderStage> stages, const HostTensor& latents) {
+    XS_CHECK(!stages.empty(), "image: a decoder without stages");
+    HostTensor x = latents;
+    for (size_t k = 0; k < stages.size(); ++k) {
+        const DecoderStage& s = stages[k];
+        const std::string out_name = k + 1 == stages.size() ? "image" : "x";
+        TensorMap inputs, outputs;
+        if (k == 0 || s.window >= s.rows) {
+            inputs[k == 0 ? "latents" : "x"] = std::move(x);
+            session.run(k, inputs, outputs, {});
+            x = std::move(outputs.at(out_name));
+            continue;
+        }
+        const int64_t rows = s.rows, window = s.window, own = window - 2 * s.halo;
+        XS_CHECK(own > 0 && x.rank() >= 2 && x.dim(x.rank() - 2) == rows, "image: decoder stage ", k, " of ", window,
+                 " rows (", s.halo, " past each cut) over ", dims_to_string(x.shape()));
+        HostTensor y;
+        Dims band = x.shape();
+        band[band.size() - 2] = window;
+        for (int64_t r0 = 0; r0 < rows; r0 += own) {
+            const int64_t r1 = std::min(rows, r0 + own);
+            const int64_t start = std::clamp(r0 - s.halo, int64_t{0}, rows - window);
+            HostTensor in(x.dtype(), band);
+            copy_rows(x, start, in, 0, window);
+            inputs["x"] = std::move(in);
+            outputs.clear();
+            session.run(k, inputs, outputs, {});
+            const HostTensor& out = outputs.at(out_name);
+            if (r0 == 0) {
+                Dims shape = out.shape();
+                shape[shape.size() - 2] = rows * s.scale;
+                y = HostTensor(out.dtype(), shape);
+            }
+            copy_rows(out, (r0 - start) * s.scale, y, r0 * s.scale, (r1 - r0) * s.scale);
+        }
+        x = std::move(y);
+    }
+    return x;
 }
 
 HostTensor seeded_noise(const Dims& shape, uint64_t seed) {
@@ -116,28 +172,47 @@ HostTensor ImageRunner::encode(std::string_view prompt, std::vector<int32_t>* id
     text_->reset();
     text_->run(inputs, outputs);
     text_->reset();
+    text_->release_scratch();
     const HostTensor& hidden = outputs.at("hidden");
     return rows_of(hidden, p.skip, hidden.dim(0) - p.skip);
 }
 
-Session& ImageRunner::decoder(int64_t width, int64_t height, double* compile_ms) {
+ImageRunner::Decoder& ImageRunner::decoder(int64_t width, int64_t height, double* compile_ms) {
     const std::pair<int64_t, int64_t> size{width, height};
     for (auto it = decoders_.begin(); it != decoders_.end(); ++it) {
         if (it->first == size) {
             decoders_.splice(decoders_.begin(), decoders_, it);
-            return *decoders_.front().second;
+            return decoders_.front().second;
         }
     }
     while (!decoders_.empty() && decoders_.size() >= std::max<size_t>(options_.decoders, 1))
         decoders_.pop_back();
     const auto start = std::chrono::steady_clock::now();
-    const graph::Graph g = model_->decoder(width, height);
+    int64_t band = options_.decoder_band_elements;
+    if (band < 0) {
+        // What the device has left once the denoiser's values are gone, less the decoder's weights and its
+        // convolutions' scratch (1 GiB), over what a window takes a value of its widest: about 5 values of that size
+        // at f32 (its plan reuses memory of values done with, not all of it).
+        const int64_t free = denoiser_->free_device_bytes();
+        band = free < 0 ? 0 : std::max<int64_t>(1, (free - (int64_t{1} << 30)) / (5 * 4));
+    }
+    Decoder d;
+    d.stages = model_->decoder(width, height, band);
+    std::vector<const graph::Graph*> programs;
+    std::string windows;
+    for (const DecoderStage& s : d.stages) {
+        programs.push_back(&s.program);
+        if (s.window < s.rows)
+            windows += str_cat(windows.empty() ? "" : ", ", s.rows, " rows in windows of ", s.window);
+    }
     SessionOptions o = options_.session;
     o.sequences = 1;
-    decoders_.emplace_front(size, backend_->compile(g, model_->weights(ImageComponent::Decoder), o));
+    d.session = backend_->compile(programs, model_->weights(ImageComponent::Decoder), o);
+    decoders_.emplace_front(size, std::move(d));
     *compile_ms = ms_since(start);
-    log::info("image: decoder for ", width, "x", height, " compiled in ", static_cast<int64_t>(*compile_ms), " ms");
-    return *decoders_.front().second;
+    log::info("image: decoder for ", width, "x", height, " compiled in ", static_cast<int64_t>(*compile_ms), " ms",
+              windows.empty() ? "" : " (", windows, windows.empty() ? "" : ")");
+    return decoders_.front().second;
 }
 
 ImageResult ImageRunner::generate(const ImageRequest& request) {
@@ -187,17 +262,14 @@ ImageResult ImageRunner::generate(const ImageRequest& request) {
         euler(latents, v, sigmas[i + 1] - sigmas[i]);
     }
     denoiser_->use(0);
+    denoiser_->release_scratch();  // the decoder's room
     out.timing.denoise_ms = ms_since(phase);
 
     phase = std::chrono::steady_clock::now();
     double compile_ms = 0;
-    Session& dec = decoder(r.width, r.height, &compile_ms);
-    {
-        TensorMap inputs, outputs;
-        inputs["latents"] = latents;
-        dec.run(inputs, outputs);
-        out.decoded = outputs.at("image");
-    }
+    const Decoder& dec = decoder(r.width, r.height, &compile_ms);
+    out.decoded = run_decoder(*dec.session, dec.stages, latents);
+    dec.session->release_scratch();  // the next image's denoiser's room
     // VaeImageProcessor.postprocess: x / 2 + 0.5 clamped to [0, 1], times 255, rounded half to even (numpy).
     const int64_t c = out.channels, hw = r.width * r.height;
     XS_CHECK(out.decoded.shape() == (Dims{c, r.height, r.width}), "image: the decoder gave ",

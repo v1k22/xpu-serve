@@ -9,9 +9,11 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -79,24 +81,60 @@ std::string gib(int64_t bytes) {
 }
 std::atomic<size_t> g_device_buffers{0};
 
+// This process's live allocations on one device, against what the device holds. Level Zero hands out more device
+// memory than there is and then loses the device (UR_RESULT_ERROR_DEVICE_LOST, every session on it gone) at the
+// first kernel that touches memory it cannot place: an allocation past the limit is refused here instead.
+struct DeviceTally {
+    std::atomic<size_t> bytes{0};
+    std::atomic<size_t> buffers{0};
+    size_t limit = 0;  // global_mem_size less 1/128 for the driver's own (kernels, command lists)
+    std::string name;
+};
+
+DeviceTally& tally(const sycl::device& d) {
+    static std::mutex mutex;
+    static std::unordered_map<sycl::device, std::unique_ptr<DeviceTally>> all;
+    const std::lock_guard lock(mutex);
+    std::unique_ptr<DeviceTally>& t = all[d];
+    if (t == nullptr) {
+        t = std::make_unique<DeviceTally>();
+        const size_t total = d.get_info<sycl::info::device::global_mem_size>();
+        t->limit = total - total / 128;
+        t->name = d.get_info<sycl::info::device::name>();
+    }
+    return *t;
+}
+
 // One USM device allocation. The owner makes sure the queue no longer uses it before it goes away.
 class DeviceBuffer {
 public:
     DeviceBuffer() = default;
     DeviceBuffer(sycl::queue& q, size_t bytes) : q_(&q), bytes_(bytes) {
         if (bytes == 0) return;
+        DeviceTally& t = tally(q.get_device());
+        XS_CHECK(t.bytes.load() + bytes <= t.limit, "sycl: out of device memory: ", bytes >> 20, " MiB more on ",
+                 t.name, " than the ", t.limit >> 20, " MiB it holds (", t.bytes.load() >> 20, " MiB already in ",
+                 t.buffers.load(), " buffers)");
         ptr_ = sycl::malloc_device(bytes, q);
-        XS_CHECK(ptr_ != nullptr, "sycl: out of device memory allocating ", bytes, " bytes (", g_device_bytes.load() >> 20,
-                 " MiB already in ", g_device_buffers.load(), " buffers)");
+        XS_CHECK(ptr_ != nullptr, "sycl: out of device memory allocating ", bytes, " bytes (", t.bytes.load() >> 20,
+                 " MiB already in ", t.buffers.load(), " buffers)");
+        tally_ = &t;
+        t.bytes += bytes;
+        ++t.buffers;
         g_device_bytes += bytes;
         ++g_device_buffers;
+        if (bytes >= (size_t{64} << 20)) {
+            log::debug("sycl: allocated ", bytes >> 20, " MiB (", t.bytes.load() >> 20, " MiB in ", t.buffers.load(),
+                       " buffers on ", t.name, ")");
+        }
     }
     DeviceBuffer(DeviceBuffer&& o) noexcept
-        : q_(o.q_), ptr_(std::exchange(o.ptr_, nullptr)), bytes_(std::exchange(o.bytes_, 0)) {}
+        : q_(o.q_), tally_(o.tally_), ptr_(std::exchange(o.ptr_, nullptr)), bytes_(std::exchange(o.bytes_, 0)) {}
     DeviceBuffer& operator=(DeviceBuffer&& o) noexcept {
         if (this != &o) {
             release();
             q_ = o.q_;
+            tally_ = o.tally_;
             ptr_ = std::exchange(o.ptr_, nullptr);
             bytes_ = std::exchange(o.bytes_, 0);
         }
@@ -113,6 +151,8 @@ private:
     void release() {
         if (ptr_ != nullptr) {
             sycl::free(ptr_, *q_);
+            tally_->bytes -= bytes_;
+            --tally_->buffers;
             g_device_bytes -= bytes_;
             --g_device_buffers;
         }
@@ -120,6 +160,7 @@ private:
         bytes_ = 0;
     }
     sycl::queue* q_ = nullptr;
+    DeviceTally* tally_ = nullptr;
     void* ptr_ = nullptr;
     size_t bytes_ = 0;
 };
@@ -181,6 +222,10 @@ public:
         return buf_.get();
     }
     void* get_host(size_t) override { fail("sycl: this scratch has no host memory"); }
+    void release() {
+        q_.wait();
+        buf_ = DeviceBuffer();
+    }
 
 private:
     static constexpr size_t kHeadroom = size_t{64} << 20;  // a cache that grows a step at a time regrows it seldom
@@ -327,6 +372,7 @@ public:
     void* get(size_t bytes) override {
         if (bytes > scratch_.bytes()) {
             q.wait();
+            scratch_ = DeviceBuffer();  // freed first: the old and the new never stand together
             scratch_ = DeviceBuffer(q, align_up(bytes + bytes / 4));
         }
         return scratch_.get();
@@ -346,7 +392,15 @@ public:
     void ensure_arena(size_t bytes) {
         if (bytes <= arena.bytes()) return;
         q.wait();
+        arena = DeviceBuffer();  // freed first: the old and the new never stand together
         arena = DeviceBuffer(q, align_up(bytes + bytes / 8));
+    }
+
+    void release_scratch() {
+        q.wait();
+        arena = DeviceBuffer();
+        scratch_ = DeviceBuffer();
+        kv_scratch.release();
     }
 
     void reset() {
@@ -4064,9 +4118,9 @@ public:
         const int64_t context = shared_->max_context;
         const Bill b = bill(context);
         const int64_t largest = *std::max_element(steps.begin(), steps.end());
-        const sycl::device dev = shared_->q.get_device();
-        const auto total = static_cast<int64_t>(dev.get_info<sycl::info::device::global_mem_size>());
-        const int64_t held = static_cast<int64_t>(g_device_bytes.load());  // weights, and what other sessions hold
+        const DeviceTally& t = tally(shared_->q.get_device());
+        const auto total = static_cast<int64_t>(t.limit);
+        const auto held = static_cast<int64_t>(t.bytes.load());  // weights, and what other sessions hold
         const auto refuse = [&](const std::string& why) {
             // The longest context, in steps of 1024 tokens, whose bill fits beside what is held (a step's arena
             // shrinks with the cache it reads).
@@ -4102,7 +4156,7 @@ public:
         }
         log::info("sycl: reserved the KV cache of ", context, " tokens", sequences > 1 ? str_cat(" for each of ",
                   sequences, " sequences") : "", " (", gib(sequences * (b.growing + b.fixed)),
-                  " GiB) and a step's ", gib(b.arena), " GiB; ", gib(total - static_cast<int64_t>(g_device_bytes.load())),
+                  " GiB) and a step's ", gib(b.arena), " GiB; ", gib(total - static_cast<int64_t>(t.bytes.load())),
                   " GiB of ", device, " left");
     }
 
@@ -4114,6 +4168,11 @@ public:
         return programs_[program]->cached();
     }
     void reset() override { shared_->reset(); }
+    void release_scratch() override { shared_->release_scratch(); }
+    int64_t free_device_bytes() const override {
+        const DeviceTally& t = tally(shared_->q.get_device());
+        return static_cast<int64_t>(t.limit) - static_cast<int64_t>(t.bytes.load());
+    }
     void truncate(size_t program, int64_t n) override { at(program).truncate(n); }
     StateSnapshot save_state(size_t program) const override { return at(program).save_state(); }
     void restore_state(size_t program, const StateSnapshot& snapshot) override {

@@ -1,6 +1,12 @@
 // Qwen-Image 2.1's VAE decoder (AutoencoderKLQwenImage21.decode of one frame) for one image size: latent tokens to
-// pixels. NCHW with a batch of one; each causal 3-D convolution of the release is its image's 2-D one.
+// pixels. NCHW with a batch of one; each causal 3-D convolution of the release is its image's 2-D one. Its stages:
+// the head (the latents' convolutions and the mid block, whose attention reads every pixel) over the whole grid,
+// then each up block (the last with the output layers) over windows of rows of the previous stage's output. Past the
+// mid block every layer reads a pixel's neighbours at most a row away (3x3 convolutions) or the pixel alone (norms
+// over its channels, 1x1 convolutions, the nearest upsampling and the shortcut's channel shuffle), so a window's
+// rows far enough from its cut edges come out as the whole image's.
 
+#include <algorithm>
 #include <cmath>
 
 #include "models/qwen_image/qwen_image.h"
@@ -100,7 +106,8 @@ public:
         return g_.reshape(moved, {1, out, 2 * s[2], 2 * s[3]});
     }
 
-    Value decode(Value latents, int64_t h, int64_t w) const {
+    // The head: latent tokens [h * w, z] to the mid block's output [1, C, h, w].
+    Value head(Value latents, int64_t h, int64_t w) const {
         const int64_t z = c_.z_dim;
         // Unpack the tokens (row-major over the grid) and undo the latents' normalization: z * std + mean.
         Value x = g_.reshape(g_.transpose(latents, {1, 0}), {1, z, h, w});
@@ -115,21 +122,25 @@ public:
             x = attention(x, "decoder.mid_block.attentions.0.");
             x = residual(x, "decoder.mid_block.resnets.1.", ch, ch);
         }
-        for (size_t i = 0; i < c_.levels(); ++i) {
-            Graph::Scope s(g_, "up." + std::to_string(i));
-            const std::string p = "decoder.up_blocks." + std::to_string(i) + ".";
-            const int64_t in = c_.up_in(i), out = c_.up_out(i);
-            const Value block_in = x;
-            for (int64_t j = 0; j <= c_.res_blocks; ++j) {
-                x = residual(x, p + "resnets." + std::to_string(j) + ".", j == 0 ? in : out, out);
-            }
-            if (i + 1 == c_.levels()) continue;  // the last block keeps its resolution
+        return x;
+    }
+
+    // Up block i over x [1, in, rows, columns]: [1, out, 2 rows, 2 columns]; the last block keeps its resolution and
+    // ends in the output layers: the image [out_channels, rows, columns] in [-1, 1].
+    Value up(size_t i, Value x) const {
+        Graph::Scope s(g_, "up." + std::to_string(i));
+        const std::string p = "decoder.up_blocks." + std::to_string(i) + ".";
+        const int64_t in = c_.up_in(i), out = c_.up_out(i);
+        const Value block_in = x;
+        for (int64_t j = 0; j <= c_.res_blocks; ++j)
+            x = residual(x, p + "resnets." + std::to_string(j) + ".", j == 0 ? in : out, out);
+        if (i + 1 < c_.levels()) {
             x = conv(upsample(x), p + "upsampler.resample.1", 3);
-            x = g_.add(x, dup_up(block_in, in, out, c_.temporal_upsample[i] ? 2 : 1));
+            return g_.add(x, dup_up(block_in, in, out, c_.temporal_upsample[i] ? 2 : 1));
         }
         x = conv(g_.silu(channel_norm(x, "decoder.norm_out.gamma")), "decoder.conv_out", 3);
-        const Dims& s = shape(x);
-        return g_.reshape(g_.clamp(x, -1.0f, 1.0f), {s[1], s[2], s[3]});
+        const Dims& d = shape(x);
+        return g_.reshape(g_.clamp(x, -1.0f, 1.0f), {d[1], d[2], d[3]});
     }
 
 private:
@@ -138,18 +149,88 @@ private:
     const WeightStore& w_;
 };
 
-}  // namespace
-
-graph::Graph decoder_program(const VaeConfig& c, const WeightStore& w, int64_t width, int64_t height) {
-    XS_CHECK(width > 0 && height > 0 && width % c.scale == 0 && height % c.scale == 0, "qwen_image: a ", width, "x",
-             height, " image is not a whole number of ", c.scale, "-pixel latents");
-    const int64_t h = height / c.scale, wd = width / c.scale;
+// Up blocks [first, last) over `rows` rows of the first one's input (all of its columns), after the head when `head`
+// (its rows then the latent grid's).
+Graph stage_program(const VaeConfig& c, const WeightStore& w, bool head, size_t first, size_t last, int64_t rows,
+                    int64_t columns) {
     Graph g;
-    const Value latents = g.input("latents", DType::F32, {h * wd, c.z_dim});
-    Decoder d(g, c, w);
-    g.output("image", d.decode(latents, h, wd));
+    const Decoder d(g, c, w);
+    Value x = head ? d.head(g.input("latents", DType::F32, {rows * columns, c.z_dim}), rows, columns)
+                   : g.input("x", DType::F32, {1, c.up_in(first), rows, columns});
+    for (size_t i = first; i < last; ++i)
+        x = d.up(i, x);
+    g.output(last == c.levels() ? "image" : "x", x);
     g.validate();
     return g;
+}
+
+// The most elements one of the program's values holds.
+int64_t widest(const Graph& g) {
+    int64_t m = 0;
+    for (const auto& n : g.nodes()) {
+        for (const auto& t : n.outputs)
+            m = std::max(m, numel(t.shape));
+    }
+    return m;
+}
+
+int64_t ceil_div(int64_t a, int64_t b) {
+    return (a + b - 1) / b;
+}
+
+}  // namespace
+
+std::vector<DecoderStage> decoder_stages(const VaeConfig& c, const WeightStore& w, int64_t width, int64_t height,
+                                         int64_t band_elements) {
+    XS_CHECK(width > 0 && height > 0 && width % c.scale == 0 && height % c.scale == 0, "qwen_image: a ", width, "x",
+             height, " image is not a whole number of ", c.scale, "-pixel latents");
+    XS_CHECK(band_elements >= 0, "qwen_image: a band of ", band_elements, " elements");
+    const size_t levels = c.levels();
+    const auto scale = [&](size_t i) -> int64_t { return i + 1 < levels ? 2 : 1; };
+    // A cut edge reaches a block's output through its residual blocks' two 3x3 convolutions each and one more
+    // (the upsampler's convolution, a row of the doubled input being half a row of the block's; or conv_out).
+    const int64_t halo = 2 * (c.res_blocks + 1) + 1;
+    // The windows each up block takes (0: none): as few as keep its widest value within band_elements, of even
+    // size.
+    std::vector<int64_t> window(levels, 0);
+    for (size_t i = 0, rows = height / c.scale, columns = width / c.scale; i < levels && band_elements > 0; ++i) {
+        const auto r = static_cast<int64_t>(rows), col = static_cast<int64_t>(columns);
+        const int64_t per_row = ceil_div(widest(stage_program(c, w, false, i, i + 1, r, col)), r);
+        const int64_t most = std::max(4 * halo, band_elements / per_row);
+        if (most < r) {
+            const int64_t n = ceil_div(r, most - 2 * halo);
+            if (ceil_div(r, n) + 2 * halo < r) window[i] = ceil_div(r, n) + 2 * halo;
+        }
+        rows *= static_cast<size_t>(scale(i));
+        columns *= static_cast<size_t>(scale(i));
+    }
+    // The stages: the head with the up blocks after it that need no windows, then each block with windows alone and
+    // the blocks without windows after one together.
+    std::vector<DecoderStage> stages;
+    int64_t rows = height / c.scale, columns = width / c.scale;
+    for (size_t first = 0; first < levels || stages.empty();) {
+        const bool head = stages.empty();
+        size_t last = first;
+        DecoderStage s;
+        s.rows = rows;
+        if (!head && window[first] > 0) {
+            s.window = window[first];
+            s.halo = halo;
+            last = first + 1;
+        } else {
+            s.window = rows;
+            while (last < levels && window[last] == 0)
+                ++last;
+        }
+        for (size_t i = first; i < last; ++i)
+            s.scale *= scale(i);
+        s.program = stage_program(c, w, head, first, last, s.window, columns);
+        rows *= s.scale;
+        columns *= s.scale;
+        first = last;
+        stages.push_back(std::move(s));
+    }
+    return stages;
 }
 
 }  // namespace xs::qwen_image

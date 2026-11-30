@@ -101,8 +101,8 @@ public:
         return {(height / cfg_.vae.scale) * (width / cfg_.vae.scale), cfg_.dit.in_channels};
     }
 
-    graph::Graph decoder(int64_t width, int64_t height) const override {
-        return decoder_program(cfg_.vae, *vae_weights_, width, height);
+    std::vector<DecoderStage> decoder(int64_t width, int64_t height, int64_t band_elements) const override {
+        return decoder_stages(cfg_.vae, *vae_weights_, width, height, band_elements);
     }
 
 private:
