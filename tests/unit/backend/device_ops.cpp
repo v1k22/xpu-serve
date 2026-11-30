@@ -152,6 +152,56 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("packed GEMMs past 64 rows: q, k, v of one x (a bias on q), a bias and GELU, a residual GEMM") {
+        test::TensorRng rng(55);
+        const int64_t k = 256, n = 200, f = 448, d = 192;  // N not a multiple of a panel (128): padded, dropped
+        test::MemoryWeights w;
+        const float sk = 1.0f / std::sqrt(static_cast<float>(k));
+        for (const char* name : {"wq", "wk", "wv"}) w.add(name, rng.uniform(DType::F16, {n, k}, sk));
+        w.add("bq", rng.uniform(DType::F32, {n}));
+        w.add("w1", rng.uniform(DType::F16, {f, k}, sk));
+        w.add("b1", rng.uniform(DType::F32, {f}));
+        w.add("wo", rng.uniform(DType::F16, {d, f}, 1.0f / std::sqrt(static_cast<float>(f))));
+        for (const int64_t m : {200, 700}) {  // two work-group shapes and row tails
+            CAPTURE(m);
+            const HostTensor x = rng.uniform(DType::F32, {m, k});
+            const HostTensor res = rng.uniform(DType::F32, {m, d});
+            Graph g;
+            const std::vector<float> zero(static_cast<size_t>(k), 0.0f);
+            const Value xv =
+                g.add(g.input("x", DType::F32, {m, k}), g.constant(HostTensor::from_vector(DType::F32, {k}, zero)));
+            const Value q = g.add(g.matmul(xv, g.weight(w, "wq")), g.weight(w, "bq"));
+            const Value kk = g.matmul(xv, g.weight(w, "wk"));
+            const Value vv = g.matmul(xv, g.weight(w, "wv"));
+            const Value h = g.gelu_tanh(g.add(g.matmul(xv, g.weight(w, "w1")), g.weight(w, "b1")));
+            g.output("qkv", g.concat({q, kk, vv}, 1));  // the concat reads them in either dtype
+            g.output("out", g.add(g.input("res", DType::F32, {m, d}), g.matmul(h, g.weight(w, "wo"))));
+            const TensorMap out = dev::run(g, w, {{"x", x}, {"res", res}});
+            const auto plus = [](double a, double b) { return a + b; };
+            const Tensor64 x64 = to_f64(x);
+            const Tensor64 q64 = test::ref::broadcast(test::ref::matmul(x64, to_f64(w.tensor("wq"))),
+                                                      to_f64(w.tensor("bq")), plus);
+            const Tensor64 k64 = test::ref::matmul(x64, to_f64(w.tensor("wk")));
+            const Tensor64 v64 = test::ref::matmul(x64, to_f64(w.tensor("wv")));
+            Tensor64 qkv({m, 3 * n});
+            for (int64_t r = 0; r < m; ++r) {
+                for (int64_t c = 0; c < n; ++c) {
+                    qkv[r * 3 * n + c] = q64[r * n + c];
+                    qkv[r * 3 * n + n + c] = k64[r * n + c];
+                    qkv[r * 3 * n + 2 * n + c] = v64[r * n + c];
+                }
+            }
+            Tensor64 h64 =
+                test::ref::broadcast(test::ref::matmul(x64, to_f64(w.tensor("w1"))), to_f64(w.tensor("b1")), plus);
+            for (double& v : h64.data) v = test::ref::gelu_tanh(v);
+            const Tensor64 expected =
+                test::ref::broadcast(to_f64(res), test::ref::matmul(h64, to_f64(w.tensor("wo"))), plus);
+            const dev::Tolerance tol = dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3});
+            CHECK(dev::close("packed q, k, v", out.at("qkv"), qkv, tol));
+            CHECK(dev::close("packed gelu, residual", out.at("out"), expected, tol));
+        }
+    }
+
     TEST_CASE("attention on its fused kernels, read by its output projection (in f16) or an output (f32)") {
         test::TensorRng rng(54);
         struct Case {

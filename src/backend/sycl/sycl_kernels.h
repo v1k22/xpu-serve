@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 
 #include <sycl/sycl.hpp>
 
@@ -361,6 +362,25 @@ size_t mqa_attention_scratch_bytes(const AttentionShape& s, int64_t split);
 template <typename OT>
 void mqa_attention(sycl::queue& q, const half* qp, const half* k1, const half* v1, int64_t n1, const half* k2,
                    const half* v2, OT* out, const AttentionShape& s, int64_t split, float* scratch);
+
+// y [M, N] = x @ W^T for f16 weights packed once (sycl_packed_gemm.cpp), up to 4 weights that read one x ("parts",
+// each its own y, N, row pitch and optional f32 bias) in one launch, the epilogue fused: y f16 or f32 = acc + bias,
+// y f32 += acc + bias, or y f16 = gelu_tanh(acc + bias). x f16 [M, K], 64-byte aligned. packed_gemm_fits: the shape
+// runs without splitting K (bit-identical results run to run) where it measured faster than oneMKL.
+enum class PackedEpi : int { F16 = 0, F32 = 1, AccF32 = 2, GeluF16 = 3 };
+inline constexpr int kPackedParts = 4;
+struct PackedPart {
+    void* y = nullptr;
+    const float* bias = nullptr;
+    int64_t n = 0;
+    int64_t ldy = 0;
+};
+size_t packed_gemm_bytes(std::span<const int64_t> ns, int64_t k);
+void packed_gemm_pack(sycl::queue& q, std::span<const half* const> w, std::span<const int64_t> ns, int64_t k,
+                      void* packed);
+bool packed_gemm_fits(int64_t m, std::span<const int64_t> ns, int64_t k, PackedEpi epi);
+void packed_gemm(sycl::queue& q, const half* x, const void* packed, std::span<const PackedPart> parts, int64_t m,
+                 int64_t k, PackedEpi epi);
 
 // y [M, N] = gelu_tanh(x @ Wg^T) * (x @ Wu^T) on the matrix engines, neither product written (sycl_geglu_gemm.cpp):
 // x f16 [M, K], the pair packed by geglu_pack from Wg, Wu f16 [N, K] into geglu_packed_bytes(N, K) of device memory.
