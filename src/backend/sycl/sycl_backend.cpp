@@ -61,6 +61,13 @@ bool env_flag(const char* name) {
     return v != nullptr && *v != '\0' && std::string(v) != "0";
 }
 
+// XS_SYCL_TIMELINE=<file>: every run but a program's first appends the device start and end of each op's last kernel
+// to <file> (tools/sycl_timeline.py reads it); the queues then record timestamps. Empty: off.
+std::string timeline_path() {
+    const char* v = std::getenv("XS_SYCL_TIMELINE");
+    return v != nullptr ? std::string(v) : std::string();
+}
+
 // Live USM device allocations of this process (all sessions), for out-of-memory reports.
 std::atomic<size_t> g_device_bytes{0};  // sycl_device_bytes()
 
@@ -402,6 +409,7 @@ public:
           max_context_(options.max_context),
           window_kv_(options.window_kv),
           profiling_(env_flag("XS_SYCL_PROFILE")),
+          timeline_(timeline_path()),
           sync_(env_flag("XS_SYCL_SYNC")),
           trace_(env_flag("XS_SYCL_TRACE")) {
         // Plans are cached per T. They depend on L too when anything but a KvCache op makes an L-long value or
@@ -482,9 +490,15 @@ public:
             const bool profile_step = profiling_ && !profiled_shapes_.insert(step.tokens).second;
             const bool few = step.tokens <= kFewTokens;
             const bool timed = profile_step && !few;
+            const bool on_timeline = !timeline_.empty() && runs_++ > 0;
+            std::vector<std::pair<size_t, sycl::event>> kernels;  // an op's last kernel (on_timeline)
             for (size_t i = 0; i < nodes.size(); ++i) {
                 if (!launches(i, plan, live)) continue;
-                if (timed) {  // the op and a wait for it: the round trip is small beside an op over many tokens
+                if (on_timeline) {
+                    launch(i, plan, step);
+                    const std::optional<sycl::event> last = q_.ext_oneapi_get_last_event();
+                    if (last && (kernels.empty() || *last != kernels.back().second)) kernels.emplace_back(i, *last);
+                } else if (timed) {  // the op and a wait for it: the round trip is small beside an op over many tokens
                     const auto start = std::chrono::steady_clock::now();
                     launch(i, plan, step);
                     q_.wait();
@@ -505,6 +519,7 @@ public:
                     launch(i, plan, step);
                 }
             }
+            if (on_timeline) write_timeline(plan, step, kernels);
             if (profile_step) {
                 if (few) profile_kinds(plan, step, live);
                 ++(few ? decode_profile_ : prefill_profile_).steps;
@@ -3180,7 +3195,11 @@ private:
         const auto shape = [&](size_t k) -> const Dims& {
             return p.shapes[static_cast<size_t>(n.inputs[k].node)][static_cast<size_t>(n.inputs[k].index)];
         };
-        if (n.kind == OpKind::MatMul) {
+        if (mm_add_[i] >= 0) {  // a residual add that runs the GEMM feeding it (plan_fusions)
+            const Value w = reads_[i][2];
+            const Dims& ws = p.shapes[static_cast<size_t>(w.node)][static_cast<size_t>(w.index)];
+            key = str_cat("MatMul+Add ", ws[0], "x", ws[1], " ", dtype_name(dt(w)));
+        } else if (n.kind == OpKind::MatMul) {
             key += str_cat(" ", shape(1)[0], "x", shape(1)[1], " ", dtype_name(dt(n.inputs[1])));
         } else if (n.kind == OpKind::Attention) {  // a cache's length only where steps are few (a kind per step else)
             key += str_cat(" T=", shape(0)[0] == kT ? step.tokens : shape(0)[0]);
@@ -3230,6 +3249,34 @@ private:
         }
     }
 
+    // XS_SYCL_TIMELINE: a run's kernels, one line each: run, node, label, profile key, input and output shapes, and the
+    // device start and end (ns) of the op's last kernel. Ops between two lines launched nothing of their own.
+    void write_timeline(const Plan& p, const Step& step, const std::vector<std::pair<size_t, sycl::event>>& kernels) {
+        q_.wait();
+        std::FILE* f = std::fopen(timeline_.c_str(), "a");
+        XS_CHECK(f != nullptr, "sycl: cannot open ", timeline_);
+        const auto dims = [](const Dims& d) {
+            std::string s;
+            for (size_t k = 0; k < d.size(); ++k) s += str_cat(k ? "x" : "", d[k]);
+            return s;
+        };
+        for (const auto& [i, e] : kernels) {
+            const Node& n = graph_.nodes()[i];
+            std::string shapes;  // what the op reads (a residual add's GEMM operands too)
+            for (const Value& v : mm_add_[i] >= 0 ? reads_[i] : n.inputs) {
+                shapes += str_cat(dims(p.shapes[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)]), ":",
+                                  dtype_name(dt(v)), " ");
+            }
+            shapes += str_cat("-> ", dims(p.shapes[i][0]), ":", dtype_name(dtype_[i][0]));
+            const auto start = e.get_profiling_info<sycl::info::event_profiling::command_start>();
+            const auto end = e.get_profiling_info<sycl::info::event_profiling::command_end>();
+            std::fprintf(f, "%d\t%zu\t%s\t%s\t%s\t%llu\t%llu\n", runs_, i, n.label.c_str(),
+                         profile_key(i, p, step).c_str(), shapes.c_str(), static_cast<unsigned long long>(start),
+                         static_cast<unsigned long long>(end));
+        }
+        std::fclose(f);
+    }
+
     struct Profiled {  // over every profiled step
         double ms = 0;
         size_t launches = 0;
@@ -3267,6 +3314,8 @@ private:
     const int64_t max_context_;
     const bool window_kv_;  // SessionOptions::window_kv
     const bool profiling_;
+    const std::string timeline_;  // XS_SYCL_TIMELINE
+    int runs_ = 0;                // of this program (its first is not on the timeline)
     const bool sync_;  // XS_SYCL_SYNC=1: wait after every op and name the op a device error comes from
     const bool trace_;  // XS_SYCL_TRACE=1 with XS_SYCL_SYNC=1: print every op before it runs
     bool l_dependent_ = false;
@@ -3578,7 +3627,11 @@ public:
         if (it == queues_.end()) {
             // A context of this device alone: in the platform's default context (every GPU), device allocations of a
             // large model failed at 14 to 18 GiB of a 24 GiB card with two cards present.
-            sycl::queue q(sycl::context(devices_[index]), devices_[index], sycl::property::queue::in_order());
+            const sycl::property_list in_order{sycl::property::queue::in_order()};
+            const sycl::property_list profiled{sycl::property::queue::in_order(),
+                                               sycl::property::queue::enable_profiling()};
+            sycl::queue q(sycl::context(devices_[index]), devices_[index],
+                          timeline_path().empty() ? in_order : profiled);
             it = queues_.emplace(index, std::move(q)).first;
         }
         attention.xmx = sycl_be::xmx_device(devices_[index]);

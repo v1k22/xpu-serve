@@ -119,6 +119,12 @@ build/src/xpu-serve run   <embedding-model-dir> --device GPU --prompt "text"    
   kinds add up to the step's (the plan of such a step gives every value memory of its own, so the ops can run again).
   In a longer step each op is timed on the host with a wait after it. `XS_SYCL_SYNC=1` waits after every op and names
   the op a device error comes from (`XS_SYCL_TRACE=1` also prints each op before it runs).
+- `XS_SYCL_TIMELINE=<file>` puts device timestamps on the SYCL queues and appends every run but a program's first to
+  `<file>`: each op's last kernel, its start and end on the device, with the op's label, kind and shapes.
+  `tools/sycl_timeline.py <file>` adds them up by stage and kind and ranks the ops by the time they take above their
+  floor (flops at the matrix engines' peak or bytes at the memory's bandwidth). The ops are timed back to back as the
+  program runs, oneMKL's kernels included; the timestamps add a few microseconds a kernel (a π0.5 call on the Arc
+  B390: 260 ms timed, 220 ms not).
 - The GPU suites ("device ops", "device attention", "device session", "device vs cpu-ref", ...) run when
   `XS_DEVICE_TEST_DEVICE=GPU.0` is set (`XS_DEVICE_TEST_PRECISION=f32` for f32; `XS_DEVICE_BENCH=1` adds the decode
   timing case).

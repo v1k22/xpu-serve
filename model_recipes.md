@@ -2383,5 +2383,6 @@ noise seeds for each pack; LeRobot reports 97.0 % for the checkpoint):
 
 f16 on LIBERO-Object: 99.6 % (498 / 500; LeRobot 99.0 %). One task (spatial 5, 37 or 38 of 50 at every precision
 and on the Arc Pro B60 too) holds the suite below 100 %. The packs change no outcome beyond chance (exact McNemar
-p = 1.0). The calls are slower than above: this build used oneAPI 2025.3, and pi05_base on it takes 281.7 ms (the
-2026-11-11 code 275.2 ms) at a steady 2.5 GHz, against 243.9 ms on this laptop on 2026-11-08 (TODO.md).
+p = 1.0). The calls are slower than above because of the GPU driver: compute runtime 26.44 (IGC 2.43.9) left the
+SigLIP attention kernel's accumulators in memory (6.6 ms a call became 57.9). Since its loops are unrolled in the
+source, a call takes 219.6 ms at f16 on 26.44 as on 26.35.

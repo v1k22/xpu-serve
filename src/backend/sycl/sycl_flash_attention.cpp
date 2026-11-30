@@ -158,12 +158,15 @@ struct FlashKernel {
                 sycl::vec<half, 8> val(half(0.0f));
                 if (t0 + rr < a.tokens && c < d_n) {
                     const QT* src = qp + (t0 + rr) * q_stride + h * d_n + c;
+                    #pragma unroll
                     for (int e = 0; e < 8; ++e) val[e] = static_cast<half>(src[e]);
                 }
                 *reinterpret_cast<sycl::vec<half, 8>*>(q_s + rr * kQs + c) = val;
             }
             sycl::group_barrier(sg);
+            #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
+                #pragma unroll
                 for (int i = 0; i < kDt; ++i) {
                     mx::joint_matrix_load(sg, qa[mt][i], local_ptr(q_s + mt * kTm * kQs + i * kTk), kQs);
                 }
@@ -199,13 +202,17 @@ struct FlashKernel {
         float m2[MT];
         float ls[MT][kTm];  // this lane's share of each row's denominator
         Acc o[MT][kDt];
+        #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             m2[mt] = kNegInf;
+            #pragma unroll
             for (int i = 0; i < kTm; ++i) ls[mt][i] = 0.0f;
+            #pragma unroll
             for (int i = 0; i < kDt; ++i) mx::joint_matrix_fill(sg, o[mt][i], 0.0f);
             if (a.sink != nullptr && sp == 0) {  // exp2(sink - max) = 1 in the denominator, held by lane 0
                 const int64_t t = t0 + mt * kTm + lane;
                 if (lane < kTm && t < a.tokens) m2[mt] = a.sink[t * a.q_heads + h] * kLog2e;
+                #pragma unroll
                 for (int i = 0; i < kTm; ++i) ls[mt][i] = lane == 0 && t0 + mt * kTm + i < a.tokens ? 1.0f : 0.0f;
             }
         }
@@ -221,23 +228,31 @@ struct FlashKernel {
         for (int64_t b = b_begin; b < b_end; ++b) {
             const int64_t kb = lo + b * BC;
             Acc sc[MT][kKt];
+            #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
+                #pragma unroll
                 for (int nt = 0; nt < kKt; ++nt) mx::joint_matrix_fill(sg, sc[mt][nt], 0.0f);
             }
+            #pragma unroll
             for (int kk = 0; kk < kDt; ++kk) {
+                #pragma unroll
                 for (int nt = 0; nt < kKt; ++nt) {
                     TileKt kt;
                     mxi::joint_matrix_load_checked(sg, kt, kg, width, height, width,
                                                    static_cast<size_t>(kb - a.key_begin + nt * kTn), col0 + kk * kTk);
+                    #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) mx::joint_matrix_mad(sg, sc[mt][nt], qa[mt][kk], kt, sc[mt][nt]);
                 }
             }
 
             TileA pa[MT][kKt];
+            #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 const int r0 = mt * kTm;
                 float mb[kTm];
+                #pragma unroll
                 for (int i = 0; i < kTm; ++i) mb[i] = kNegInf;
+                #pragma unroll
                 for (int nt = 0; nt < kKt; ++nt) {
                     const int j = static_cast<int>(kb) + nt * kTn + lane;
                     const bool key_ok = j < key_end;
@@ -264,6 +279,7 @@ struct FlashKernel {
                     });
                 }
                 float m_blk = kNegInf;  // lane i: row r0 + i's block maximum
+                #pragma unroll
                 for (int i = 0; i < kTm; ++i) {
                     const float r = sycl::reduce_over_group(sg, mb[i], sycl::maximum<float>());
                     m_blk = lane == i ? r : m_blk;
@@ -272,11 +288,14 @@ struct FlashKernel {
                 const float alpha = m_new == kNegInf ? 1.0f : sycl::native::exp2(m2[mt] - m_new);
                 m2[mt] = m_new;
                 if (sycl::any_of_group(sg, lane < kTm && alpha != 1.0f)) {
+                    #pragma unroll
                     for (int i = 0; i < kTm; ++i) ls[mt][i] *= sycl::select_from_group(sg, alpha, i);
+                    #pragma unroll
                     for (int dt = 0; dt < kDt; ++dt) {
                         for_rows(sg, o[mt][dt], [&](float& x, int i) { x *= sycl::select_from_group(sg, alpha, i); });
                     }
                 }
+                #pragma unroll
                 for (int nt = 0; nt < kKt; ++nt) {
                     for_rows(sg, sc[mt][nt], [&](float& x, int i) {
                         const float mi = sycl::select_from_group(sg, m2[mt], i);
@@ -291,7 +310,9 @@ struct FlashKernel {
             // V gave wrong tiles on Xe2 (Arc B60) in the one-row-tile kernels; plain ones are right on Xe2 and Xe3.
             const bool interior = kb + BC <= a.key_stop;
             const int64_t vr = kb - a.key_begin;  // the block's first row of v
+            #pragma unroll
             for (int kt = 0; kt < kKt; ++kt) {
+                #pragma unroll
                 for (int dt = 0; dt < kDt; ++dt) {
                     TileV vt;
                     if (interior) {
@@ -301,19 +322,23 @@ struct FlashKernel {
                         mxi::joint_matrix_load_checked(sg, vt, vg, width, height, width,
                                                        static_cast<size_t>(vr + kt * kTk), col0 + dt * kTn);
                     }
+                    #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) mx::joint_matrix_mad(sg, o[mt][dt], pa[mt][kt], vt, o[mt][dt]);
                 }
             }
         }
 
         float l[MT];  // lane i: row mt * 8 + i's denominator
+        #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             l[mt] = 0.0f;
+            #pragma unroll
             for (int i = 0; i < kTm; ++i) {
                 const float r = sycl::reduce_over_group(sg, ls[mt][i], sycl::plus<float>());
                 l[mt] = lane == i ? r : l[mt];
             }
             if (!a.partial) {
+                #pragma unroll
                 for (int dt = 0; dt < kDt; ++dt) {
                     for_rows(sg, o[mt][dt], [&](float& x, int i) {
                         const float li = sycl::select_from_group(sg, l[mt], i);
@@ -323,7 +348,9 @@ struct FlashKernel {
             }
         }
         // Stage O through this sub-group's local memory, then write the valid rows.
+        #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
+            #pragma unroll
             for (int dt = 0; dt < kDt; ++dt) {
                 mx::joint_matrix_store(sg, o[mt][dt], local_ptr(sg_slm + mt * kTm * DP + dt * kTn), DP,
                                        mx::layout::row_major);
