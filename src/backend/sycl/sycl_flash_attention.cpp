@@ -108,7 +108,7 @@ struct FlashArgs {
     bool partial = false;  // partial rows to `part`, not `out`
 };
 
-template <int DP, int BC, int MT, int SGS, typename QT>
+template <int DP, int BC, int MT, int SGS, typename QT, typename OT>
 struct FlashKernel {
     static constexpr int kRows = MT * kTm;  // query rows per sub-group
     static constexpr int kWg = SGS * kSg;
@@ -123,7 +123,7 @@ struct FlashKernel {
     const QT* qp;
     const half* kp;
     const half* vp;
-    float* out;
+    OT* out;
     float* part;
     FlashArgs a;
     sycl::local_accessor<float, 1> slm;
@@ -363,7 +363,7 @@ struct FlashKernel {
             const int64_t row_out = (t0 + r) * a.q_heads + h;
             const float* src = sg_slm + r * DP;
             if (!a.partial) {
-                for (int64_t d = lane; d < d_n; d += kSg) out[row_out * d_n + d] = src[d];
+                for (int64_t d = lane; d < d_n; d += kSg) out[row_out * d_n + d] = static_cast<OT>(src[d]);
             } else {
                 float* dst = part + (row_out * a.split + sp) * (d_n + 2);
                 for (int64_t d = lane; d < d_n; d += kSg) dst[d] = src[d];
@@ -378,10 +378,10 @@ struct FlashKernel {
     }
 };
 
-template <int DP, int BC, int MT, int SGS, typename QT>
-void flash_t(sycl::queue& q, const QT* qp, const half* k, const half* v, float* out, float* part,
+template <int DP, int BC, int MT, int SGS, typename QT, typename OT>
+void flash_t(sycl::queue& q, const QT* qp, const half* k, const half* v, OT* out, float* part,
              const AttentionShape& s, int64_t split, const FlashKeys& keys) {
-    using K = FlashKernel<DP, BC, MT, SGS, QT>;
+    using K = FlashKernel<DP, BC, MT, SGS, QT, OT>;
     FlashArgs a;
     a.group = s.q_heads / s.kv_heads;
     a.tiles_per_head = ceil_div(s.tokens, K::kRows);
@@ -431,17 +431,21 @@ bool xmx_device(const sycl::device& d) {
     return false;
 }
 
-bool flash_attention_fits(const AttentionShape& s, const void* k, const void* v) {
+bool flash_attention_shape_fits(const AttentionShape& s) {
     const FlashConfig c = flash_config(s.head_dim);
     if (c.dp == 0 || s.head_dim % 8 != 0) return false;
     if (s.anchored) return false;  // a window from the step's start: the GEMM path's softmax
     if (s.block % (int64_t{kTm} * c.mt) != 0) return false;  // a sub-group's rows in one block
-    // 2D block loads: 64-byte aligned bases, rows of at least 64 bytes, extents below 2^24
-    const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 == 0; };
-    if (!aligned(k) || !aligned(v)) return false;
+    // 2D block loads: rows of at least 64 bytes, extents below 2^24
     const int64_t row_bytes = s.kv_heads * s.head_dim * 2;
     return row_bytes >= 64 && row_bytes < (int64_t{1} << 24) && s.kv_len < (int64_t{1} << 24) &&
            s.q_heads * s.head_dim * 2 < (int64_t{1} << 24) && s.tokens < (int64_t{1} << 24);
+}
+
+bool flash_attention_fits(const AttentionShape& s, const void* k, const void* v) {
+    // 2D block loads: 64-byte aligned bases
+    const auto aligned = [](const void* p) { return reinterpret_cast<uintptr_t>(p) % 64 == 0; };
+    return flash_attention_shape_fits(s) && aligned(k) && aligned(v);
 }
 
 int64_t flash_attention_split(const AttentionShape& s, int64_t compute_units) {
@@ -453,20 +457,22 @@ int64_t flash_attention_split(const AttentionShape& s, int64_t compute_units) {
     return std::clamp<int64_t>(std::min(want, blocks / 2), 1, 64);
 }
 
-template <typename QT>
-void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, float* out,
-                     const AttentionShape& s, int64_t split, float* part, const FlashKeys& keys) {
+template <typename QT, typename OT>
+void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, OT* out, const AttentionShape& s,
+                     int64_t split, float* part, const FlashKeys& keys) {
     switch (flash_config(s.head_dim).dp) {  // the configurations of flash_config
-        case 64: return flash_t<64, 32, 2, 4, QT>(q, qp, k, v, out, part, s, split, keys);
-        case 80: return flash_t<80, 32, 2, 4, QT>(q, qp, k, v, out, part, s, split, keys);
-        case 128: return flash_t<128, 32, 1, 4, QT>(q, qp, k, v, out, part, s, split, keys);
+        case 64: return flash_t<64, 32, 2, 4, QT, OT>(q, qp, k, v, out, part, s, split, keys);
+        case 80: return flash_t<80, 32, 2, 4, QT, OT>(q, qp, k, v, out, part, s, split, keys);
+        case 128: return flash_t<128, 32, 1, 4, QT, OT>(q, qp, k, v, out, part, s, split, keys);
         default: fail("flash_attention: head_dim ", s.head_dim, " is not covered (flash_attention_fits)");
     }
 }
 
-template void flash_attention<float>(sycl::queue&, const float*, const half*, const half*, float*,
-                                     const AttentionShape&, int64_t, float*, const FlashKeys&);
-template void flash_attention<half>(sycl::queue&, const half*, const half*, const half*, float*,
-                                    const AttentionShape&, int64_t, float*, const FlashKeys&);
+template void flash_attention<float, float>(sycl::queue&, const float*, const half*, const half*, float*,
+                                            const AttentionShape&, int64_t, float*, const FlashKeys&);
+template void flash_attention<half, float>(sycl::queue&, const half*, const half*, const half*, float*,
+                                           const AttentionShape&, int64_t, float*, const FlashKeys&);
+template void flash_attention<half, half>(sycl::queue&, const half*, const half*, const half*, half*,
+                                          const AttentionShape&, int64_t, float*, const FlashKeys&);
 
 }  // namespace xs::sycl_be

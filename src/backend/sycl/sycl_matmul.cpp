@@ -456,6 +456,35 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
     }
 }
 
+bool attention_half_out_shape(const AttentionShape& s, const AttentionPlan& plan, bool two_parts) {
+    const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
+    if (!want || !plan.xmx || rows_path(s, plan.path)) return false;
+    return mqa_attention_shape_fits(s) || (!two_parts && flash_attention_shape_fits(s));
+}
+
+void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const half* k, const half* v, half* out,
+                        const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second) {
+    if (mqa_attention_fits(s, qp, k, v, second.k, second.v)) {
+        const int64_t first = second.k != nullptr ? second.first_len : s.kv_len;
+        const int64_t split = mqa_attention_split(s, first, plan.compute_units, plan.local_bytes);
+        const size_t bytes = mqa_attention_scratch_bytes(s, split);
+        float* part = bytes > 0 ? static_cast<float*>(scratch.get(bytes)) : nullptr;
+        mqa_attention(q, qp, k, v, first, static_cast<const half*>(second.k), static_cast<const half*>(second.v), out,
+                      s, split, part);
+        return;
+    }
+    XS_CHECK(second.k == nullptr && flash_attention_fits(s, k, v),
+             "sycl attention: an f16 output needs a fused kernel, which does not take this shape");
+    const int64_t split = flash_attention_split(s, plan.compute_units);
+    float* part = nullptr;
+    if (split > 1) {
+        part = static_cast<float*>(
+            scratch.get(static_cast<size_t>(s.tokens * s.q_heads * split * (s.head_dim + 2)) * sizeof(float)));
+    }
+    flash_attention(q, qp, k, v, out, s, split, part);
+    if (split > 1) attention_combine(q, part, out, s.tokens * s.q_heads, split, s.head_dim);
+}
+
 namespace {
 
 // A quantized stream from key `key` (every head's row) on.

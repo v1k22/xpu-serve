@@ -126,6 +126,12 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
                const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second = {});
 // True when attention() runs on the matrix engines (flash or GEMMs) for this shape: f16 operands welcome.
 bool attention_matrix_path(const AttentionShape& s, AttentionPath path);
+// attention() with q, k, v and out in f16, which the fused kernels take (flash_attention, mqa_attention): saves its
+// consumer converting it (an output projection's GEMM). attention_half_out_shape: the shape alone takes them (the
+// operands' addresses are checked as it runs); `two_parts`: the keys in two parts (KvSecond).
+bool attention_half_out_shape(const AttentionShape& s, const AttentionPlan& plan, bool two_parts);
+void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const half* k, const half* v, half* out,
+                        const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second = {});
 
 // attention() over a quantized KV cache. The rows path reads the codes; the matrix paths first decode the keys and
 // values the queries can see to CT in `kv_scratch` (a second scratch: they use `scratch` for their own buffers), on

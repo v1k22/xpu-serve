@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 #include <sycl/ext/oneapi/experimental/enqueue_functions.hpp>
@@ -75,6 +76,7 @@ inline void for_rows(sycl::sub_group sg, Acc& c, F&& f) {
     });
 }
 
+template <typename OT>
 struct MqaArgs {
     const half* q;
     const half* k1;
@@ -84,7 +86,7 @@ struct MqaArgs {
     const half* v2;
     int64_t n2;
     const float* bias;
-    float* out;
+    OT* out;
     float* part;   // [split, rows, D] unnormalized
     float* ml;     // [split, rows, 2]: maximum (log2 units), denominator
     int64_t rows;  // T * Hq
@@ -94,6 +96,7 @@ struct MqaArgs {
     float qk2;  // scale * log2(e)
 };
 
+template <typename OT>
 struct MqaKernel {
     static constexpr int kSgs = 4;            // sub-groups a work-group
     static constexpr int kRows = 32;          // query rows a work-group
@@ -109,7 +112,7 @@ struct MqaKernel {
     static constexpr int kSlmFloats = kPHalves / 2 + kSgs * kRows + kQHalves / 2;
     static_assert(kKeys == kSg, "a sub-group's keys are its lanes (the key bias)");
 
-    MqaArgs a;
+    MqaArgs<OT> a;
     sycl::local_accessor<float, 1> slm;
 
     auto get(syclex::properties_tag) const {
@@ -346,10 +349,14 @@ struct MqaKernel {
                 }
                 #pragma unroll
                 for (int dt = 0; dt < kDt; ++dt) {
-                    for_rows(sg, o[mt][dt], [&](float& x, int i) { x *= inv[i]; });
-                    mx::joint_matrix_store(sg, o[mt][dt],
-                                           global_ptr(a.out + (r0 + mt * kTm) * kD + g * kCols + dt * kTn), kD,
-                                           mx::layout::row_major);
+                    OT* dst = a.out + (r0 + mt * kTm) * kD + g * kCols + dt * kTn;
+                    if constexpr (std::is_same_v<OT, float>) {
+                        for_rows(sg, o[mt][dt], [&](float& x, int i) { x *= inv[i]; });
+                        mx::joint_matrix_store(sg, o[mt][dt], global_ptr(dst), kD, mx::layout::row_major);
+                    } else {  // element i of lane l: row i, column l
+                        for_rows(sg, o[mt][dt],
+                                 [&](float& x, int i) { dst[i * kD + lane] = static_cast<OT>(x * inv[i]); });
+                    }
                 }
             }
             return;
@@ -378,7 +385,8 @@ struct MqaKernel {
 };
 
 // out[r] = sum_s w_s part[s, r] / sum_s w_s l_s with w_s = exp2(m_s - max_s m_s); a row no key reaches is zero.
-void mqa_combine(sycl::queue& q, const float* part, const float* ml, float* out, int64_t rows, int64_t split) {
+template <typename OT>
+void mqa_combine(sycl::queue& q, const float* part, const float* ml, OT* out, int64_t rows, int64_t split) {
     syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(rows) * 64, 64), [=](sycl::nd_item<1> it) {
         const auto r = static_cast<int64_t>(it.get_group(0));
         const int d = static_cast<int>(it.get_local_id(0)) * 4;
@@ -394,28 +402,38 @@ void mqa_combine(sycl::queue& q, const float* part, const float* ml, float* out,
             den += w * ml[(s * rows + r) * 2 + 1];
             acc += w * *reinterpret_cast<const sycl::float4*>(part + (s * rows + r) * kD + d);
         }
-        *reinterpret_cast<sycl::float4*>(out + r * kD + d) = den > 0.0f ? acc / den : sycl::float4(0.0f);
+        const sycl::float4 o = den > 0.0f ? acc / den : sycl::float4(0.0f);
+        if constexpr (std::is_same_v<OT, float>) {
+            *reinterpret_cast<sycl::float4*>(out + r * kD + d) = o;
+        } else {
+            *reinterpret_cast<sycl::vec<half, 4>*>(out + r * kD + d) = o.convert<half>();
+        }
     });
 }
 
 }  // namespace
 
+bool mqa_attention_shape_fits(const AttentionShape& s) {
+    const bool plain = !s.causal && s.window == 0 && s.block == 0 && !s.anchored && s.softcap == 0.0f &&
+                       s.rel == nullptr && s.sink == nullptr && s.reach == nullptr && s.groups == nullptr;
+    // whole 8-row tiles of the T * Hq query rows (the accumulators are stored whole)
+    return plain && s.kv_heads == 1 && s.head_dim == kD && s.kv_len > 0 && s.kv_len < (int64_t{1} << 24) &&
+           (s.tokens * s.q_heads) % kTm == 0;
+}
+
 bool mqa_attention_fits(const AttentionShape& s, const void* q, const void* k, const void* v, const void* k2,
                         const void* v2) {
     const auto aligned = [](const void* p, uintptr_t to) { return reinterpret_cast<uintptr_t>(p) % to == 0; };
-    const bool plain = !s.causal && s.window == 0 && s.block == 0 && !s.anchored && s.softcap == 0.0f &&
-                       s.rel == nullptr && s.sink == nullptr && s.reach == nullptr && s.groups == nullptr;
-    return plain && s.kv_heads == 1 && s.head_dim == kD && s.kv_len > 0 && s.kv_len < (int64_t{1} << 24) &&
-           aligned(q, 32) && aligned(k, 64) && aligned(v, 64) &&
+    return mqa_attention_shape_fits(s) && aligned(q, 32) && aligned(k, 64) && aligned(v, 64) &&
            (k2 == nullptr || (aligned(k2, 64) && aligned(v2, 64)));
 }
 
 int64_t mqa_attention_split(const AttentionShape& s, int64_t first_len, int64_t compute_units, int64_t local_bytes) {
     // One wave of work-groups (six to an Xe core of 128 KB of local memory): the blocks of keys of all row blocks
     // shared out evenly between them.
-    const int64_t row_blocks = ceil_div(s.tokens * s.q_heads, MqaKernel::kRows);
+    const int64_t row_blocks = ceil_div(s.tokens * s.q_heads, MqaKernel<float>::kRows);
     const int64_t blocks = ceil_div(first_len, kBc) + ceil_div(s.kv_len - first_len, kBc);
-    const int64_t per_core = std::clamp<int64_t>(local_bytes / (MqaKernel::kSlmFloats * 4), 1, 8);
+    const int64_t per_core = std::clamp<int64_t>(local_bytes / (MqaKernel<float>::kSlmFloats * 4), 1, 8);
     const int64_t wave = std::max<int64_t>(1, compute_units / 8) * per_core;
     const int64_t per = std::max<int64_t>(1, (blocks * row_blocks + wave / 2) / wave);
     return per >= blocks ? 1 : ceil_div(blocks, per);
@@ -425,9 +443,11 @@ size_t mqa_attention_scratch_bytes(const AttentionShape& s, int64_t split) {
     return split > 1 ? static_cast<size_t>(split * s.tokens * s.q_heads * (kD + 2)) * sizeof(float) : 0;
 }
 
+template <typename OT>
 void mqa_attention(sycl::queue& q, const half* qp, const half* k1, const half* v1, int64_t n1, const half* k2,
-                   const half* v2, float* out, const AttentionShape& s, int64_t split, float* scratch) {
-    MqaArgs a{};
+                   const half* v2, OT* out, const AttentionShape& s, int64_t split, float* scratch) {
+    using K = MqaKernel<OT>;
+    MqaArgs<OT> a{};
     const int64_t n2 = s.kv_len - n1;
     a.q = qp;
     a.k1 = k1;
@@ -446,12 +466,17 @@ void mqa_attention(sycl::queue& q, const half* qp, const half* k1, const half* v
     a.part = scratch;
     a.ml = scratch != nullptr ? scratch + a.split * a.rows * kD : nullptr;
     XS_CHECK(a.split == 1 || scratch != nullptr, "mqa_attention: a split needs scratch");
-    const auto wgs = static_cast<size_t>(ceil_div(a.rows, MqaKernel::kRows) * a.split);
+    const auto wgs = static_cast<size_t>(ceil_div(a.rows, K::kRows) * a.split);
     syclex::submit(q, [&](sycl::handler& h) {
-        MqaKernel kernel{a, sycl::local_accessor<float, 1>(sycl::range<1>(MqaKernel::kSlmFloats), h)};
-        syclex::nd_launch(h, sycl::nd_range<1>(wgs * MqaKernel::kSgs * kSg, MqaKernel::kSgs * kSg), kernel);
+        K kernel{a, sycl::local_accessor<float, 1>(sycl::range<1>(K::kSlmFloats), h)};
+        syclex::nd_launch(h, sycl::nd_range<1>(wgs * K::kSgs * kSg, K::kSgs * kSg), kernel);
     });
     if (a.split > 1) mqa_combine(q, a.part, a.ml, out, a.rows, a.split);
 }
+
+template void mqa_attention<float>(sycl::queue&, const half*, const half*, const half*, int64_t, const half*,
+                                   const half*, float*, const AttentionShape&, int64_t, float*);
+template void mqa_attention<half>(sycl::queue&, const half*, const half*, const half*, int64_t, const half*,
+                                  const half*, half*, const AttentionShape&, int64_t, float*);
 
 }  // namespace xs::sycl_be

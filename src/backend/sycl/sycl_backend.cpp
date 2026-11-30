@@ -1949,6 +1949,15 @@ private:
             sh.head_dim = q[2];
             return sycl_be::attention_matrix_path(sh, attention_.path);
         };
+        // attention whose fused kernels write f16 (sycl_be::attention_half_out): q, k and v in f16, static shapes
+        const auto fused_attention = [&](size_t a) {
+            const Node& n = nodes[a];
+            if (n.kind != OpKind::Attention || dt(n.inputs[1]) == kKvCodes) return false;
+            const Dims& q = graph_.type(n.inputs[0]).shape;
+            const Dims& k = graph_.type(n.inputs[1]).shape;
+            if (!static_shape(q) || !static_shape(k)) return false;
+            return sycl_be::attention_half_out_shape(attention_shape(a, q, k, k[0]), attention_, attn_split_[a] >= 0);
+        };
         std::vector<uint8_t> half(count, 0);
         for (size_t i = 0; i < count; ++i) {
             const OpKind k = nodes[i].kind;
@@ -1956,7 +1965,7 @@ private:
                                   k == OpKind::Mul || k == OpKind::GeluTanh || k == OpKind::Gelu || k == OpKind::Silu ||
                                   k == OpKind::Rope || k == OpKind::Reshape || k == OpKind::Slice ||
                                   k == OpKind::Transpose || k == OpKind::Concat ||
-                                  (k == OpKind::MatMul && (gemm_matmul(i) || quant_matmul(i)));
+                                  (k == OpKind::MatMul && (gemm_matmul(i) || quant_matmul(i))) || fused_attention(i);
             half[i] = producer && fused_[i] == Fused::No && mm_add_[i] < 0 && dtype_[i][0] == DType::F32 && output[i] == 0 &&
                       nodes[i].outputs.size() == 1 && static_shape(nodes[i].outputs[0].shape) && !readers[i].empty();
         }
@@ -1972,6 +1981,11 @@ private:
                 if (n.kind == OpKind::Concat) {
                     for (const Value& in : n.inputs)
                         ok = ok && half[static_cast<size_t>(in.node)] != 0;
+                }
+                if (n.kind == OpKind::Attention) {  // the fused kernels read q, k and v in f16
+                    const auto h = [&](size_t idx) { return half[static_cast<size_t>(reads_[i][idx].node)] != 0; };
+                    const auto s2 = static_cast<size_t>(std::max<int>(attn_split_[i], 0));
+                    ok = ok && h(0) && h(1) && h(2) && (attn_split_[i] < 0 || (h(s2) && h(s2 + 1)));
                 }
                 for (const auto& [r, k] : readers[i]) {
                     const OpKind rk = nodes[r].kind;
@@ -2972,19 +2986,13 @@ private:
                 const auto& a = std::get<graph::AttentionAttrs>(n.attrs);
                 const Dims& qs = in_shape(0);
                 const Dims& ks = in_shape(1);
-                const bool rows = qs.size() == 4;  // [T, R, H, D]: T * R queries over N * R keys
-                sycl_be::AttentionShape s;
-                s.tokens = rows ? qs[0] * qs[1] : qs[0];
-                s.q_heads = qs[qs.size() - 2];
-                s.head_dim = qs.back();
-                s.kv_len = rows ? ks[0] * ks[1] : ks[0] == kL ? step.kv_len - kv_base(n.inputs[1]) : ks[0];
-                s.kv_heads = ks[ks.size() - 2];
-                s.scale = a.scale;
-                s.softcap = a.softcap;
-                s.window = a.sliding_window;
-                s.causal = a.causal;
-                s.anchored = a.anchored;
-                s.block = a.block < s.tokens ? a.block : 0;  // one block: every key
+                sycl_be::AttentionShape s = attention_shape(
+                    i, qs, ks, ks[0] == kL && qs.size() != 4 ? step.kv_len - kv_base(n.inputs[1]) : ks[0]);
+                s.groups = nullptr;
+                s.reach = nullptr;
+                s.rel = nullptr;
+                s.sink = nullptr;
+                s.key_bias = nullptr;
                 if (a.grouped) {
                     s.groups = reinterpret_cast<const int32_t*>(in_ptr(3));
                 } else if (a.reaching) {
@@ -3035,6 +3043,15 @@ private:
                         second.k = ptr(p, reads_[i][static_cast<size_t>(split)]);
                         second.v = ptr(p, reads_[i][static_cast<size_t>(split) + 1]);
                         second.first_len = graph_.type(kv_k).shape[0];
+                    }
+                    if (dt(Value{static_cast<int32_t>(i), 0}) == DType::F16) {  // plan_half_values: a fused kernel
+                        XS_CHECK(in_dt(0) == DType::F16 && dt(kv_k) == DType::F16, where(i),
+                                 ": an f16 attention output needs q, k and v in f16");
+                        sycl_be::attention_half_out(q_, *this, reinterpret_cast<const half*>(in_ptr(0)),
+                                                    reinterpret_cast<const half*>(ptr(p, kv_k)),
+                                                    reinterpret_cast<const half*>(ptr(p, kv_v)),
+                                                    reinterpret_cast<half*>(out_raw), s, attention_, second);
+                        return;
                     }
                     const auto run = [&](const auto* qp) {
                         if (dt(kv_k) == DType::F16) {
@@ -3281,6 +3298,40 @@ private:
             }
         }
         fail(where(i), ": unhandled op");
+    }
+
+    // Attention node i's shape for q and k of shapes qs and ks with kv_len keys ([T, R, H, D] q: T * R queries over
+    // N * R keys). Its optional operands are marked present by a placeholder address: the launch sets the real ones.
+    sycl_be::AttentionShape attention_shape(size_t i, const Dims& qs, const Dims& ks, int64_t kv_len) const {
+        static const float kPresent[1] = {0.0f};
+        const Node& n = graph_.nodes()[i];
+        const auto& a = std::get<graph::AttentionAttrs>(n.attrs);
+        const bool rows = qs.size() == 4;
+        sycl_be::AttentionShape s;
+        s.tokens = rows ? qs[0] * qs[1] : qs[0];
+        s.q_heads = qs[qs.size() - 2];
+        s.head_dim = qs.back();
+        s.kv_len = rows ? ks[0] * ks[1] : kv_len;
+        s.kv_heads = ks[ks.size() - 2];
+        s.scale = a.scale;
+        s.softcap = a.softcap;
+        s.window = a.sliding_window;
+        s.causal = a.causal;
+        s.anchored = a.anchored;
+        s.block = a.block < s.tokens ? a.block : 0;  // one block: every key
+        const auto* present = reinterpret_cast<const int32_t*>(kPresent);
+        if (a.grouped) {
+            s.groups = present;
+        } else if (a.reaching) {
+            s.reach = present;
+        } else if (a.rel_extent > 0) {
+            s.rel = kPresent;
+            s.rel_extent = a.rel_extent;
+            s.sink = kPresent;
+        } else if (n.inputs.size() == 4) {
+            s.key_bias = kPresent;
+        }
+        return s;
     }
 
     // What a profile groups node i under: its op, with what sets its cost.

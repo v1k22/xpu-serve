@@ -2242,7 +2242,8 @@ template void expert_matmul_quant<int32_t>(sycl::queue&, const float*, bool, con
 template void expert_matmul_quant<int64_t>(sycl::queue&, const float*, bool, const QuantWeight&, const int64_t*, float*,
                                            int64_t, int64_t, int64_t, int64_t, int64_t, int32_t*, int64_t);
 
-void attention_combine(sycl::queue& q, const float* part, float* out, int64_t rows, int64_t split, int64_t head_dim) {
+template <typename OT>
+void attention_combine(sycl::queue& q, const float* part, OT* out, int64_t rows, int64_t split, int64_t head_dim) {
     const int64_t d_n = head_dim;
     syclex::parallel_for(q, sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(d_n)), [=](sycl::item<2> it) {
         const int64_t r = static_cast<int64_t>(it[0]);
@@ -2260,9 +2261,12 @@ void attention_combine(sycl::queue& q, const float* part, float* out, int64_t ro
             acc += pr[sp * (d_n + 2) + d] * w;
             denom += pr[sp * (d_n + 2) + d_n + 1] * w;
         }
-        out[r * d_n + d] = acc / denom;
+        out[r * d_n + d] = static_cast<OT>(acc / denom);
     });
 }
+
+template void attention_combine<float>(sycl::queue&, const float*, float*, int64_t, int64_t, int64_t);
+template void attention_combine<half>(sycl::queue&, const float*, half*, int64_t, int64_t, int64_t);
 
 void attention_merge(sycl::queue& q, const float* part, float* acc, int64_t rows, int64_t split, int64_t head_dim,
                      bool first) {

@@ -308,7 +308,8 @@ void attention_rows(sycl::queue& q, const float* qp, const KV* k, const KV* v, f
 void attention_rows_quantized(sycl::queue& q, const float* qp, const KvQuantized& kv, float* out,
                               const AttentionShape& s, int64_t split, float* part,
                               const AttentionSegment* segs = nullptr, int64_t count = 1);
-void attention_combine(sycl::queue& q, const float* part, float* out, int64_t rows, int64_t split, int64_t head_dim);
+template <typename OT>
+void attention_combine(sycl::queue& q, const float* part, OT* out, int64_t rows, int64_t split, int64_t head_dim);
 // acc [rows, D + 2]: partial rows as attention_combine reads them, merged with the `split` partial rows each row has in
 // `part`; `first`: acc starts as their merge. attention_combine(acc, split 1) then gives the output.
 void attention_merge(sycl::queue& q, const float* part, float* acc, int64_t rows, int64_t split, int64_t head_dim,
@@ -321,8 +322,9 @@ void attention_merge(sycl::queue& q, const float* part, float* acc, int64_t rows
 // The device runs the matrix-engine kernels (this one and quant_gemm): f16 8x16x16 tiles accumulating f32 on 16-lane
 // sub-groups (Xe2 and later).
 bool xmx_device(const sycl::device& d);
-// The shape and the operands' addresses suit it (head_dim, the 2D block loads' alignment and extents).
+// The shape and the operands' addresses suit it (head_dim, the 2D block loads' alignment and extents); the shape alone.
 bool flash_attention_fits(const AttentionShape& s, const void* k, const void* v);
+bool flash_attention_shape_fits(const AttentionShape& s);
 // Work-groups per row's keys: enough to fill `compute_units`, at least two key blocks each.
 int64_t flash_attention_split(const AttentionShape& s, int64_t compute_units);
 // The keys of a launch over part of the cache: k and v hold keys [begin, end) of its kv_len (positions, masks and the
@@ -332,8 +334,9 @@ struct FlashKeys {
     int64_t end = -1;  // -1: kv_len
     bool partial = false;
 };
-template <typename QT>
-void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, float* out, const AttentionShape& s,
+// out in f32 or, with q in f16, in f16.
+template <typename QT, typename OT>
+void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, OT* out, const AttentionShape& s,
                      int64_t split, float* part, const FlashKeys& keys = {});
 
 // Attention of one key / value head at head_dim 256, not causal (sycl_mqa_attention.cpp): all T * Hq query rows over
@@ -341,12 +344,15 @@ void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v,
 // when none), an optional key bias and nothing else of AttentionShape. q f16, k and v f16, out f32.
 bool mqa_attention_fits(const AttentionShape& s, const void* q, const void* k, const void* v, const void* k2,
                         const void* v2);
+bool mqa_attention_shape_fits(const AttentionShape& s);
 // Work-groups a row block's keys are split between: one wave of them over `compute_units` with `local_bytes` of local
 // memory an Xe core. Past 1 the launch needs mqa_attention_scratch_bytes of scratch.
 int64_t mqa_attention_split(const AttentionShape& s, int64_t first_len, int64_t compute_units, int64_t local_bytes);
 size_t mqa_attention_scratch_bytes(const AttentionShape& s, int64_t split);
+// out in f32 or f16.
+template <typename OT>
 void mqa_attention(sycl::queue& q, const half* qp, const half* k1, const half* v1, int64_t n1, const half* k2,
-                   const half* v2, float* out, const AttentionShape& s, int64_t split, float* scratch);
+                   const half* v2, OT* out, const AttentionShape& s, int64_t split, float* scratch);
 
 // y [M, N] = gelu_tanh(x @ Wg^T) * (x @ Wu^T) on the matrix engines, neither product written (sycl_geglu_gemm.cpp):
 // x f16 [M, K], the pair packed by geglu_pack from Wg, Wu f16 [N, K] into geglu_packed_bytes(N, K) of device memory.

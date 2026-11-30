@@ -152,6 +152,68 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("attention written in f16 for its output projection: the flash kernel and one KV head's") {
+        test::TensorRng rng(54);
+        struct Case {
+            int64_t tokens, first, second, heads, kv_heads, dim;
+        };
+        // head_dim 72 over 16 heads (the flash kernel, keys whole); 8 heads over one KV head at 256, keys whole and
+        // in two parts (mqa_attention); a key bias on the last
+        for (const Case c : {Case{96, 96, 0, 16, 16, 72}, Case{64, 64, 0, 8, 1, 256}, Case{50, 300, 50, 8, 1, 256}}) {
+            CAPTURE(c.dim);
+            CAPTURE(c.second);
+            const int64_t keys = c.first + c.second;
+            const int64_t width = c.heads * c.dim;
+            test::MemoryWeights w;
+            w.add("wo", rng.uniform(DType::F16, {64, width}, 1.0f / std::sqrt(static_cast<float>(width))));
+            HostTensor q = rng.uniform(DType::F32, {c.tokens, c.heads, c.dim});
+            for (int64_t i = 0; i < q.numel(); ++i) q.data<float>()[i] *= 4.0f;
+            const HostTensor k = rng.uniform(DType::F32, {keys, c.kv_heads, c.dim});
+            const HostTensor v = rng.uniform(DType::F32, {keys, c.kv_heads, c.dim});
+            std::vector<float> bias(static_cast<size_t>(keys), 0.0f);
+            for (int64_t j = 0; j < keys; j += 7) bias[static_cast<size_t>(j)] = -INFINITY;
+            const bool biased = c.second > 0;
+            Graph g;
+            const Value zero = g.constant(
+                HostTensor::from_vector(DType::F32, {c.dim}, std::vector<float>(static_cast<size_t>(c.dim), 0.0f)));
+            const auto computed = [&](const char* name, int64_t n, int64_t h) {  // kept in f16 for the kernels
+                return g.add(g.input(name, DType::F32, {n, h, c.dim}), zero);
+            };
+            const auto kv = [&](const char* whole, const char* a, const char* b) {
+                if (c.second == 0) return computed(whole, keys, c.kv_heads);
+                return g.concat({computed(a, c.first, c.kv_heads), computed(b, c.second, c.kv_heads)}, 0);
+            };
+            AttentionAttrs attrs;
+            attrs.causal = false;
+            attrs.scale = 1.0f / std::sqrt(static_cast<float>(c.dim));
+            const Value qv = computed("q", c.tokens, c.heads);
+            const Value att = biased ? g.attention(qv, kv("k", "k1", "k2"), kv("v", "v1", "v2"),
+                                                   g.input("bias", DType::F32, {keys}), attrs)
+                                     : g.attention(qv, kv("k", "k1", "k2"), kv("v", "v1", "v2"), attrs);
+            g.output("out", g.matmul(g.reshape(att, {c.tokens, width}), g.weight(w, "wo")));
+            TensorMap inputs = {{"q", q}};
+            if (biased) inputs["bias"] = HostTensor::from_vector(DType::F32, {keys}, bias);
+            if (c.second > 0) {
+                inputs["k1"] = test::rows(k, 0, c.first);
+                inputs["k2"] = test::rows(k, c.first, keys);
+                inputs["v1"] = test::rows(v, 0, c.first);
+                inputs["v2"] = test::rows(v, c.first, keys);
+            } else {
+                inputs["k"] = k;
+                inputs["v"] = v;
+            }
+            test::ref::AttentionSpec spec;
+            spec.scale = attrs.scale;
+            spec.causal = false;
+            if (biased) spec.key_bias.assign(bias.begin(), bias.end());
+            Tensor64 a64 = test::ref::attention(to_f64(q), to_f64(k), to_f64(v), spec);
+            a64.shape = {c.tokens, width};
+            const Tensor64 expected = test::ref::matmul(a64, to_f64(w.tensor("wo")));
+            CHECK(dev::close("attention f16 out", dev::run(g, w, inputs).at("out"), expected,
+                             dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3})));
+        }
+    }
+
     TEST_CASE("quantized matmuls chained past the GEMV: the value between them in f16 (written by the first)") {
         test::TensorRng rng(53);
         const int64_t k = 256, h = 128, n = 64;
