@@ -570,6 +570,28 @@ Next: the prefix MLP's intermediates (gate and up each write 30 MB that the prod
 multiplies them in registers would save about a fifth of the prefix), the down projection (30 TFLOPS against 49 for
 gate and up), attention at head_dim 256 without scores in memory, and the fixed cost of a few-row launch.
 
+### 6.3 Third pass (2026-11-30)
+
+On the first pass's laptop (ptl-86), pi05_libero_finetuned_v044 (the same network as π0.5 base, a 47-token prompt
+padded to 64), f16, 3 cameras, 10 flow steps; `bench`, p50 of 10 runs after a cool-down, GPU at 2.5 GHz throughout.
+The ops are timed on the device with `XS_SYCL_TIMELINE` (`tools/sycl_timeline.py`), the action expert's share by the
+slope of 1, 5 and 10 flow steps. Every change keeps the device suites and the parity gates green.
+
+| Change | 3 cameras |
+|---|---|
+| Start: compute runtime 26.44 (IGC 2.43.9), installed on 2026-11-24 | 271.3 ms |
+| The flash kernel's loops over its tiles unrolled in the source: IGC 2.43 had left its arrays of accumulators in private memory where the loops stayed rolled (MT = 2, SigLIP's head_dim 72: its attention 6.6 ms a call became 57.9). On 26.35 the same binary already took 219.8 | 219.6 |
+| Attention of one KV head at head_dim 256 (the prefix and the expert: eight query heads share it) as one kernel over all T * 8 query rows (`mqa_attention`): K tiles the A operand of S^T = K Q^T, Q staged once in local memory, each sub-group a quarter of the head's columns so a V tile feeds four DPAS; with the expert's 50 rows the keys are split between work-groups. The prefix's attention 0.64 to 0.27 ms a layer, the expert's about 55 to 25 us | 208.2 |
+| The prefix MLP's gate and up as one GEMM pair whose epilogue writes gelu_tanh(gate) * up (`geglu_gemm`, weights packed once in the DPAS B order, gate and up tiles side by side): 3.10 to 2.11 ms a layer, 54 TFLOPS against oneMKL's 46 and the product pass | 192.4 |
+| Attention writes f16 where those kernels run and a GEMM reads it: the output projection's conversions go | 190.8 |
+| SigLIP's attention (blocks of 256 tokens, 16 heads of 72) in its own kernel (`block_attention_d72`): a work-group per image and head stages the image's K and V in local memory in one burst, its 16 sub-groups then read every tile from there (the flash kernel's sub-groups waited out each K / V load in turn): 194 to 40 us a layer with its inputs in the cache, 246 to about 110 from memory | 186.6 |
+
+Where the time goes now: vision about 36 ms (floor 13.5), the prefix about 73 (65.6), the expert 7.7 ms a flow step
+(5.5 of it streaming its weights). Tried and dropped: the down projection's GEMM writing f16 and the residual added
+apart (the same time); quant_gemm's few-row kernel over f16 weights for the expert (6.5 ms slower: it streams 91 GB/s
+where oneMKL's GEMMs reach 103, faster only on the down projection); recording the call as a command graph (a launch
+costs about 1 us here, and the host submits a call in 21 ms of the device's 190).
+
 ## 7. World models (later phases)
 
 They plug into the same structure as a third kind: `models/world_model.h` (interface), `world/` (runtime) and
