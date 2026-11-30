@@ -2329,8 +2329,10 @@ Measured, a 3-camera call:
 
 | | f16 | q8 pack |
 |---|---|---|
-| Arc B390 | 215 ms | 198 ms |
-| Arc Pro B60 | 115 ms | 113 ms |
+| Arc B390 | 174.7 ms | 160.0 ms |
+| Arc Pro B60 | 101.3 ms | 101.6 ms |
+
+(pi05_libero_finetuned_v044, the same network with a shorter prompt, 2026-11-30; docs/design-vla.md 6.3.)
 
 On the Arc B390 the q8 pack's actions are within cosine 0.99999 of LeRobot's; q4 is faster still (194 ms) but misses
 the 0.999 accuracy gate (cosine 0.998), so q8 is the setting for policies. (These are times for calls with pauses
@@ -2386,4 +2388,4 @@ and on the Arc Pro B60 too) holds the suite below 100 %. The packs change no out
 p = 1.0). The calls are slower than above because of the GPU driver: compute runtime 26.44 (IGC 2.43.9) left the
 SigLIP attention kernel's accumulators in memory (6.6 ms a call became 57.9). Since its loops are unrolled in the
 source, a call takes 219.6 ms at f16 on 26.44 as on 26.35, and after the third latency pass (docs/design-vla.md 6.3)
-186.6 ms.
+174.7 ms (q8 160.0).

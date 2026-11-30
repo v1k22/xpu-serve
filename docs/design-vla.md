@@ -585,9 +585,17 @@ slope of 1, 5 and 10 flow steps. Every change keeps the device suites and the pa
 | The prefix MLP's gate and up as one GEMM pair whose epilogue writes gelu_tanh(gate) * up (`geglu_gemm`, weights packed once in the DPAS B order, gate and up tiles side by side): 3.10 to 2.11 ms a layer, 54 TFLOPS against oneMKL's 46 and the product pass | 192.4 |
 | Attention writes f16 where those kernels run and a GEMM reads it: the output projection's conversions go | 190.8 |
 | SigLIP's attention (blocks of 256 tokens, 16 heads of 72) in its own kernel (`block_attention_d72`): a work-group per image and head stages the image's K and V in local memory in one burst, its 16 sub-groups then read every tile from there (the flash kernel's sub-groups waited out each K / V load in turn): 194 to 40 us a layer with its inputs in the cache, 246 to about 110 from memory | 186.6 |
+| Packed GEMMs (`packed_gemm`): weights packed once in the DPAS B order, 48-row sub-group tiles streaming them through L1, the epilogue fused (a bias, GELU, the residual add) and q, k, v of one x in one launch. SigLIP's q, k, v 228 to 156 us a layer, fc1 with its GELU 264 to 178, the output projection 80 to 50; the prefix's q, k, v 264 to 176. Only shapes that need no K split (the same sums in the same order every run): the prefix's down projection, SigLIP's fc2 and the prefix's output projection stay on oneMKL | 179.3 |
+| The expert's 50-row matmuls on few-row kernels (`few_gemm_*`) over weights packed in their streaming order: q, k, v in one launch (each output its own dtype), the output and down projections with the gated residual h + g * acc in the epilogue, gate and up with the GeGLU: a layer 10 launches to 4, 363 to 332 us | 174.7 |
 
-Where the time goes now: vision about 36 ms (floor 13.5), the prefix about 73 (65.6), the expert 7.7 ms a flow step
-(5.5 of it streaming its weights). Tried and dropped: the down projection's GEMM writing f16 and the residual added
+With the q8 expert (`convert --quant q8`): 160.0 ms. 2 and 1 cameras at f16: 151.2 and 130.0 ms. On the Arc Pro B60
+the same changes take a 3-camera call from 116.7 to 101.3 ms (2 cameras 95.6 to 83.8, 1 camera 74.4 to 66.3; q8
+101.6): its matmuls of few rows cost what a launch costs there, so the few-row kernels change little.
+
+Where the time goes now: vision about 30 ms (floor 13.5), the prefix about 71 (65.6), the expert 7.3 ms a flow step
+(5.5 of it streaming its weights). Held back: a K split for the shapes left on oneMKL that stays deterministic (each
+range adds its partial sums in K order, waiting on a per-tile counter for its turn): about 1.2 ms (SigLIP fc2 220 to
+184 us), not worth work-groups that wait on each other. Tried and dropped: the down projection's GEMM writing f16 and the residual added
 apart (the same time); quant_gemm's few-row kernel over f16 weights for the expert (6.5 ms slower: it streams 91 GB/s
 where oneMKL's GEMMs reach 103, faster only on the down projection); recording the call as a command graph (a launch
 costs about 1 us here, and the host submits a call in 21 ms of the device's 190).

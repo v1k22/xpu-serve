@@ -516,14 +516,13 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       same binary): IGC left the flash attention kernel's arrays of tiles in private memory where its loops over
       them stayed rolled (MT = 2: head_dim 64 and 80, SigLIP's). The loops carry `#pragma unroll` now: 219.6 ms on
       both runtimes
-- [ ] Run the device suites on the Arc Pro B60 for `mqa_attention` (one KV head at head_dim 256; verified on the
-      Arc B390 only, b60-dgpu was down): its V tiles past a part's end take checked VNNI loads, as the flash kernel's
-      last block does
-- [ ] π0.5 latency, next: the prefix MLP's intermediates (gate and up write 30 MB each that the product reads back;
-      a GEMM that multiplies them in registers), its down projection's GEMM (~30 TFLOPS against ~50 for gate / up;
-      oneMKL split-K is slower), attention at head_dim 256 without scores in memory, the fixed cost of a few-row
-      launch (8 to 12 us on the Arc Pro B60). The Arc B390 is bound by bytes moved (about 105 GB/s; the f16 weights
-      are 10.7 GB a call)
+- [x] The third π0.5 latency pass (docs/design-vla.md 6.3): mqa_attention, geglu_gemm, block_attention_d72,
+      packed_gemm, few_gemm_*, attention writing f16; 271.3 -> 174.7 ms at 3 cameras on the Arc B390, 116.7 -> 101.3
+      on the Arc Pro B60 (device suites and parity on both)
+- [ ] π0.5 latency, next: a deterministic K split for the shapes still on oneMKL (the prefix down projection, SigLIP
+      fc2, the prefix output projection at 3 cameras: about 1.2 ms, ranges added in K order behind per-tile
+      counters); RoPE reading f16 (the q and k projections then write f16); the expert's attention (about 25 us a
+      call, 180 calls); tuning packed_gemm / few_gemm's shapes for the Arc Pro B60 (chosen on the Arc B390)
 - [x] Generic weight quantization by a graph rule (`convert --scope bandwidth|all`): weights of matmuls with a
       step-dependent row count or at most 64 rows per call; policies convert too. π0.5 q8 (the rule picks the action
       expert): 245 -> 231 ms at 3 cameras on Arc B390, actions cosine 0.99999; q4 misses the 0.999 gate
