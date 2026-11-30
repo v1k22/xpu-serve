@@ -191,6 +191,65 @@ inline void attention_key_bias(const Env& env) {
     }
 }
 
+// π0.5's attention: eight query heads over one key / value head at head_dim 256 with a key bias, the keys whole (the
+// prefix) or in two parts (the action expert: the prefix's and its own). Its operands are computed (an Add of a zero
+// row), as the model's are, so a backend may keep them in f16: on the GPU the matrix-engine kernel for one KV head
+// takes them (row blocks and key blocks with tails, keys split between work-groups at few queries).
+inline void attention_one_kv_head(const Env& env) {
+    TensorRng rng(46);
+    struct Case {
+        int64_t queries, first, second;  // keys: first, then second (0: one part)
+    };
+    constexpr int64_t heads = 8, dim = 256;
+    for (const Case c : {Case{50, 832, 50}, Case{50, 300, 50}, Case{100, 250, 0}, Case{320, 320, 0}}) {
+        const int64_t keys = c.first + c.second;
+        CAPTURE(c.queries);
+        CAPTURE(keys);
+        CAPTURE(c.second);
+        HostTensor q = rng.uniform(DType::F32, {c.queries, heads, dim});
+        for (int64_t i = 0; i < q.numel(); ++i) q.data<float>()[i] *= 8.0f;  // scores of several units: a real softmax
+        const HostTensor k = rng.uniform(DType::F32, {keys, 1, dim});
+        const HostTensor v = rng.uniform(DType::F32, {keys, 1, dim});
+        std::vector<float> bias(static_cast<size_t>(keys), 0.0f);
+        for (int64_t j = c.first - 17; j < c.first; ++j) bias[static_cast<size_t>(j)] = -INFINITY;  // prompt pads
+        AttentionAttrs attrs;
+        attrs.causal = false;
+        attrs.scale = 1.0f / 16.0f;
+        ref::AttentionSpec spec;
+        spec.scale = attrs.scale;
+        spec.causal = false;
+        spec.key_bias.assign(bias.begin(), bias.end());
+        const Tensor64 expected = ref::attention(to_f64(q), to_f64(k), to_f64(v), spec);
+        Graph g;
+        const Value zero = g.constant(HostTensor::from_vector(DType::F32, {dim}, std::vector<float>(dim, 0.0f)));
+        const auto computed = [&](const char* name, int64_t n, int64_t h) {
+            return g.add(g.input(name, DType::F32, {n, h, dim}), zero);
+        };
+        const auto kv = [&](const char* whole, const char* a, const char* b) {
+            if (c.second == 0) return computed(whole, keys, 1);
+            return g.concat({computed(a, c.first, 1), computed(b, c.second, 1)}, 0);
+        };
+        g.output("out", g.attention(computed("q", c.queries, heads), kv("k", "k1", "k2"), kv("v", "v1", "v2"),
+                                    g.input("bias", DType::F32, {keys}), attrs));
+        TensorMap inputs = {{"q", q.clone()}, {"bias", HostTensor::from_vector(DType::F32, {keys}, bias)}};
+        if (c.second > 0) {
+            inputs["k1"] = rows(k, 0, c.first);
+            inputs["k2"] = rows(k, c.first, keys);
+            inputs["v1"] = rows(v, 0, c.first);
+            inputs["v2"] = rows(v, c.first, keys);
+        } else {
+            inputs["k"] = k.clone();
+            inputs["v"] = v.clone();
+        }
+        for (const std::string& impl : env.attention_impls) {
+            CAPTURE(impl);
+            SessionOptions o = env.options();
+            if (impl != "auto") o.extra["attention"] = impl;
+            CHECK(all_close(run(env, g, inputs, o).at("out"), expected, env.attn_atol, env.attn_rtol));
+        }
+    }
+}
+
 // Attention within blocks of tokens (an encoder over several images): each block's queries see that block's keys
 // only. Head dim 72 (the fused matrix-engine kernel takes every block in one launch) and 256 (one block at a time),
 // operands as inputs and through a reshape, against the blocks attended one by one.

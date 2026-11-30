@@ -516,6 +516,9 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       same binary): IGC left the flash attention kernel's arrays of tiles in private memory where its loops over
       them stayed rolled (MT = 2: head_dim 64 and 80, SigLIP's). The loops carry `#pragma unroll` now: 219.6 ms on
       both runtimes
+- [ ] Run the device suites on the Arc Pro B60 for `mqa_attention` (one KV head at head_dim 256; verified on the
+      Arc B390 only, b60-dgpu was down): its V tiles past a part's end take checked VNNI loads, as the flash kernel's
+      last block does
 - [ ] π0.5 latency, next: the prefix MLP's intermediates (gate and up write 30 MB each that the product reads back;
       a GEMM that multiplies them in registers), its down projection's GEMM (~30 TFLOPS against ~50 for gate / up;
       oneMKL split-K is slower), attention at head_dim 256 without scores in memory, the fixed cost of a few-row

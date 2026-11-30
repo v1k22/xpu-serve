@@ -91,8 +91,9 @@ template <typename W, typename I>
 void expert_matmul_gemm(sycl::queue& q, Scratch& scratch, const float* x, bool per_slot, const W* w, const I* idx,
                         float* out, int64_t tokens, int64_t slots, int64_t experts, int64_t n, int64_t k);
 
-// Auto: attention_rows up to kAttentionRowsMax queries; beyond, flash_attention where the device and shape allow
-// it, GEMMs otherwise. Rows, Gemm and Flash force one (tests); Flash takes GEMMs where it does not fit.
+// Auto: attention_rows up to kAttentionRowsMax queries; beyond, flash_attention or, one KV head at head_dim 256,
+// mqa_attention where the device and shape allow them, GEMMs otherwise. Rows, Gemm and Flash force one (tests);
+// Flash takes GEMMs where it does not fit.
 enum class AttentionPath : uint8_t { Auto, Rows, Gemm, Flash };
 inline constexpr int64_t kAttentionRowsMax = 8;
 inline constexpr int64_t kKvChunkKeys = 65536;
@@ -101,6 +102,7 @@ struct AttentionPlan {
     AttentionPath path = AttentionPath::Auto;
     bool xmx = false;  // xmx_device(): the matrix-engine kernels run
     int64_t compute_units = 0;
+    int64_t local_bytes = 0;  // of local memory an Xe core (mqa_attention_split)
     // GEMM path: bytes of scores and probabilities that stay in the device's cache between the GEMMs and the softmax
     // of a chunk of queries; 0 where streaming them through memory costs less than the smaller GEMMs (set per device).
     int64_t score_cache = 0;
@@ -110,7 +112,8 @@ struct AttentionPlan {
 };
 
 // Keys and values in two parts, k / v holding the first `first_len` (an Attention over Concat(k1, k2) with the
-// concats fused away). Only the GEMM path takes them: head_dim past the fused kernel's, more queries than the rows'.
+// concats fused away). Only the GEMM path and mqa_attention take them: head_dim past the fused kernel's, more queries
+// than the rows'.
 struct KvSecond {
     const void* k = nullptr;
     const void* v = nullptr;

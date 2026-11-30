@@ -28,4 +28,7 @@ TEST_SUITE("cpu-ref policy ops") {
     TEST_CASE("attention within blocks of tokens, head dims 72 and 256, every path") {
         xs::test::policy_ops::attention_blocks(cpu_env());
     }
+    TEST_CASE("eight query heads over one KV head at head dim 256, keys whole or in two parts") {
+        xs::test::policy_ops::attention_one_kv_head(cpu_env());
+    }
 }

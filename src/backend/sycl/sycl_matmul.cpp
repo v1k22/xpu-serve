@@ -359,6 +359,20 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
             fail("sycl attention: an f16 query takes a matrix path only");
         }
     }
+    if constexpr (std::is_same_v<KV, half> && std::is_same_v<QT, half>) {
+        // One key / value head at head_dim 256 (π0.5's prefix and expert): every query row on the matrix engines in
+        // one launch, the keys of both parts read where they are.
+        const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
+        if (want && plan.xmx && mqa_attention_fits(s, qp, k, v, second.k, second.v)) {
+            const int64_t first = second.k != nullptr ? second.first_len : s.kv_len;
+            const int64_t split = mqa_attention_split(s, first, plan.compute_units, plan.local_bytes);
+            const size_t bytes = mqa_attention_scratch_bytes(s, split);
+            float* part = bytes > 0 ? static_cast<float*>(scratch.get(bytes)) : nullptr;
+            mqa_attention(q, qp, k, v, first, static_cast<const half*>(second.k), static_cast<const half*>(second.v),
+                          out, s, split, part);
+            return;
+        }
+    }
     if constexpr (std::is_same_v<KV, half>) {
         if (fused) {
             const int64_t split = flash_attention_split(s, plan.compute_units);

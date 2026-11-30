@@ -336,6 +336,18 @@ template <typename QT>
 void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, float* out, const AttentionShape& s,
                      int64_t split, float* part, const FlashKeys& keys = {});
 
+// Attention of one key / value head at head_dim 256, not causal (sycl_mqa_attention.cpp): all T * Hq query rows over
+// the same keys on the matrix engines, the keys in two parts (k1 / v1 the first n1, k2 / v2 the rest of kv_len; null
+// when none), an optional key bias and nothing else of AttentionShape. q f16, k and v f16, out f32.
+bool mqa_attention_fits(const AttentionShape& s, const void* q, const void* k, const void* v, const void* k2,
+                        const void* v2);
+// Work-groups a row block's keys are split between: one wave of them over `compute_units` with `local_bytes` of local
+// memory an Xe core. Past 1 the launch needs mqa_attention_scratch_bytes of scratch.
+int64_t mqa_attention_split(const AttentionShape& s, int64_t first_len, int64_t compute_units, int64_t local_bytes);
+size_t mqa_attention_scratch_bytes(const AttentionShape& s, int64_t split);
+void mqa_attention(sycl::queue& q, const half* qp, const half* k1, const half* v1, int64_t n1, const half* k2,
+                   const half* v2, float* out, const AttentionShape& s, int64_t split, float* scratch);
+
 // Prefill attention for queries [t0, t0 + tc) through GEMMs, steps of attention_gemm (sycl_matmul.cpp):
 // q -> [Hkv, tc, G, D] packed in CT
 template <typename CT, typename QT>

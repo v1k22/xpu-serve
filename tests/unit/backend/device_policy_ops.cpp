@@ -37,4 +37,7 @@ TEST_SUITE("device policy ops" * doctest::skip(!dev::enabled())) {
     TEST_CASE("attention within blocks of tokens, head dims 72 and 256, every path") {
         xs::test::policy_ops::attention_blocks(device_env());
     }
+    TEST_CASE("eight query heads over one KV head at head dim 256, keys whole or in two parts, every path") {
+        xs::test::policy_ops::attention_one_kv_head(device_env());
+    }
 }

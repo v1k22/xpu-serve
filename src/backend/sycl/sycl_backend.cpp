@@ -3636,6 +3636,7 @@ public:
         }
         attention.xmx = sycl_be::xmx_device(devices_[index]);
         attention.compute_units = devices_[index].get_info<sycl::info::device::max_compute_units>();
+        attention.local_bytes = static_cast<int64_t>(devices_[index].get_info<sycl::info::device::local_mem_size>());
         if (integrated_gpu(devices_[index])) attention.score_cache = kScoreCacheBytes;
         auto session = std::make_unique<SyclSession>(
             std::make_unique<SyclShared>(it->second, options.max_context, options.rewind_tokens));

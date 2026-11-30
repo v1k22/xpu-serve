@@ -12,7 +12,8 @@
 // keys of the tile's own block, every block in one launch. A relative bias (by how far back a key sits) is added to
 // the scores within its extent; a sink starts a row's softmax as its maximum with a denominator of 1, in the first
 // split alone (attention_combine merges it with the rest). At 256 the accumulators of 8 rows fill the registers and
-// every tile would feed one DPAS: oneMKL's GEMMs match that, so those shapes take the GEMM path.
+// every tile would feed one DPAS: oneMKL's GEMMs match that, so those shapes take the GEMM path (one KV head:
+// sycl_mqa_attention.cpp, whose sub-groups split the head's columns instead).
 
 #include "backend/sycl/sycl_kernels.h"
 #include "util/error.h"
