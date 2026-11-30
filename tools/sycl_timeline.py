@@ -43,6 +43,9 @@ def cost(key, shapes):
     """(flops, bytes) of one op."""
     ins, (od, odt) = shapes
     moved = sum(size(d, t) for d, t in ins) + size(od, odt)
+    if key.startswith("GeGLU"):  # x, Wg, Wu: two GEMMs
+        k = ins[0][0][-1]
+        return 4.0 * (numel(ins[0][0]) // k) * k * ins[1][0][0], moved
     if key.startswith("MatMul"):
         x, w = (ins[1], ins[2]) if key.startswith("MatMul+Add") else (ins[0], ins[1])
         k = x[0][-1]
@@ -99,13 +102,13 @@ def main():
         g = groups[(st, key)]
         g.update({"ms": ms, "last": last, "n": 1, "flops": flops, "bytes": moved, "floor": floor})
         kind = key.split(" ", 1)[0]
-        kind = kind if kind in ("MatMul", "MatMul+Add", "Attention") else "other"
+        kind = kind if kind in ("MatMul", "MatMul+Add", "GeGLU", "Attention") else "other"
         stages[st].update({"ms": ms, "floor": floor, kind: ms})
 
     print(f"{len(runs)} runs, device span {statistics.median(spans):.2f} ms, {len(ops)} ops with kernels")
     print(f"\nby stage (ms; floor at {a.tflops:g} TFLOPS / {a.gbps:g} GB/s)")
     for st, c in sorted(stages.items(), key=lambda kv: -kv[1]["ms"]):
-        kinds = "  ".join(f"{k} {c[k]:.1f}" for k in ("MatMul", "MatMul+Add", "Attention", "other") if c[k])
+        kinds = "  ".join(f"{k} {c[k]:.1f}" for k in ("MatMul", "MatMul+Add", "GeGLU", "Attention", "other") if c[k])
         print(f"  {st:10s} {c['ms']:8.2f}  floor {c['floor']:7.2f}   {kinds}")
 
     rows = []
