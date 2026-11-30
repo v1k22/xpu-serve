@@ -152,16 +152,22 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
-    TEST_CASE("attention written in f16 for its output projection: the flash kernel and one KV head's") {
+    TEST_CASE("attention on its fused kernels, read by its output projection (in f16) or an output (f32)") {
         test::TensorRng rng(54);
         struct Case {
-            int64_t tokens, first, second, heads, kv_heads, dim;
+            int64_t tokens, first, second, heads, kv_heads, dim, block;
         };
-        // head_dim 72 over 16 heads (the flash kernel, keys whole); 8 heads over one KV head at 256, keys whole and
-        // in two parts (mqa_attention); a key bias on the last
-        for (const Case c : {Case{96, 96, 0, 16, 16, 72}, Case{64, 64, 0, 8, 1, 256}, Case{50, 300, 50, 8, 1, 256}}) {
+        // head_dim 72 over 16 heads: the flash kernel (96 tokens), block_attention_d72 (two blocks of 256, and one
+        // image's 256 tokens alone); 8 heads over one KV head at 256, keys whole and in two parts (mqa_attention); a
+        // key bias on the last
+        for (const Case c : {Case{96, 96, 0, 16, 16, 72, 0}, Case{512, 512, 0, 16, 16, 72, 256},
+                             Case{256, 256, 0, 16, 16, 72, 256}, Case{64, 64, 0, 8, 1, 256, 0},
+                             Case{50, 300, 50, 8, 1, 256, 0}}) {
+        for (const bool projected : {true, false}) {
+            CAPTURE(c.tokens);
             CAPTURE(c.dim);
             CAPTURE(c.second);
+            CAPTURE(projected);
             const int64_t keys = c.first + c.second;
             const int64_t width = c.heads * c.dim;
             test::MemoryWeights w;
@@ -186,11 +192,16 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
             AttentionAttrs attrs;
             attrs.causal = false;
             attrs.scale = 1.0f / std::sqrt(static_cast<float>(c.dim));
+            attrs.block = c.block;
             const Value qv = computed("q", c.tokens, c.heads);
             const Value att = biased ? g.attention(qv, kv("k", "k1", "k2"), kv("v", "v1", "v2"),
                                                    g.input("bias", DType::F32, {keys}), attrs)
                                      : g.attention(qv, kv("k", "k1", "k2"), kv("v", "v1", "v2"), attrs);
-            g.output("out", g.matmul(g.reshape(att, {c.tokens, width}), g.weight(w, "wo")));
+            if (projected) {
+                g.output("out", g.matmul(g.reshape(att, {c.tokens, width}), g.weight(w, "wo")));
+            } else {
+                g.output("out", att);
+            }
             TensorMap inputs = {{"q", q}};
             if (biased) inputs["bias"] = HostTensor::from_vector(DType::F32, {keys}, bias);
             if (c.second > 0) {
@@ -206,11 +217,17 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
             spec.scale = attrs.scale;
             spec.causal = false;
             if (biased) spec.key_bias.assign(bias.begin(), bias.end());
-            Tensor64 a64 = test::ref::attention(to_f64(q), to_f64(k), to_f64(v), spec);
-            a64.shape = {c.tokens, width};
-            const Tensor64 expected = test::ref::matmul(a64, to_f64(w.tensor("wo")));
-            CHECK(dev::close("attention f16 out", dev::run(g, w, inputs).at("out"), expected,
+            if (c.block > 0) {  // block b's queries see block b's keys: groups 1, 2, ...
+                for (int64_t t = 0; t < c.tokens; ++t) spec.groups.push_back(static_cast<int32_t>(1 + t / c.block));
+            }
+            Tensor64 expected = test::ref::attention(to_f64(q), to_f64(k), to_f64(v), spec);
+            if (projected) {
+                expected.shape = {c.tokens, width};
+                expected = test::ref::matmul(expected, to_f64(w.tensor("wo")));
+            }
+            CHECK(dev::close("fused attention", dev::run(g, w, inputs).at("out"), expected,
                              dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3})));
+        }
         }
     }
 

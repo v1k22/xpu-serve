@@ -339,6 +339,14 @@ template <typename QT, typename OT>
 void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, OT* out, const AttentionShape& s,
                      int64_t split, float* part, const FlashKeys& keys = {});
 
+// Attention within blocks of 256 tokens at head_dim 72 with 16 heads of their own K / V, not causal, nothing else of
+// AttentionShape (sycl_block_attention.cpp: SigLIP So400m's images, several in one launch). q, k, v f16, out f32 or
+// f16; the operands 64-byte aligned.
+bool block_attention_d72_fits(const AttentionShape& s, const void* q, const void* k, const void* v, const void* out);
+template <typename OT>
+void block_attention_d72(sycl::queue& q, const half* qp, const half* k, const half* v, OT* out,
+                         const AttentionShape& s);
+
 // Attention of one key / value head at head_dim 256, not causal (sycl_mqa_attention.cpp): all T * Hq query rows over
 // the same keys on the matrix engines, the keys in two parts (k1 / v1 the first n1, k2 / v2 the rest of kv_len; null
 // when none), an optional key bias and nothing else of AttentionShape. q f16, k and v f16, out f32.

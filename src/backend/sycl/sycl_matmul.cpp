@@ -363,6 +363,10 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
         // One key / value head at head_dim 256 (π0.5's prefix and expert): every query row on the matrix engines in
         // one launch, the keys of both parts read where they are.
         const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
+        if (want && plan.xmx && second.k == nullptr && block_attention_d72_fits(s, qp, k, v, out)) {
+            block_attention_d72(q, qp, k, v, out, s);  // SigLIP's images: each image's keys staged once
+            return;
+        }
         if (want && plan.xmx && mqa_attention_fits(s, qp, k, v, second.k, second.v)) {
             const int64_t first = second.k != nullptr ? second.first_len : s.kv_len;
             const int64_t split = mqa_attention_split(s, first, plan.compute_units, plan.local_bytes);
@@ -464,6 +468,10 @@ bool attention_half_out_shape(const AttentionShape& s, const AttentionPlan& plan
 
 void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const half* k, const half* v, half* out,
                         const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second) {
+    if (second.k == nullptr && block_attention_d72_fits(s, qp, k, v, out)) {
+        block_attention_d72(q, qp, k, v, out, s);
+        return;
+    }
     if (mqa_attention_fits(s, qp, k, v, second.k, second.v)) {
         const int64_t first = second.k != nullptr ? second.first_len : s.kv_len;
         const int64_t split = mqa_attention_split(s, first, plan.compute_units, plan.local_bytes);
