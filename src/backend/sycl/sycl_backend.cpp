@@ -1500,6 +1500,8 @@ private:
             readers[static_cast<size_t>(out.value.node)] += 2;  // never fuse away a graph output
         fused_.assign(nodes.size(), Fused::No);
         act_mul_.assign(nodes.size(), -1);
+        geglu_.assign(nodes.size(), 0);
+        packed_only_.assign(nodes.size(), 0);
         conv_silu_.assign(nodes.size(), 0);
         norm_bias_.assign(nodes.size(), -1);
         norm_shift_.assign(nodes.size(), 0);
@@ -1542,6 +1544,7 @@ private:
                 }
             }
         }
+        plan_geglu(readers);
         // Add(RmsNorm(x, w), c) with c a row vector: one norm with a bias (adaptive norms' shift).
         for (size_t i = 0; i < nodes.size(); ++i) {
             const Node& n = nodes[i];
@@ -1834,6 +1837,45 @@ private:
         }
     }
 
+    // Mul(GeluTanh(x @ Wg^T), x @ Wu^T), f16 weights read by those matmuls alone, over a static number of rows the
+    // kernel takes: one launch of the GEMM pair whose epilogue multiplies (geglu_gemm), so neither product is written
+    // and read back (a Gemma MLP's gate and up: 27 MB each a π0.5 prefix layer). The weights go to the device once,
+    // packed together (upload_leaves); reads_: x, Wg, Wu.
+    void plan_geglu(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (act_mul_[i] != static_cast<int8_t>(sycl_be::UnaryOp::GeluTanh)) continue;
+            const auto gm = static_cast<size_t>(reads_[i][0].node);
+            const auto um = static_cast<size_t>(reads_[i][1].node);
+            const Node& g = nodes[gm];
+            const Node& u = nodes[um];
+            if (reads_[i][0].index != 0 || reads_[i][1].index != 0 || g.kind != OpKind::MatMul ||
+                u.kind != OpKind::MatMul || fused_[gm] != Fused::No || fused_[um] != Fused::No || readers[gm] != 1 ||
+                readers[um] != 1 || g.inputs[0] != u.inputs[0])
+                continue;
+            const auto wg = static_cast<size_t>(g.inputs[1].node);
+            const auto wu = static_cast<size_t>(u.inputs[1].node);
+            if (nodes[wg].kind != OpKind::Weight || nodes[wu].kind != OpKind::Weight || readers[wg] != 1 ||
+                readers[wu] != 1 || dtype_[wg][0] != DType::F16 || dtype_[wu][0] != DType::F16)
+                continue;
+            const Dims& ws = graph_.type(g.inputs[1]).shape;
+            const Dims& x = graph_.type(g.inputs[0]).shape;
+            if (graph_.type(u.inputs[1]).shape != ws || ws.size() != 2 ||
+                std::any_of(x.begin(), x.end(), [](int64_t v) { return v == kT || v == kL; }) ||
+                !sycl_be::geglu_gemm_fits(numel(x) / ws[1], ws[0], ws[1]))
+                continue;
+            fused_[gm] = Fused::Skip;
+            fused_[um] = Fused::Skip;
+            act_mul_[i] = -1;
+            geglu_[i] = 1;
+            packed_only_[wg] = 1;
+            packed_only_[wu] = 1;
+            reads_[i] = {g.inputs[0], g.inputs[1], u.inputs[1]};
+            reads_[gm].clear();
+            reads_[um].clear();
+        }
+    }
+
     // Whether MatMul `lead`'s siblings run in its launch this step: an x of at most kGemvMaxRows rows in f32, f32
     // outputs (the GEMVs), or past those rows when every sibling takes quant_gemm and writes one dtype (mm_parts_few).
     bool mm_parts_run(size_t lead, const Plan& p) const {
@@ -1949,6 +1991,8 @@ private:
                         accept = half[r] != 0;
                     } else if (rk == OpKind::Add && mm_add_[r] >= 0) {  // a fused residual GEMM: x in either type
                         accept = k == 1;
+                    } else if (rk == OpKind::Mul && geglu_[r] != 0) {  // a GeGLU pair: x in either type
+                        accept = k == 0;
                     } else if (rk == OpKind::Mul && act_mul_[r] >= 0) {  // a fused activation reads both in one type
                         accept = half[static_cast<size_t>(reads_[r][0].node)] != 0 &&
                                  half[static_cast<size_t>(reads_[r][1].node)] != 0;
@@ -2121,6 +2165,7 @@ private:
         size_t bytes = 0;
         for (size_t i = 0; i < nodes.size(); ++i) {
             const Node& n = nodes[i];
+            if (n.kind == OpKind::Weight && packed_only_[i] != 0) continue;  // upload_geglu
             if (n.kind == OpKind::Weight) {
                 const std::string& name = std::get<graph::WeightAttrs>(n.attrs).name;
                 const auto key = std::make_pair(name, dtype_[i][0]);
@@ -2158,8 +2203,44 @@ private:
                 leaf_ptr_[i] = leaves_.back().get();
             }
         }
+        upload_geglu(weights, uploaded, bytes);
         if (uploaded > 0) log::info("sycl: ", uploaded, " weights, ", bytes >> 20, " MiB on ",
                   q_.get_device().get_info<sycl::info::device::name>());
+    }
+
+    // A GeGLU pair's weights (plan_geglu), packed into one buffer the session shares: each uploaded in f16 and
+    // packed on the device, one pair at a time (the unpacked copies go once it is).
+    void upload_geglu(const WeightStore& weights, size_t& uploaded, size_t& bytes) {
+        const auto& nodes = graph_.nodes();
+        geglu_w_.assign(nodes.size(), nullptr);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (geglu_[i] == 0) continue;
+            const auto name = [&](size_t k) {
+                return std::get<graph::WeightAttrs>(graph_.node(reads_[i][k]).attrs).name;
+            };
+            const auto key = std::make_pair("geglu:" + name(1) + "|" + name(2), DType::F16);
+            if (const auto it = shared_.weights.find(key); it != shared_.weights.end()) {
+                geglu_w_[i] = it->second.ptr;
+                continue;
+            }
+            const Dims& ws = graph_.type(reads_[i][1]).shape;
+            const auto unpacked = [&](size_t k) {
+                const TensorView& view = weights.get(name(k));
+                XS_CHECK(view.shape == ws, "weight '", name(k), "' has shape ", dims_to_string(view.shape),
+                         " but the graph was built for ", dims_to_string(ws));
+                return upload(name(k), view.data, view.dtype, view.shape, DType::F16);
+            };
+            const DeviceBuffer gate = unpacked(1);
+            const DeviceBuffer up = unpacked(2);
+            shared_.weight_buffers.emplace_back(q_, sycl_be::geglu_packed_bytes(ws[0], ws[1]));
+            sycl_be::geglu_pack(q_, reinterpret_cast<const half*>(gate.get()), reinterpret_cast<const half*>(up.get()),
+                                shared_.weight_buffers.back().get(), ws[0], ws[1]);
+            q_.wait_and_throw();
+            geglu_w_[i] = shared_.weight_buffers.back().get();
+            shared_.weights[key] = SharedLeaf{geglu_w_[i], {}};
+            uploaded += 2;
+            bytes += shared_.weight_buffers.back().bytes();
+        }
     }
 
     StateBuffers make_state(size_t bytes) {
@@ -2691,6 +2772,20 @@ private:
                     }
                     return;
                 }
+                if (geglu_[i] != 0) {  // out = gelu_tanh(x @ Wg^T) * (x @ Wu^T), the pair packed (plan_geglu)
+                    const Dims& ws = graph_.type(reads_[i][1]).shape;
+                    const int64_t m = out_n / ws[0];
+                    const half* x = nullptr;
+                    if (dt(reads_[i][0]) == DType::F16) {
+                        x = reinterpret_cast<const half*>(ptr(p, reads_[i][0]));
+                    } else {
+                        auto* t = static_cast<half*>(get(static_cast<size_t>(m * ws[1]) * sizeof(half)));
+                        sycl_be::to_half(q_, read_f32(0), t, m * ws[1]);
+                        x = t;
+                    }
+                    with_out([&](auto* y) { sycl_be::geglu_gemm(q_, x, geglu_w_[i], y, m, ws[0], ws[1]); });
+                    return;
+                }
                 if (act_mul_[i] >= 0) {
                     const auto act = static_cast<UnaryOp>(act_mul_[i]);
                     with_out([&](auto* y) {
@@ -3195,7 +3290,10 @@ private:
         const auto shape = [&](size_t k) -> const Dims& {
             return p.shapes[static_cast<size_t>(n.inputs[k].node)][static_cast<size_t>(n.inputs[k].index)];
         };
-        if (mm_add_[i] >= 0) {  // a residual add that runs the GEMM feeding it (plan_fusions)
+        if (geglu_[i] != 0) {  // a GEMM pair with its product (plan_geglu)
+            const Dims& ws = p.shapes[static_cast<size_t>(reads_[i][1].node)][0];
+            key = str_cat("GeGLU ", ws[0], "x", ws[1], " ", dtype_name(dt(reads_[i][1])));
+        } else if (mm_add_[i] >= 0) {  // a residual add that runs the GEMM feeding it (plan_fusions)
             const Value w = reads_[i][2];
             const Dims& ws = p.shapes[static_cast<size_t>(w.node)][static_cast<size_t>(w.index)];
             key = str_cat("MatMul+Add ", ws[0], "x", ws[1], " ", dtype_name(dt(w)));
@@ -3263,7 +3361,7 @@ private:
         for (const auto& [i, e] : kernels) {
             const Node& n = graph_.nodes()[i];
             std::string shapes;  // what the op reads (a residual add's GEMM operands too)
-            for (const Value& v : mm_add_[i] >= 0 ? reads_[i] : n.inputs) {
+            for (const Value& v : mm_add_[i] >= 0 || geglu_[i] != 0 ? reads_[i] : n.inputs) {
                 shapes += str_cat(dims(p.shapes[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)]), ":",
                                   dtype_name(dt(v)), " ");
             }
@@ -3325,6 +3423,9 @@ private:
     std::vector<Fused> fused_;
     std::vector<std::vector<Value>> reads_;  // what each node reads on the device (its inputs, or a fusion's)
     std::vector<int8_t> act_mul_;            // Mul run as act(reads[0]) * reads[1]: the UnaryOp, or -1
+    std::vector<int8_t> geglu_;              // Mul run as geglu_gemm (plan_geglu): 1
+    std::vector<uint8_t> packed_only_;       // a weight the device holds only packed into a GeGLU pair's
+    std::vector<char*> geglu_w_;             // a GeGLU Mul's packed weights
     std::vector<uint8_t> conv_silu_;         // CausalConv that applies the SiLU after it
     std::vector<int32_t> norm_bias_;         // Add run as RmsNorm(node) + bias: the norm node, or -1
     std::vector<uint8_t> norm_shift_;        // LayerNorm run on x + a row, the Add folded in

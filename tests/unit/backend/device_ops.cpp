@@ -102,6 +102,56 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("a GeGLU pair past 64 rows: one GEMM pair with its product, x in f32 or f16, the product in either") {
+        test::TensorRng rng(53);
+        const int64_t k = 256, n = 512, d = 64;
+        test::MemoryWeights w;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(k));
+        w.add("wg", rng.uniform(DType::F16, {n, k}, 2.0f * scale));
+        w.add("wu", rng.uniform(DType::F16, {n, k}, scale));
+        w.add("wd", rng.uniform(DType::F16, {d, n}, 1.0f / std::sqrt(static_cast<float>(n))));
+        // 50 rows: the GEMMs and the product pass; 200 and 700 the two shapes of geglu_gemm's work-groups (and row
+        // tails); x straight from an input (converted for the kernel) or computed (kept in f16); the product read by
+        // a residual GEMM (kept in f16) or an output (f32)
+        for (const int64_t m : {50, 200, 700}) {
+            for (const bool computed : {false, true}) {
+                for (const bool to_output : {false, true}) {
+                    CAPTURE(m);
+                    CAPTURE(computed);
+                    CAPTURE(to_output);
+                    const HostTensor x = rng.uniform(DType::F32, {m, k});
+                    const HostTensor res = rng.uniform(DType::F32, {m, d});
+                    Graph g;
+                    Value xv = g.input("x", DType::F32, {m, k});
+                    if (computed) {
+                        const std::vector<float> zero(static_cast<size_t>(k), 0.0f);
+                        xv = g.add(xv, g.constant(HostTensor::from_vector(DType::F32, {k}, zero)));
+                    }
+                    const Value act = g.gelu_tanh(g.matmul(xv, g.weight(w, "wg")));
+                    const Value p = g.mul(act, g.matmul(xv, g.weight(w, "wu")));
+                    if (to_output) {
+                        g.output("out", p);
+                    } else {
+                        g.output("out", g.add(g.input("res", DType::F32, {m, d}), g.matmul(p, g.weight(w, "wd"))));
+                    }
+                    const Tensor64 gate = test::ref::matmul(to_f64(x), to_f64(w.tensor("wg")));
+                    const Tensor64 up = test::ref::matmul(to_f64(x), to_f64(w.tensor("wu")));
+                    Tensor64 prod = test::ref::broadcast(
+                        gate, up, [](double a, double b) { return test::ref::gelu_tanh(a) * b; });
+                    Tensor64 expected = prod;
+                    if (!to_output) {
+                        expected = test::ref::broadcast(to_f64(res), test::ref::matmul(prod, to_f64(w.tensor("wd"))),
+                                                        [](double a, double b) { return a + b; });
+                    }
+                    TensorMap inputs = {{"x", x}};
+                    if (!to_output) inputs["res"] = res;
+                    const HostTensor out = dev::run(g, w, inputs).at("out");
+                    CHECK(dev::close("geglu", out, expected, dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3})));
+                }
+            }
+        }
+    }
+
     TEST_CASE("quantized matmuls chained past the GEMV: the value between them in f16 (written by the first)") {
         test::TensorRng rng(53);
         const int64_t k = 256, h = 128, n = 64;

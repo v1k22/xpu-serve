@@ -348,6 +348,14 @@ size_t mqa_attention_scratch_bytes(const AttentionShape& s, int64_t split);
 void mqa_attention(sycl::queue& q, const half* qp, const half* k1, const half* v1, int64_t n1, const half* k2,
                    const half* v2, float* out, const AttentionShape& s, int64_t split, float* scratch);
 
+// y [M, N] = gelu_tanh(x @ Wg^T) * (x @ Wu^T) on the matrix engines, neither product written (sycl_geglu_gemm.cpp):
+// x f16 [M, K], the pair packed by geglu_pack from Wg, Wu f16 [N, K] into geglu_packed_bytes(N, K) of device memory.
+bool geglu_gemm_fits(int64_t m, int64_t n, int64_t k);
+size_t geglu_packed_bytes(int64_t n, int64_t k);
+void geglu_pack(sycl::queue& q, const half* wg, const half* wu, void* packed, int64_t n, int64_t k);
+template <typename Y>
+void geglu_gemm(sycl::queue& q, const half* x, const void* packed, Y* y, int64_t m, int64_t n, int64_t k);
+
 // Prefill attention for queries [t0, t0 + tc) through GEMMs, steps of attention_gemm (sycl_matmul.cpp):
 // q -> [Hkv, tc, G, D] packed in CT
 template <typename CT, typename QT>

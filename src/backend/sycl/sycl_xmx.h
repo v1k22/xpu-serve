@@ -20,7 +20,9 @@ typedef short short2_v __attribute__((ext_vector_type(2)));
 typedef int int8_v __attribute__((ext_vector_type(8)));
 typedef int int2_v __attribute__((ext_vector_type(2)));
 typedef unsigned short ushort8_v __attribute__((ext_vector_type(8)));
+typedef unsigned short ushort16_v __attribute__((ext_vector_type(16)));
 typedef unsigned short ushort32_v __attribute__((ext_vector_type(32)));
+typedef unsigned uint16_v __attribute__((ext_vector_type(16)));
 typedef _Float16 h2_v __attribute__((ext_vector_type(2)));
 
 }  // namespace xs::sycl_be
@@ -44,6 +46,23 @@ SYCL_EXTERNAL extern "C" xs::sycl_be::ushort8_v __builtin_IB_subgroup_block_read
 // The same for 32 rows: four 8 x 16 tiles, rows 8 j .. 8 j + 7 in elements 8 j .. 8 j + 7.
 SYCL_EXTERNAL extern "C" xs::sycl_be::ushort32_v __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(
     long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// ... and for 16 rows.
+SYCL_EXTERNAL extern "C" xs::sycl_be::ushort16_v __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// 16 rows of 16 dwords (two B operands stored in DPAS order, 8 rows each): lane l reads column l of every row.
+SYCL_EXTERNAL extern "C" xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_flat_u32_m16k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// Prefetches of 8, 16 or 32 rows of 16 dwords into the caches `cache` names (4: L1 and L3).
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_block_read_prefetch_u32_m8k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_block_read_prefetch_u32_m16k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_block_read_prefetch_u32_m32k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
+// An 8 x 16 tile of 16-bit elements written at (coord.x, coord.y); elements past the surface are dropped.
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_block_write_flat_u16_m8k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord,
+    xs::sycl_be::ushort8_v data);
 #else
 inline xs::sycl_be::float8_v __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(xs::sycl_be::float8_v acc,
                                                                           xs::sycl_be::short8_v, xs::sycl_be::int8_v) {
@@ -71,6 +90,19 @@ inline xs::sycl_be::ushort32_v __builtin_IB_subgroup_block_read_flat_u16_m32k16v
                                                                                   xs::sycl_be::int2_v) {
     return {};
 }
+inline xs::sycl_be::ushort16_v __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(long, int, int, int,
+                                                                                  xs::sycl_be::int2_v) {
+    return {};
+}
+inline xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_flat_u32_m16k16v1(long, int, int, int,
+                                                                                xs::sycl_be::int2_v) {
+    return {};
+}
+inline void __builtin_IB_subgroup_block_read_prefetch_u32_m8k16v1(long, int, int, int, xs::sycl_be::int2_v, int) {}
+inline void __builtin_IB_subgroup_block_read_prefetch_u32_m16k16v1(long, int, int, int, xs::sycl_be::int2_v, int) {}
+inline void __builtin_IB_subgroup_block_read_prefetch_u32_m32k16v1(long, int, int, int, xs::sycl_be::int2_v, int) {}
+inline void __builtin_IB_subgroup_block_write_flat_u16_m8k16v1(long, int, int, int, xs::sycl_be::int2_v,
+                                                              xs::sycl_be::ushort8_v) {}
 #endif
 
 namespace xs::sycl_be {
