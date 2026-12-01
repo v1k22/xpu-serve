@@ -126,12 +126,18 @@ Value Graph::add_node(OpKind kind, std::vector<Value> inputs, Attrs attrs, std::
     return Value{static_cast<int32_t>(nodes_.size() - 1), 0};
 }
 
+void Graph::set_min_tokens(int64_t tokens) {
+    XS_CHECK(tokens >= 1, "a graph's least tokens a run must be at least 1, got ", tokens);
+    min_tokens_ = tokens;
+}
+
 Graph Graph::rewritten(const Rewrite& after) const {
     Graph out;
     out.kv_slots_ = kv_slots_;
     out.conv_slots_ = conv_slots_;
     out.recurrent_slots_ = recurrent_slots_;
     out.segmented_ = segmented_;
+    out.min_tokens_ = min_tokens_;
     std::vector<std::vector<Value>> map(nodes_.size());  // each node's outputs in the copy
     for (size_t i = 0; i < nodes_.size(); ++i) {
         const Node& n = nodes_[i];
@@ -182,6 +188,7 @@ Graph Graph::extracted(const std::vector<GraphOutput>& outputs, const WeightStor
         }
     }
     Graph out;
+    out.min_tokens_ = min_tokens_;
     std::vector<int32_t> map(nodes_.size(), -1);
     std::map<std::pair<int32_t, int32_t>, Value> fed;  // a cut value -> its input in the copy
     for (const auto& [node, index] : cut) {

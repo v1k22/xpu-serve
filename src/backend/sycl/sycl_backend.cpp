@@ -2307,18 +2307,31 @@ private:
         const auto static_shape = [](const Dims& d) {
             return std::none_of(d.begin(), d.end(), [](int64_t v) { return v == kT || v == kL; });
         };
+        // A shape whose rows are past the GEMV's in every run: static, or T rows (and more) where every run of the
+        // graph has more tokens than the GEMV takes (Graph::min_tokens).
+        const auto long_rows = [&](const Dims& d) {
+            if (std::find(d.begin(), d.end(), kL) != d.end()) return false;
+            if (static_shape(d)) return true;
+            return d[0] == kT && std::count(d.begin(), d.end(), kT) == 1 &&
+                   graph_.min_tokens() > sycl_be::kGemvMaxRows;
+        };
+        const auto rows_of = [&](const Dims& d) {  // the fewest rows of [..., K]
+            int64_t rows = 1;
+            for (size_t j = 0; j + 1 < d.size(); ++j) rows *= d[j] == kT ? graph_.min_tokens() : d[j];
+            return rows;
+        };
         const auto gemm_matmul = [&](size_t m) {  // the matmul runs on the GEMM path with an f16 weight
             const Node& n = nodes[m];
             if (n.kind != OpKind::MatMul || dt(n.inputs[1]) != DType::F16) return false;
             const Dims& x = graph_.type(n.inputs[0]).shape;
-            return static_shape(x) && numel(x) / x.back() > sycl_be::kGemvMaxRows;
+            return long_rows(x) && rows_of(x) > sycl_be::kGemvMaxRows;
         };
         // a quantized matmul past the GEMV's rows: every path there reads x in f16 (sycl_be::QuantPath)
         const auto quant_matmul = [&](size_t m) {
             const Node& n = nodes[m];
             if (n.kind != OpKind::MatMul || !device_quantized(dt(n.inputs[1]))) return false;
             const Dims& x = graph_.type(n.inputs[0]).shape;
-            return static_shape(x) && numel(x) / x.back() > sycl_be::kGemvMaxRows;
+            return long_rows(x) && rows_of(x) > sycl_be::kGemvMaxRows;
         };
         const auto after_cache = [&](size_t a) {
             return nodes[a].kind == OpKind::Attention && std::get<graph::AttentionAttrs>(nodes[a].attrs).after_cache;
@@ -2357,7 +2370,7 @@ private:
                 pk_of_[i] >= 0 && pk_groups_[static_cast<size_t>(pk_of_[i])].kind == PackedKind::FewResidual;
             half[i] = producer && !f32_out && fused_[i] == Fused::No && mm_add_[i] < 0 && dtype_[i][0] == DType::F32 &&
                       output[i] == 0 &&
-                      nodes[i].outputs.size() == 1 && static_shape(nodes[i].outputs[0].shape) && !readers[i].empty();
+                      nodes[i].outputs.size() == 1 && long_rows(nodes[i].outputs[0].shape) && !readers[i].empty();
         }
         for (bool changed = true; changed;) {
             changed = false;
@@ -2858,6 +2871,9 @@ private:
                 step.tokens = t.dim(d);
                 have_tokens = true;
             }
+        }
+        if (have_tokens && step.tokens < graph_.min_tokens()) {
+            fail("a run of ", step.tokens, " tokens; this program takes at least ", graph_.min_tokens());
         }
         // A program reading KV slots sees their length; one writing state extends it by T.
         step.kv_len = reads_kv_ ? shared_.kv[kv_slot_[0]].len : cached() + step.tokens;

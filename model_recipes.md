@@ -2352,18 +2352,78 @@ xpu-serve serve ~/models/qwen-image-q8 --device GPU.0
 The pack is 17.7 GB (the DiT 7.2, the text encoder 8.2, the VAE 1.3 at fp32); on the device 15.4 GB of weights (the
 DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60 (2026-12-01), 40 steps:
 
-| Size | A flow step | Decoder | The image |
-|---|---|---|---|
-| 1024 x 1024 | 1.18 s | 0.56 s | about 48 s |
-| 1536 x 1024 | 1.94 s | 0.90 s | about 79 s |
-| 2048 x 2048 | 6.32 s | 2.7 s | about 256 s |
+| Size | A flow step | Decoder | The image | vLLM-Omni 0.34, two B60s |
+|---|---|---|---|---|
+| 1024 x 1024 | 1.02 s | 0.56 s | 42.2 s | 54.5 s |
+| 1536 x 1024 | | 0.90 s | | |
+| 2048 x 2048 | 5.41 s | 2.7 s | about 219 s | 240 s |
 
-Before the long-attention kernel (`sycl_long_attention.cpp`) a step took 1.78 s at 1024 x 1024 and 17.8 s at 2048 x
-2048; before the decoder's norms ran in place, its stages handed their outputs over on the device and its convolutions
-ran on the matrix engines, the decoder took 3.8, 9.7 and 29 s. vLLM-Omni on two B60s: 54.5 s and 240 s. Every size up to
-2528 x 1696 fits the one card: the decoder's up blocks run over windows of rows sized to the memory left (decision
-0042). Against the release at f16 with the same seed and prompt (two cards): PSNR 43.2 dB, mean |pixel difference|
-0.47 of 255.
+Every size up to 2528 x 1696 fits the one card: the decoder's up blocks run over windows of rows sized to the memory
+left (decision 0042); at 2048 x 2048 the device peaks at 22.5 of its 23.1 GB. Against the release at f16 with the
+same seed and prompt (two cards): PSNR 43.3 dB, mean |pixel difference| 0.47 of 255. How each change got there, and
+the kernels compared on the way, are below.
+
+#### Qwen-Image 2.1 speed: each change and the comparisons behind it
+
+All on b60-dgpu (Arc Pro B60, driver 25.44, oneAPI 2026.2), the Q8_0 pipeline on one card unless named. A step and
+the decoder are p50s of `xpu-serve bench --steps 2 --runs 2 --warmup 1`; an image is a 40-step `run`.
+
+| Commit | Change | Step 1024² | Step 2048² | Decoder 1024² / 1536x1024 / 2048² | Image 1024² / 2048² |
+|---|---|---|---|---|---|
+| e57c4bc | GGUF import (FlashKernel attention, decoder whole) | 1.78 s | 17.8 s | 3.7 s / device lost / device lost | 75.1 s / - |
+| 70cacab | decoder in windows of rows, a device-memory guard | 1.81 s | 17.8 s | 3.3 / 9.7 / 29.4 s | 75 s / about 750 s |
+| 25a7a76 | long attention on the matrix engines | 1.17 s | 6.31 s | 3.3 / 9.7 / 29.4 s | 50.9 s / about 282 s |
+| d4ff48d | decoder: channel norms in place, stage hand-offs on the device | 1.18 s | 6.32 s | 2.1 / 3.4 / 10.6 s | about 49.5 s / about 263 s |
+| 81484bf | decoder: convolutions on the matrix engines, upsampling fused | 1.18 s | 6.28 s | 0.56 / 0.90 / 2.7 s | 48.2 s / 254.7 s |
+| min_tokens | the step's values in f16 between matrix-engine kernels (`Graph::min_tokens`) | 1.02 s | 5.41 s | 0.56 / 0.90 / 2.7 s | 42.2 s / about 219 s |
+
+References on the same cards: diffusers 0.42 in bf16 on one B60, 48 s at 1024² (1.19 s a step, its decoder 0.7 s);
+vLLM-Omni 0.34 on both B60s (tensor parallel 2, VAE tiling), 54.5 s at 1024², 83 s at 1536x1024, 240 s at 2048².
+
+**Attention over the image's tokens** (32 heads at head_dim 128, every query over every key; q and out f32, k and v
+f16; median of 10 launches). Two kernels were written side by side against FlashKernel, built standalone from the
+repo; the first is in the repo (`sycl_long_attention.cpp`):
+
+| T, N | FlashKernel (8 rows a sub-group) | K Q^T, O split between sub-group pairs | K/V staged in SLM, a 3-buffer ring |
+|---|---|---|---|
+| 4096, 4109 | 22.5 ms, 12.3 TFLOPS | 4.27 ms, 64.6 | 4.14 ms, 66.6 |
+| 4096, 4608 | 25.4 ms, 12.2 | 4.61 ms, 67.0 | 4.57 ms, 67.6 |
+| 6144, 6157 | 49.3 ms, 12.6 | 9.25 ms, 67.0 | 9.17 ms, 67.6 |
+| 16384, 16397 | 421 ms, 10.4 | 62.9 ms, 70.0 | 60.2 ms, 73.1 |
+
+The SLM ring also takes head_dim 64 and 80 and runs f16 q at 67.9 TFLOPS (the other 50.8), at 64 KB of local memory
+a work-group against 34 KB; 3% at 2048² was not worth its split barrier. Both match FlashKernel's error against fp64
+and are bit-identical run to run.
+
+**The VAE decoder's convolutions** (x f32, weights f16, TFLOPS = 2 k² C O H W / time; the up2 columns read the input
+at half the size). The patch path is sycl_conv.cpp (im2col + oneMKL) in the engine; the SLM kernel is in the repo
+(`sycl_conv_xmx.cpp`), the other read x by 2D block loads straight from global memory:
+
+| C x H x W -> O | patches + oneMKL | SLM-staged rows, 1024 / up2 / 2048 / up2 | 2D loads, 1024 / up2 / 2048 / up2 |
+|---|---|---|---|
+| 144 x 1024² -> 144 | 94 ms, 4.1 | 61.6 / 64.1 / 56.7 / 63.6 | 66.6 / 64.8 / 52.1 / 65.6 |
+| 288 x 512² -> 288 | 46 ms, 8.5 | 74.8 / 78.8 / 74.9 / 80.7 | 72.8 / 79.7 / 74.4 / 81.6 |
+| 288 x 1024² -> 288 | 182 ms, 4.2 | 74.9 / 80.4 / 71.0 / 79.5 | 74.6 / 81.8 / 53.0 / 81.5 |
+| 288 x 1024² -> 144 | 166 ms, 2.3 | 66.4 / 81.2 / 62.8 / 78.9 | 68.9 / 71.4 / 49.8 / 72.0 |
+| 576 x 256² -> 576 | 25 ms, 15 | 79.5 / 88.2 / 77.2 / 88.7 | 69.1 / 82.8 / 71.0 / 83.6 |
+| 1152 x 128² -> 1152 | 15 ms, 26 | 84.4 / 88.9 / 84.0 / 90.7 | 59.7 / 63.2 / 61.4 / 77.1 |
+| 576 x 512² -> 576 | 101 ms, 15 | 77.0 / 89.1 / 79.4 / 88.5 | 70.1 / 84.0 / 71.7 / 83.5 |
+| 576 x 512² -> 288 | 91 ms, 8.5 | 78.1 / 88.5 / 78.1 / 88.5 | 66.7 / 83.4 / 70.0 / 86.8 |
+| 1152 x 256² -> 1152 | 58 ms, 27 | 84.3 / 91.1 / 80.2 / 88.4 | 61.4 / 77.7 / 58.2 / 75.6 |
+| 144 x 1024² -> 4 (conv_out) | 76 ms | 1.77 / 1.24 / 6.55 / 3.74 ms | 1.70 / 0.93 / 6.53 / 3.52 ms |
+
+At 2048² an f32 channel is 2^24 bytes, the limit of a 2D block message's pitch: both kernels fall back there (the
+2D-load one to a half-plane kernel, hence its 50 to 53). Both are bit-identical run to run with errors of x rounded to
+f16 (2e-4 to 2.6e-4 of the largest output).
+
+**The DiT's matmuls** at 2048² (M = 16384 tokens, f16, random data, median of 8): oneMKL 92 to 94 TFLOPS on 4096 x
+4096 and 12288 x 4096, but 56 on the MLP's down projection (N 4096, K 12288: 29.5 ms; splitting N or M does not help);
+the repo's packed GEMM (sycl_packed_gemm.cpp) runs that one at 78.7 TFLOPS (21.0 ms) and the others at 79 to 85. In
+the engine the Q8_0 weights are dequantized each call and x converted to f16 unless its producer writes f16.
+
+**Hand-offs through the host** (before d4ff48d): this box's PCIe link moves 1 GiB host to device in 302 ms pinned and
+390 ms pageable, device to host in 375 and 400 to 900 ms, so a 2048² decode spent 13 of its 23.5 s moving its stages'
+maps.
 
 What each of unsloth's DiT files keeps, measured with diffusers on one B60 (1024 x 1024, 40 steps, 4 prompts, a seed,
 LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): F16 (14.2 GB) 0.005, Q8_0

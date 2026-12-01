@@ -415,6 +415,8 @@ class CpuProgram {
                 have_tokens = true;
             }
         }
+        XS_CHECK(!have_tokens || step.tokens >= graph_.min_tokens(), "a run of ", step.tokens,
+                 " tokens; this program takes at least ", graph_.min_tokens());
         // A program reading KV slots sees their length; one writing state extends it by T.
         step.kv_len = reads_kv_ ? shared_.kv[kv_[0]].len : cached() + step.tokens;
         for (const Value& v : graph_inputs) {

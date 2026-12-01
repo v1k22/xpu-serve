@@ -7,6 +7,7 @@
 
 #include <doctest/doctest.h>
 
+#include <cmath>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -402,6 +403,52 @@ inline void shared_kv_slot(const Env& env) {
     const auto wide = reader(2 * kD);
     const Graph* mismatched[] = {first.get(), wide.get()};
     CHECK_THROWS_AS(env.compile(mismatched, MemoryWeights{}, 0, 1), xs::Error);
+}
+
+// A graph whose runs take at least 16 tokens (Graph::min_tokens): a chain of matmuls over its T rows matches the
+// reference at 16 and 40 tokens (the SYCL backend keeps the values between them in f16 then, as for a static shape),
+// and a run of 15 is refused.
+inline void min_tokens(const Env& env) {
+    TensorRng rng(61);
+    MemoryWeights w;
+    w.add("w1", rng.uniform(DType::BF16, {96, 64}, 0.2f));
+    w.add("w2", rng.uniform(DType::BF16, {32, 96}, 0.2f));
+    w.add("shift", rng.uniform(DType::F32, {64}));
+    Graph g;
+    const Value x = g.input("x", DType::F32, {kT, 64});
+    const Value h = g.matmul(g.add(x, g.weight(w, "shift")), g.weight(w, "w1"));
+    g.output("out", g.matmul(g.mul(g.silu(h), h), g.weight(w, "w2")));
+    g.set_min_tokens(16);
+    const Graph* programs[] = {&g};
+    const auto session = env.compile(programs, w, 0, 1);
+    const Tensor64 w1 = to_f64(w.tensor("w1")), w2 = to_f64(w.tensor("w2")), shift = to_f64(w.tensor("shift"));
+    for (const int64_t tokens : {int64_t{16}, int64_t{40}}) {
+        CAPTURE(tokens);
+        const HostTensor xs = rng.uniform(DType::F32, {tokens, 64});
+        Tensor64 expected({tokens, 32});
+        const Tensor64 x64 = to_f64(xs);
+        for (int64_t t = 0; t < tokens; ++t) {
+            std::vector<double> hv(96);
+            for (int64_t j = 0; j < 96; ++j) {
+                double acc = 0;
+                for (int64_t c = 0; c < 64; ++c)
+                    acc += (x64[t * 64 + c] + shift[c]) * w1[j * 64 + c];
+                hv[static_cast<size_t>(j)] = acc / (1.0 + std::exp(-acc)) * acc;
+            }
+            for (int64_t o = 0; o < 32; ++o) {
+                double acc = 0;
+                for (int64_t j = 0; j < 96; ++j)
+                    acc += hv[static_cast<size_t>(j)] * w2[o * 96 + j];
+                expected[t * 32 + o] = acc;
+            }
+        }
+        TensorMap out;
+        session->run(0, {{"x", xs}}, out);
+        CHECK(all_close(out.at("out"), expected, env.atol, env.rtol));
+    }
+    TensorMap out;
+    CHECK_THROWS_WITH_AS(session->run(0, {{"x", rng.uniform(DType::F32, {15, 64})}}, out),
+                         doctest::Contains("at least 16"), xs::Error);
 }
 
 // Buffers (graph.h): a writer program puts rows of its input into a buffer a part a run, a reader program takes

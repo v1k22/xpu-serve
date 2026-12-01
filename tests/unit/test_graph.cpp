@@ -359,6 +359,17 @@ TEST_CASE("buffers: a static shape and axis a label, the rows read inside it; no
     CHECK_THROWS_WITH_AS(seg.validate(), doctest::Contains("keeps no buffer"), xs::Error);
 }
 
+TEST_CASE("min_tokens: at least 1, kept by rewritten and extracted") {
+    Graph g;
+    const Value x = g.input("x", DType::F32, {kT, 4});
+    g.output("y", g.silu(x));
+    CHECK(g.min_tokens() == 1);
+    CHECK_THROWS_AS(g.set_min_tokens(0), xs::Error);
+    g.set_min_tokens(16);
+    CHECK(g.rewritten([](Graph&, const Node&, Value v) { return v; }).min_tokens() == 16);
+    CHECK(g.extracted(g.outputs()).min_tokens() == 16);
+}
+
 TEST_CASE("extracted: only what the outputs read, slots renumbered, weights retyped from a store") {
     FakeWeights w;
     w.add("embed", DType::BF16, {100, 16});

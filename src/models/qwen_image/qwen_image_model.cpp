@@ -28,6 +28,9 @@ public:
         spec_.arch = "qwen_image_21";
         spec_.default_width = spec_.default_height = 1024;
         spec_.size_multiple = 2 * cfg_.vae.scale;  // the latent grid's sides are even (prepare_latents)
+        // 4 latents a side at least: a flow step of 16 tokens or more, which the backend plans as a long step (f16
+        // values between its matrix-engine kernels, Graph::min_tokens)
+        spec_.min_side = 4 * cfg_.vae.scale;
         spec_.max_pixels = kMaxPixels;
         spec_.default_steps =
             cfg_.scheduler.sample_sigmas.empty() ? 40 : static_cast<int>(cfg_.scheduler.sample_sigmas.size());
@@ -80,7 +83,13 @@ public:
         text_.token_inputs(ids, 0, inputs);
     }
 
-    std::vector<graph::Graph> denoiser() const override { return denoiser_programs(cfg_.dit, *dit_weights_); }
+    // The step program always runs an image's tokens, at least min_side's square of latents.
+    std::vector<graph::Graph> denoiser() const override {
+        std::vector<graph::Graph> programs = denoiser_programs(cfg_.dit, *dit_weights_);
+        const int64_t side = spec_.min_side / cfg_.vae.scale;
+        programs[kStepProgram].set_min_tokens(side * side);
+        return programs;
+    }
 
     void prefix_inputs(const HostTensor& rows, TensorMap& inputs) const override {
         qwen_image::prefix_inputs(cfg_.dit, rows, inputs);

@@ -62,6 +62,8 @@ ImageRequest resolve_image_request(const ImageModelSpec& spec, ImageRequest r) {
              r.height, " is not a multiple of ", spec.size_multiple, " on each side");
     XS_CHECK(r.width * r.height <= spec.max_pixels, "the image size ", r.width, "x", r.height, " is past the ",
              spec.max_pixels, " pixels this model makes");
+    XS_CHECK(r.width >= spec.min_side && r.height >= spec.min_side, "the image size ", r.width, "x", r.height,
+             " is under the ", spec.min_side, " pixels a side this model makes");
     if (r.steps == 0) r.steps = spec.default_steps;
     XS_CHECK(r.steps >= 1 && r.steps <= spec.max_steps, "the steps must be 1 to ", spec.max_steps, ", got ", r.steps);
     if (r.guidance == 0) r.guidance = spec.default_guidance;

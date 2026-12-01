@@ -108,6 +108,10 @@ ImagesRequest parse_images_request(const RequestJson& body, const ImageModelSpec
             reject("size",
                    str_cat("'size' ", size, ": the width and height must be multiples of ", spec.size_multiple));
         }
+        if (w < spec.min_side || h < spec.min_side) {
+            reject("size",
+                   str_cat("'size' ", size, " is under the ", spec.min_side, " pixels a side this model makes"));
+        }
         if (w * h > spec.max_pixels) {
             reject("size", str_cat("'size' ", size, " is past the ", spec.max_pixels, " pixels this model makes"));
         }

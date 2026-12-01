@@ -659,9 +659,12 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       1024 x 1024 image in 50.9 s (vLLM-Omni on two B60s: 54.5 s)
 - [x] The VAE's convolutions on the matrix engines (`sycl_conv_xmx.cpp`, 57 to 91 TFLOPS), the upsampler's over the
       half-resolution map: a decode 2.1 -> 0.56 s at 1024 x 1024 and 10.6 -> 2.7 s at 2048 x 2048
-- [ ] Speed at 2048 x 2048 (about 256 s against vLLM-Omni's 240 on two cards, the steps 253 of it): f16 activations
-      in the step program (a static step per image size, or the backend's f16 planning over `kT`), fused modulated
-      norms and gated residuals
+- [x] The step's values in f16 between matrix-engine kernels: its runs take at least 16 tokens (`Graph::min_tokens`,
+      images at least 64 pixels a side), so the backend plans its `kT` values as a static shape's: a step 1.18 -> 1.02 s
+      at 1024 x 1024 and 6.28 -> 5.41 s at 2048 x 2048; images of 42.2 s and about 219 s on one B60 (vLLM-Omni on two:
+      54.5 and 240)
+- [ ] More speed: the MLP's down projection at 2048 x 2048 on the packed GEMM (oneMKL 56 TFLOPS there, the packed
+      GEMM 79), q / k norms and RoPE in one pass, fused modulated norms and gated residuals
 - [ ] Image editing (`/v1/images/edits`): condition images through Qwen3-VL's vision tower and the VAE's encoder (up
       to 10), RGBA layers; the Turbo variants (fixed sigmas) and LoRA adapters
 - **Done when:** a client of OpenAI's images API gets Qwen-Image 2.1's images from one B60 at least as fast as

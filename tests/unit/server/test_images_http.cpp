@@ -26,8 +26,9 @@ xs::ImageModelSpec fake_spec() {
     s.id = "fake-painter";
     s.arch = "fake";
     s.default_width = 64;
-    s.default_height = 32;
+    s.default_height = 64;
     s.size_multiple = 32;
+    s.min_side = 64;
     s.max_pixels = 128 * 128;
     s.default_steps = 4;
     s.max_steps = 20;
@@ -109,7 +110,7 @@ TEST_CASE("images request: defaults, the vLLM-Omni fields, seeds") {
     const auto r = parse(R"({"prompt": "a cat"})");
     CHECK(r.image.prompt == "a cat");
     CHECK(r.image.width == 64);
-    CHECK(r.image.height == 32);
+    CHECK(r.image.height == 64);
     CHECK(r.image.steps == 4);
     CHECK(r.image.guidance == 1.0f);
     CHECK(r.image.seed == 77);  // drawn by the server when absent
@@ -140,6 +141,7 @@ TEST_CASE("images request: each refusal names its field") {
     refused(R"({"prompt": "x", "size": "64"})", "size", "WIDTHxHEIGHT");
     refused(R"({"prompt": "x", "size": "48x64"})", "size", "multiples of 32");
     refused(R"({"prompt": "x", "size": "256x256"})", "size", "pixels");
+    refused(R"({"prompt": "x", "size": "32x64"})", "size", "under the 64 pixels a side");
     refused(R"({"prompt": "x", "n": 0})", "n", "1 to 10");
     refused(R"({"prompt": "x", "num_inference_steps": 21})", "num_inference_steps", "1 to 20");
     refused(R"({"prompt": "x", "negative_prompt": "y"})", "negative_prompt", "true_cfg_scale");
@@ -200,7 +202,7 @@ TEST_CASE("images API over HTTP: n seeds, formats, transparency, refusals, model
     CHECK(res->has_header("Server-Timing"));
     Json body = Json::parse(res->body);
     REQUIRE(body["data"].size() == 3);
-    CHECK(body["size"] == "64x32");
+    CHECK(body["size"] == "64x64");
     CHECK(body["output_format"] == "png");
     CHECK(body["background"] == "opaque");
     CHECK(body["data"][0]["revised_prompt"].is_null());

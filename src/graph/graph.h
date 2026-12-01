@@ -436,6 +436,12 @@ public:
     void allow_segments() { segmented_ = true; }
     bool segmented() const { return segmented_; }
 
+    // Every run of the graph feeds at least this many tokens (T >= min_tokens): a backend may plan its kT values for
+    // long steps (keep them in f16 between matrix-engine kernels, as it does a static shape's). A run with fewer is
+    // refused. 1 by default.
+    void set_min_tokens(int64_t tokens);
+    int64_t min_tokens() const { return min_tokens_; }
+
     // Checks graph-level invariants (outputs exist, every slot appended exactly once, unique names; a graph that
     // allows segments, the rules above). Throws.
     void validate() const;
@@ -472,6 +478,7 @@ private:
     std::vector<RecurrentSlot> recurrent_slots_;
     std::string scope_;
     bool segmented_ = false;
+    int64_t min_tokens_ = 1;
 };
 
 }  // namespace xs::graph

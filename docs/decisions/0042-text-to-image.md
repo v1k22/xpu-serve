@@ -104,6 +104,9 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
   memory as f16, 57 to 91 TFLOPS where unfolding patches into oneMKL GEMMs ran 4 to 27), the upsampler's over the
   half-resolution map (Conv2dAttrs::upsample, which the IR gained for it): a decode 2.1 -> 0.56 s at 1024 x 1024 and
   10.6 -> 2.7 s at 2048 x 2048.
-- More speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
-  planning does not take), attention after the cache copies the step's keys into one buffer, and the decoder's
-  convolutions go through unfolded patches and oneMKL.
+- The step program's runs take at least 16 tokens (`Graph::min_tokens`; an image is at least 64 pixels a side), so the
+  backend plans its `kT` values as it does a static shape's: those that only matrix-engine kernels read stay f16 (the
+  matmuls' x, the SwiGLU product), with no conversion pass before each GEMM. 1.18 -> 1.02 s a step at 1024 x 1024 and
+  6.28 -> 5.41 at 2048 x 2048; after 40 steps the image differs from the f32 values' by 0.022 of 255 on average.
+- More speed is left for later: attention after the cache copies the step's keys into one buffer, the q / k norms
+  and RoPE are two passes, and the MLP's down projection at 2048 x 2048 runs where oneMKL is at 56 TFLOPS.

@@ -35,6 +35,7 @@ struct ImageModelSpec {
     int64_t default_width = 0;
     int64_t default_height = 0;
     int64_t size_multiple = 0;  // an image's width and height are multiples of this
+    int64_t min_side = 0;       // ... and at least this
     int64_t max_pixels = 0;     // the largest image (width x height) the model is asked for
     int default_steps = 0;
     int max_steps = 0;
