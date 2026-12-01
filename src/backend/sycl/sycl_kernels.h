@@ -341,6 +341,16 @@ template <typename QT, typename OT>
 void flash_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, OT* out, const AttentionShape& s,
                      int64_t split, float* part, const FlashKeys& keys = {});
 
+// Fused attention over long sequences where every query sees every key, at head_dim 128 (sycl_long_attention.cpp: a
+// DiT's image tokens): 128 query rows of a head a work-group, keys by blocks of 64, five times FlashKernel's rate at
+// 4096 tokens. Not causal, no window, block, groups, reach, relative bias, sink or softcap; a key bias, GQA and any T
+// and N (at least kLongAttentionMinTokens queries). q, k and v 64-byte aligned (2D block loads); q and out f32 or f16.
+inline constexpr int64_t kLongAttentionMinTokens = 128;  // a work-group's rows: fewer leave the GPU idle
+bool long_attention_shape_fits(const AttentionShape& s);
+bool long_attention_fits(const AttentionShape& s, const void* q, const void* k, const void* v);
+template <typename QT, typename OT>
+void long_attention(sycl::queue& q, const QT* qp, const half* k, const half* v, OT* out, const AttentionShape& s);
+
 // Attention within blocks of 256 tokens at head_dim 72 with 16 heads of their own K / V, not causal, nothing else of
 // AttentionShape (sycl_block_attention.cpp: SigLIP So400m's images, several in one launch). q, k, v f16, out f32 or
 // f16; the operands 64-byte aligned.

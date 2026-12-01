@@ -2323,8 +2323,8 @@ xpu-serve bench -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU
 Defaults are the pipeline's: 1024 x 1024, 40 steps, no guidance (`true_cfg_scale` with a `negative_prompt` turns it
 on and runs each step twice).
 
-Measured on two Arc Pro B60s (b60-dgpu, 2026-11-30; the text encoder on the second), a 1024 x 1024 image of 40
-steps: 73.2 s (text encoder 0.15 s, prefix 0.24 s, 1.73 s a flow step, decoder 3.8 s). For scale, on the same cards:
+Measured on two Arc Pro B60s (b60-dgpu, 2026-11-30, before the long-attention kernel; the text encoder on the
+second), a 1024 x 1024 image of 40 steps: 73.2 s (text encoder 0.15 s, prefix 0.24 s, 1.73 s a flow step, decoder 3.8 s). For scale, on the same cards:
 diffusers 0.42 in bf16 on one B60, 48 s (1.19 s a step, decoder 0.7 s); vLLM-Omni 0.34 with both B60s (tensor
 parallel 2, its text encoder too), 54.5 s; 2048 x 2048, 240 s.
 
@@ -2349,9 +2349,18 @@ xpu-serve serve ~/models/qwen-image-q8 --device GPU.0
 ```
 
 The pack is 17.7 GB (the DiT 7.2, the text encoder 8.2, the VAE 1.3 at fp32); on the device 15.4 GB of weights (the
-DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60: a 1024 x 1024 image of 40 steps in
-75.1 s (1.78 s a step). Against the release at f16 with the same seed and prompt (two cards): PSNR 43.0 dB, mean
-|pixel difference| 0.47 of 255.
+DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60 (2026-12-01), 40 steps:
+
+| Size | A flow step | Decoder | The image |
+|---|---|---|---|
+| 1024 x 1024 | 1.17 s | 3.8 s | 50.9 s |
+| 1536 x 1024 | | 9.7 s | |
+| 2048 x 2048 | 6.31 s | 29 s | about 282 s |
+
+Before the long-attention kernel (`sycl_long_attention.cpp`) a step took 1.78 s at 1024 x 1024 and 17.8 s at 2048 x
+2048. vLLM-Omni on two B60s: 54.5 s and 240 s. Every size up to 2528 x 1696 fits the one card: the decoder's up
+blocks run over windows of rows sized to the memory left (decision 0042). Against the release at f16 with the same
+seed and prompt (two cards): PSNR 43.2 dB, mean |pixel difference| 0.47 of 255.
 
 What each of unsloth's DiT files keeps, measured with diffusers on one B60 (1024 x 1024, 40 steps, 4 prompts, a seed,
 LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): F16 (14.2 GB) 0.005, Q8_0

@@ -378,6 +378,12 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
         }
     }
     if constexpr (std::is_same_v<KV, half>) {
+        // every query over every key of a long step at head_dim 128 (a DiT's): 128 rows a work-group
+        const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
+        if (want && plan.xmx && second.k == nullptr && long_attention_fits(s, qp, k, v)) {
+            long_attention(q, qp, k, v, out, s);
+            return;
+        }
         if (fused) {
             const int64_t split = flash_attention_split(s, plan.compute_units);
             float* part = nullptr;
@@ -463,7 +469,8 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
 bool attention_half_out_shape(const AttentionShape& s, const AttentionPlan& plan, bool two_parts) {
     const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
     if (!want || !plan.xmx || rows_path(s, plan.path)) return false;
-    return mqa_attention_shape_fits(s) || (!two_parts && flash_attention_shape_fits(s));
+    return mqa_attention_shape_fits(s) ||
+           (!two_parts && (flash_attention_shape_fits(s) || long_attention_shape_fits(s)));
 }
 
 void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const half* k, const half* v, half* out,
@@ -479,6 +486,10 @@ void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const 
         float* part = bytes > 0 ? static_cast<float*>(scratch.get(bytes)) : nullptr;
         mqa_attention(q, qp, k, v, first, static_cast<const half*>(second.k), static_cast<const half*>(second.v), out,
                       s, split, part);
+        return;
+    }
+    if (second.k == nullptr && long_attention_fits(s, qp, k, v)) {
+        long_attention(q, qp, k, v, out, s);
         return;
     }
     XS_CHECK(second.k == nullptr && flash_attention_fits(s, k, v),

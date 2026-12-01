@@ -412,6 +412,9 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] KV memory for the sliding layers of attention-only models (Gemma 4): `--sliding-kv window` (the default) keeps
       their window alone, a prefix coming back from the chat's snapshot (decision 0037); 31B Q4_K_M with images
       went from 8k to 64k tokens with an i8 cache
+- [ ] At f32 (an f32 KV cache) a session that keeps a window alone grows by 2 to 3 MB past its reservation as its
+      context grows (device suite "a sliding window kept alone stays in the memory reserved for it", GPU f32 only;
+      already so at e57c4bc): the attention path's scratch is not in the reservation's bill
 - [ ] Prefix reuse past one snapshot a sequence for models that keep a window alone (a system prompt shared between
       conversations, raw completions): a second snapshot, or a paged cache (decision 0037, option C)
 - [ ] Gemma 4 12B: video (frames of merged patches, timestamps), E2B's and E4B's audio (a conformer tower)
@@ -649,10 +652,13 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [ ] Serve a DiT's GGUF file by its path or `-hf unsloth/Qwen-Image-2.1-GGUF:Q8_0` (the base and the text decoder's
       file found as companions, imported into the cache once)
 - [ ] q8 / q4 packs of the release (`convert`: the denoiser's and the text encoder's matmuls; refused by name now)
-- [ ] Speed: f16 activations in the step program (a static step per image size, or the backend's f16 planning over
-      `kT`), attention after the cache without copying the step's keys (the fused kernel reading two buffers), the
-      VAE's convolutions without unfolding (an implicit-GEMM kernel on the matrix engines), fused modulated norms and
-      gated residuals; 1.73 s a step at 1024 x 1024 on the B60 against diffusers' 1.19
+- [x] Attention over the image's tokens on the matrix engines at 65 to 70 TFLOPS (`sycl_long_attention.cpp`, five
+      times FlashKernel's): a step 1.78 -> 1.17 s at 1024 x 1024 and 17.8 -> 6.3 s at 2048 x 2048 on one B60; a
+      1024 x 1024 image in 50.9 s (vLLM-Omni on two B60s: 54.5 s)
+- [ ] Speed at 2048 x 2048 (282 s against vLLM-Omni's 240 on two cards): the decoder's stages on the device, the VAE's
+      convolutions without unfolding (an implicit-GEMM kernel on the matrix engines, 4 TFLOPS now), f16 activations
+      in the step program (a static step per image size, or the backend's f16 planning over `kT`), fused modulated
+      norms and gated residuals
 - [ ] Image editing (`/v1/images/edits`): condition images through Qwen3-VL's vision tower and the VAE's encoder (up
       to 10), RGBA layers; the Turbo variants (fixed sigmas) and LoRA adapters
 - **Done when:** a client of OpenAI's images API gets Qwen-Image 2.1's images from one B60 at least as fast as

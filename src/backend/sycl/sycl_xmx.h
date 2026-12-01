@@ -22,6 +22,7 @@ typedef int int2_v __attribute__((ext_vector_type(2)));
 typedef unsigned short ushort8_v __attribute__((ext_vector_type(8)));
 typedef unsigned short ushort16_v __attribute__((ext_vector_type(16)));
 typedef unsigned short ushort32_v __attribute__((ext_vector_type(32)));
+typedef unsigned short ushort64_v __attribute__((ext_vector_type(64)));
 typedef unsigned uint8_v __attribute__((ext_vector_type(8)));
 typedef unsigned uint16_v __attribute__((ext_vector_type(16)));
 typedef _Float16 h2_v __attribute__((ext_vector_type(2)));
@@ -50,6 +51,19 @@ SYCL_EXTERNAL extern "C" xs::sycl_be::ushort32_v __builtin_IB_subgroup_block_rea
 // ... and for 16 rows.
 SYCL_EXTERNAL extern "C" xs::sycl_be::ushort16_v __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
     long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// 32 rows of two 16-column blocks side by side (2 KB): block c, row r in element 32 c + r.
+SYCL_EXTERNAL extern "C" xs::sycl_be::ushort64_v __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// 16 rows of two 16-column blocks of 16-bit elements in the DPAS B layout (VNNI: lane l holds column l, dword p rows
+// 2 p and 2 p + 1; the second block in dwords 8 to 15), read through the caches `cache` names (4: L1 and L3).
+SYCL_EXTERNAL extern "C" xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_cacheopts_transform_u16_k16n16v2(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
+// 16 rows of 8 dwords transposed: lane l holds row l, dword p its column p.
+SYCL_EXTERNAL extern "C" xs::sycl_be::uint8_v __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// A prefetch of 32 rows of two 16-column blocks of 16-bit elements (2 KB) into the caches `cache` names.
+SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_block_read_prefetch_u16_m32k16v2(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
 // 16 rows of 16 dwords (two B operands stored in DPAS order, 8 rows each): lane l reads column l of every row.
 SYCL_EXTERNAL extern "C" xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_flat_u32_m16k16v1(
     long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
@@ -106,6 +120,20 @@ inline xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_flat_u32_m16k16v1(
                                                                                 xs::sycl_be::int2_v) {
     return {};
 }
+inline xs::sycl_be::ushort64_v __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(long, int, int, int,
+                                                                                  xs::sycl_be::int2_v) {
+    return {};
+}
+inline xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_cacheopts_transform_u16_k16n16v2(long, int, int, int,
+                                                                                               xs::sycl_be::int2_v,
+                                                                                               int) {
+    return {};
+}
+inline xs::sycl_be::uint8_v __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(long, int, int, int,
+                                                                                   xs::sycl_be::int2_v) {
+    return {};
+}
+inline void __builtin_IB_subgroup_block_read_prefetch_u16_m32k16v2(long, int, int, int, xs::sycl_be::int2_v, int) {}
 inline xs::sycl_be::uint8_v __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long, int, int, int,
                                                                               xs::sycl_be::int2_v) {
     return {};

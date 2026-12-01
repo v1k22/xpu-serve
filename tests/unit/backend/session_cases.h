@@ -405,9 +405,10 @@ inline void shared_kv_slot(const Env& env) {
 
 // Attention after a cache (AttentionAttrs::after_cache): a writer keys a prefix into a slot once, a reader attends to
 // that prefix and its step's own keys, every key visible, run again and again over the same prefix (a denoising
-// loop's flow steps) and over two sequences' prefixes; with a bias over the cache's rows. Planted: the step's keys
-// left out, causal.
-inline void after_cache(const Env& env, int64_t d = 64) {
+// loop's flow steps) and over two sequences' prefixes; with a bias over the cache's rows. Steps of `tokens` and 13 more
+// (and of 1): past 128 at head_dim 128 the SYCL backend's long kernel takes them at f16. Planted: the step's keys left
+// out, causal.
+inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
     constexpr int64_t kHkv = 4, kHq = 4;
     auto writer = std::make_unique<Graph>();
     {
@@ -457,7 +458,7 @@ inline void after_cache(const Env& env, int64_t d = 64) {
                 CAPTURE(bias);
                 session->use(seq);
                 const auto& [pk, pv] = prefixes[static_cast<size_t>(seq)];
-                const int64_t tokens = step == 2 ? 1 : 70 + 13 * step;
+                const int64_t tokens = step == 2 ? 1 : tokens0 + 13 * step;
                 const HostTensor q = rng.uniform(DType::F32, {tokens, kHq, d});
                 const HostTensor k = rng.uniform(DType::F32, {tokens, kHkv, d});
                 const HostTensor v = rng.uniform(DType::F32, {tokens, kHkv, d});

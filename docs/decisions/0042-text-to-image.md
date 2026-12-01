@@ -90,6 +90,12 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
 - The SYCL backend refuses an allocation past what the device holds (global_mem_size less 1/128, by device): Level
   Zero hands out more and then loses the device at the first kernel that touches the rest (UR_RESULT_ERROR_DEVICE_LOST
   for every session on it), which a 1536 x 1024 image did before the stages.
-- Speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
+- Attention over the image's tokens has a kernel of its own (`sycl_long_attention.cpp`): every query over every key
+  at head_dim 128, 128 rows of a head a work-group, the scores computed as K Q^T so that a row's softmax stays in its
+  lane, the 128 columns of O split between two sub-groups that share P through local memory. 64.6 TFLOPS at 4096
+  tokens and 70 at 16384 on a B60 where FlashKernel (8 rows a sub-group) ran 12.3 and 10.4; its errors against fp64
+  are FlashKernel's (it rounds q times the scale to f16 once, where FlashKernel rounds q), and the image after 40
+  steps differs from FlashKernel's by 0.02 of 255 on average (PSNR 64.5 dB).
+- More speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
   planning does not take), attention after the cache copies the step's keys into one buffer, and the decoder's
   convolutions go through unfolded patches and oneMKL.
