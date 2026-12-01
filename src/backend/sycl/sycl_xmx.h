@@ -14,6 +14,7 @@ namespace xs::sycl_be {
 typedef float float8_v __attribute__((ext_vector_type(8)));
 typedef float float4_v __attribute__((ext_vector_type(4)));
 typedef float float2_v __attribute__((ext_vector_type(2)));
+typedef short short16_v __attribute__((ext_vector_type(16)));
 typedef short short8_v __attribute__((ext_vector_type(8)));
 typedef short short4_v __attribute__((ext_vector_type(4)));
 typedef short short2_v __attribute__((ext_vector_type(2)));
@@ -28,6 +29,12 @@ typedef unsigned uint16_v __attribute__((ext_vector_type(16)));
 typedef _Float16 h2_v __attribute__((ext_vector_type(2)));
 
 }  // namespace xs::sycl_be
+
+#ifdef __SYCL_DEVICE_ONLY__
+#define XS_SLM __attribute__((opencl_local))  // a local-memory pointer's address space
+#else
+#define XS_SLM
+#endif
 
 #ifdef __SYCL_DEVICE_ONLY__
 // acc + A (8 x 16 f16: lane l holds column l of each row) * B (16 x 16 f16: lane l holds column l, K in pairs).
@@ -61,6 +68,17 @@ SYCL_EXTERNAL extern "C" xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_
 // 16 rows of 8 dwords transposed: lane l holds row l, dword p its column p.
 SYCL_EXTERNAL extern "C" xs::sycl_be::uint8_v __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(
     long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord);
+// 16 rows of 16 dwords, or of 16 16-bit elements, through the caches `cache` names (lane l: column l of every row).
+SYCL_EXTERNAL extern "C" xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_cacheopts_u32_m16k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
+SYCL_EXTERNAL extern "C" xs::sycl_be::ushort16_v __builtin_IB_subgroup_block_read_cacheopts_u16_m16k16v1(
+    long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
+// 256 16-bit elements of local memory at p: lane l's element i is p[i * 16 + l].
+SYCL_EXTERNAL extern "C" xs::sycl_be::ushort16_v __builtin_IB_simd_block_read_16_local_h(
+    const XS_SLM unsigned short* p);
+// A work-group barrier in two halves: signal arrives, wait waits for every arrival (a split barrier).
+SYCL_EXTERNAL extern "C" void __builtin_IB_thread_group_barrier_signal();
+SYCL_EXTERNAL extern "C" void __builtin_IB_thread_group_barrier_wait();
 // A prefetch of 32 rows of two 16-column blocks of 16-bit elements (2 KB) into the caches `cache` names.
 SYCL_EXTERNAL extern "C" void __builtin_IB_subgroup_block_read_prefetch_u16_m32k16v2(
     long base, int width_minus_one, int height_minus_one, int pitch_minus_one, xs::sycl_be::int2_v coord, int cache);
@@ -134,6 +152,19 @@ inline xs::sycl_be::uint8_v __builtin_IB_subgroup_block_read_flat_transpose_u32_
     return {};
 }
 inline void __builtin_IB_subgroup_block_read_prefetch_u16_m32k16v2(long, int, int, int, xs::sycl_be::int2_v, int) {}
+inline xs::sycl_be::uint16_v __builtin_IB_subgroup_block_read_cacheopts_u32_m16k16v1(long, int, int, int,
+                                                                                      xs::sycl_be::int2_v, int) {
+    return {};
+}
+inline xs::sycl_be::ushort16_v __builtin_IB_subgroup_block_read_cacheopts_u16_m16k16v1(long, int, int, int,
+                                                                                        xs::sycl_be::int2_v, int) {
+    return {};
+}
+inline xs::sycl_be::ushort16_v __builtin_IB_simd_block_read_16_local_h(const unsigned short*) {
+    return {};
+}
+inline void __builtin_IB_thread_group_barrier_signal() {}
+inline void __builtin_IB_thread_group_barrier_wait() {}
 inline xs::sycl_be::uint8_v __builtin_IB_subgroup_block_read_flat_u32_m8k16v1(long, int, int, int,
                                                                               xs::sycl_be::int2_v) {
     return {};

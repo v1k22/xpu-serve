@@ -831,7 +831,8 @@ HostTensor conv2d(ThreadPool& pool, const HostTensor& x, const HostTensor& w, co
     check_f32(x, "conv2d x");
     check_f32(w, "conv2d w");
     if (bias != nullptr) check_f32(*bias, "conv2d bias");
-    const int64_t n = x.dim(0), c = x.dim(1), h = x.dim(2), wd = x.dim(3);
+    const int64_t n = x.dim(0), c = x.dim(1), u_ = a.upsample, xh = x.dim(2), xw = x.dim(3);
+    const int64_t h = xh * u_, wd = xw * u_;  // the upsampled input's (graph.h Conv2d)
     const int64_t o = w.dim(0), cg = w.dim(1), kh = w.dim(2), kw = w.dim(3);
     const int64_t og = o / a.groups;
     const int64_t ho = (h + a.pad_top + a.pad_bottom - a.dilation_h * (kh - 1) - 1) / a.stride_h + 1;
@@ -853,7 +854,7 @@ HostTensor conv2d(ThreadPool& pool, const HostTensor& x, const HostTensor& w, co
                             const int64_t z = j * a.stride_w + v * a.dilation_w - a.pad_left;
                             if (z < 0 || z >= wd) continue;
                             acc += static_cast<double>(wp[((oc * cg + ci) * kh + u) * kw + v]) *
-                                   xp[((b * c + ch) * h + y) * wd + z];
+                                   xp[((b * c + ch) * xh + y / u_) * xw + z / u_];
                         }
                     }
                 }

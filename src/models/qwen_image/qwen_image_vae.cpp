@@ -27,9 +27,11 @@ public:
     Value weight(const std::string& name) const { return g_.weight(w_, name); }
     const Dims& shape(Value x) const { return g_.type(x).shape; }
 
-    Value conv(Value x, const std::string& name, int64_t kernel) const {
+    // `upsample` 2: over x's nearest-exact 2x upsampling (each pixel a 2x2 block), without that map.
+    Value conv(Value x, const std::string& name, int64_t kernel, int64_t upsample = 1) const {
         Conv2dAttrs a;
         a.pad_top = a.pad_bottom = a.pad_left = a.pad_right = kernel / 2;
+        a.upsample = upsample;
         return g_.conv2d(x, weight(name + ".weight"), weight(name + ".bias"), a);
     }
 
@@ -80,14 +82,6 @@ public:
         const Value o =
             g_.add(g_.matmul(att, g_.reshape(weight(p + "proj.weight"), {ch, ch})), weight(p + "proj.bias"));
         return g_.add(image(o, s[2], s[3]), x);
-    }
-
-    // nearest-exact x2 (each pixel a 2x2 block): [C, H, 1, W, 1] times ones [2, 1, 2].
-    Value upsample(Value x) const {
-        const Dims& s = shape(x);
-        const Value ones = g_.constant(HostTensor::from_vector(DType::F32, {1, 1, 2, 1, 2}, std::vector<float>(4, 1)));
-        const Value up = g_.mul(g_.reshape(x, {s[1], s[2], 1, s[3], 1}), ones);
-        return g_.reshape(up, {1, s[1], 2 * s[2], 2 * s[3]});
     }
 
     // QwenImage21DupUp3D of one frame (first_chunk): out[c, 2h + i, 2w + j] = x[k / r, h, w] for the row k = c ft 4 +
@@ -154,7 +148,7 @@ public:
         for (int64_t j = 0; j <= c_.res_blocks; ++j)
             x = residual(x, p + "resnets." + std::to_string(j) + ".", j == 0 ? in : out, out);
         if (i + 1 < c_.levels()) {
-            x = conv(upsample(x), p + "upsampler.resample.1", 3);
+            x = conv(x, p + "upsampler.resample.1", 3, 2);
             return g_.add(x, dup_up(block_in, in, out, c_.temporal_upsample[i] ? 2 : 1));
         }
         x = conv(g_.silu(channel_norm(x, "decoder.norm_out.gamma")), "decoder.conv_out", 3);

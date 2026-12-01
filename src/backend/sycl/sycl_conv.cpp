@@ -22,7 +22,8 @@ void unfold(sycl::queue& q, const float* x, T* col, const Conv2dShape& s, int64_
     const graph::Conv2dAttrs a = s.attrs;
     const auto i32 = [](int64_t v) { return static_cast<int32_t>(v); };
     const int32_t cg = i32(s.c / a.groups), khw = i32(s.kh * s.kw), kw = i32(s.kw), wo = i32(s.wo);
-    const int32_t positions = i32(s.ho * s.wo), h = i32(s.h), w = i32(s.w);
+    const int32_t positions = i32(s.ho * s.wo), up = i32(a.upsample), xh = i32(s.h), xw = i32(s.w);
+    const int32_t h = xh * up, w = xw * up;  // the upsampled input's (graph.h Conv2d)
     const int32_t sh = i32(a.stride_h), sw = i32(a.stride_w), dh = i32(a.dilation_h), dw = i32(a.dilation_w);
     const int32_t pt = i32(a.pad_top), pl = i32(a.pad_left);
     const int64_t c = s.c, k = int64_t{cg} * khw, channel0 = g * cg;
@@ -35,7 +36,7 @@ void unfold(sycl::queue& q, const float* x, T* col, const Conv2dShape& s, int64_
         const int32_t ci = col_k / khw, uv = col_k - ci * khw, u = uv / kw, v = uv - u * kw;
         const int32_t y = i * sh + u * dh - pt, z = j * sw + v * dw - pl;
         const bool inside = y >= 0 && y < h && z >= 0 && z < w;
-        const float value = inside ? x[((b * c + channel0 + ci) * h + y) * w + z] : 0.0f;
+        const float value = inside ? x[((b * c + channel0 + ci) * xh + y / up) * xw + z / up] : 0.0f;
         col[static_cast<int64_t>(local) * k + col_k] = static_cast<T>(value);
     });
 }

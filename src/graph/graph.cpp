@@ -553,10 +553,11 @@ Value Graph::conv2d(Value x, Value w, Value bias, const Conv2dAttrs& a) {
              "conv2d of ", a.groups, " groups: x has ", xs[1], " channels and w is ", shape_to_string(ws), " at ",
              where(w));
     XS_CHECK(a.stride_h >= 1 && a.stride_w >= 1 && a.dilation_h >= 1 && a.dilation_w >= 1 && a.pad_top >= 0 &&
-                 a.pad_bottom >= 0 && a.pad_left >= 0 && a.pad_right >= 0,
-             "conv2d strides and dilations must be positive and paddings not negative");
-    const int64_t ho = (xs[2] + a.pad_top + a.pad_bottom - a.dilation_h * (ws[2] - 1) - 1) / a.stride_h + 1;
-    const int64_t wo = (xs[3] + a.pad_left + a.pad_right - a.dilation_w * (ws[3] - 1) - 1) / a.stride_w + 1;
+                 a.pad_bottom >= 0 && a.pad_left >= 0 && a.pad_right >= 0 && a.upsample >= 1,
+             "conv2d strides, dilations and the upsampling factor must be positive and paddings not negative");
+    const int64_t h = xs[2] * a.upsample, w_in = xs[3] * a.upsample;
+    const int64_t ho = (h + a.pad_top + a.pad_bottom - a.dilation_h * (ws[2] - 1) - 1) / a.stride_h + 1;
+    const int64_t wo = (w_in + a.pad_left + a.pad_right - a.dilation_w * (ws[3] - 1) - 1) / a.stride_w + 1;
     XS_CHECK(ho >= 1 && wo >= 1, "conv2d of a ", ws[2], "x", ws[3], " kernel over ", xs[2], "x", xs[3],
              " (padded) leaves no output at ", where(x));
     std::vector<Value> inputs{x, w};
@@ -1104,6 +1105,7 @@ std::string attrs_to_string(const Attrs& a) {
                 os << "stride=" << v.stride_h << "," << v.stride_w << " pad=" << v.pad_top << "," << v.pad_bottom << ","
                    << v.pad_left << "," << v.pad_right << " dilation=" << v.dilation_h << "," << v.dilation_w
                    << " groups=" << v.groups;
+                if (v.upsample > 1) os << " upsample=" << v.upsample;
             } else if constexpr (std::is_same_v<T, AttentionAttrs>) {
                 os << "scale=" << v.scale << " window=" << v.sliding_window << " softcap=" << v.softcap
                    << " causal=" << v.causal;

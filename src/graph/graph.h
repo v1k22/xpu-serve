@@ -110,7 +110,9 @@ enum class OpKind : uint8_t {
 // out[n, o, i, j] = b[o] + sum over c in o's group, u < KH, v < KW of
 // w[o, c, u, v] * x[n, c, i * stride_h + u * dilation_h, j * stride_w + v * dilation_w];
 // HO = (H + pad_top + pad_bottom - dilation_h (KH - 1) - 1) / stride_h + 1, WO likewise. A 1-D convolution is H = 1
-// with a kernel of height 1; a causal one pads the left only. N may be symbolic.
+// with a kernel of height 1; a causal one pads the left only. N may be symbolic. With Conv2dAttrs::upsample u > 1 the
+// convolution is over x's nearest-neighbour upsampling x'[n, c, i, j] = x[n, c, i / u, j / u] of H u x W u (a
+// decoder's upsampler without the upsampled map).
 
 // MhcRoute (S = MhcRouteAttrs::streams): with z + b when b is given, pre = sigmoid(z[:S]) (how much of each stream a
 // layer's branch reads), post = 2 sigmoid(z[S:2S]) (how much of the branch's output each stream takes) and mix the
@@ -197,6 +199,7 @@ struct Conv2dAttrs {
     int64_t pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;
     int64_t dilation_h = 1, dilation_w = 1;
     int64_t groups = 1;
+    int64_t upsample = 1;  // x read as its nearest-neighbour upsampling by this factor, [N, C, H u, W u] (see below)
 };
 struct MhcRouteAttrs {
     int64_t streams = 2;

@@ -520,6 +520,7 @@ public:
         infer_dtypes();
         check_ops();
         plan_fusions();
+        plan_conv_xmx();
         plan_half_values();
         finish_packed();
         upload_leaves(weights);
@@ -1961,8 +1962,34 @@ private:
         }
     }
 
+    // Conv2d nodes the matrix-engine kernel runs (conv_xmx: a 3x3 with padding 1 or a 1x1, stride 1, batch 1, its
+    // weights f16, packed once at upload; with an upsampling of 2 for a 3x3).
+    void plan_conv_xmx() {
+        const auto& nodes = graph_.nodes();
+        conv_xmx_.assign(nodes.size(), 0);
+        conv_w_.assign(nodes.size(), nullptr);
+        if (!attention_.xmx || precision_ != DType::F16) return;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& n = nodes[i];
+            if (n.kind != OpKind::Conv2d || graph_.node(n.inputs[1]).kind != OpKind::Weight) continue;
+            const auto& a = std::get<graph::Conv2dAttrs>(n.attrs);
+            const Dims& xs = graph_.type(n.inputs[0]).shape;
+            const Dims& ws = graph_.type(n.inputs[1]).shape;
+            const Dims& os = n.outputs[0].shape;
+            const int64_t k = ws[2], pad = k / 2;
+            const bool pads = a.pad_top == pad && a.pad_bottom == pad && a.pad_left == pad && a.pad_right == pad;
+            const bool plain = a.groups == 1 && a.stride_h == 1 && a.stride_w == 1 && a.dilation_h == 1 &&
+                               a.dilation_w == 1 && ws[3] == k && (k == 3 || (k == 1 && a.upsample == 1)) &&
+                               (a.upsample == 1 || a.upsample == 2);
+            if (xs[0] == 1 && plain && pads && dt(n.inputs[0]) == DType::F32 && dtype_[i][0] == DType::F32 &&
+                sycl_be::conv_xmx_fits(xs[1], os[2], os[3], ws[0], static_cast<int>(k), a.upsample == 2)) {
+                conv_xmx_[i] = 1;
+            }
+        }
+    }
+
     // A weight goes to the device only packed when every op that reads it is a matmul a packed kernel runs (a flow
-    // step's layers read the same weights); otherwise its plain copy is uploaded too.
+    // step's layers read the same weights) or a convolution conv_xmx runs; otherwise its plain copy is uploaded too.
     void settle_packed() {
         const auto& nodes = graph_.nodes();
         packed_only_.assign(nodes.size(), 0);
@@ -1971,7 +1998,9 @@ private:
             for (size_t k = 0; k < nodes[i].inputs.size(); ++k) {
                 const auto w = static_cast<size_t>(nodes[i].inputs[k].node);
                 if (nodes[w].kind != OpKind::Weight) continue;
-                if (nodes[i].kind == OpKind::MatMul && k == 1 && packed_mm_[i] != 0) {
+                const bool packed = k == 1 && ((nodes[i].kind == OpKind::MatMul && packed_mm_[i] != 0) ||
+                                               (nodes[i].kind == OpKind::Conv2d && conv_xmx_[i] != 0));
+                if (packed) {
                     packed_only_[w] = 1;
                 } else {
                     plain[w] = 1;
@@ -2582,6 +2611,7 @@ private:
         }
         upload_geglu(weights, uploaded, bytes);
         upload_packed(weights, uploaded, bytes);
+        upload_conv_xmx(weights, uploaded, bytes);
         if (uploaded > 0) log::info("sycl: ", uploaded, " weights, ", bytes >> 20, " MiB on ",
                   q_.get_device().get_info<sycl::info::device::name>());
     }
@@ -2644,6 +2674,36 @@ private:
             g.weights = shared_.weight_buffers.back().get();
             shared_.weights[key] = SharedLeaf{g.weights, {}};
             uploaded += g.parts.size();
+            bytes += shared_.weight_buffers.back().bytes();
+        }
+    }
+
+    // The weights of the convolutions conv_xmx runs (plan_conv_xmx), packed once into a buffer the session shares (by
+    // name: a decoder's stages share them).
+    void upload_conv_xmx(const WeightStore& weights, size_t& uploaded, size_t& bytes) {
+        const auto& nodes = graph_.nodes();
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (conv_xmx_[i] == 0) continue;
+            const Value wv = nodes[i].inputs[1];
+            const std::string& name = std::get<graph::WeightAttrs>(graph_.node(wv).attrs).name;
+            const auto key = std::make_pair("conv-xmx:" + name, DType::F16);
+            if (const auto it = shared_.weights.find(key); it != shared_.weights.end()) {
+                conv_w_[i] = it->second.ptr;
+                continue;
+            }
+            const Dims& ws = graph_.type(wv).shape;
+            const TensorView& view = weights.get(name);
+            XS_CHECK(view.shape == ws, "weight '", name, "' has shape ", dims_to_string(view.shape),
+                     " but the graph was built for ", dims_to_string(ws));
+            const DeviceBuffer plain = upload_f16(name, view);
+            const int k = static_cast<int>(ws[2]);
+            shared_.weight_buffers.emplace_back(q_, sycl_be::conv_xmx_packed_bytes(ws[0], ws[1], k));
+            sycl_be::conv_xmx_pack(q_, reinterpret_cast<const half*>(plain.get()),
+                                   shared_.weight_buffers.back().get(), ws[0], ws[1], k);
+            q_.wait_and_throw();
+            conv_w_[i] = shared_.weight_buffers.back().get();
+            shared_.weights[key] = SharedLeaf{conv_w_[i], {}};
+            uploaded += 1;
             bytes += shared_.weight_buffers.back().bytes();
         }
     }
@@ -3589,6 +3649,13 @@ private:
             case OpKind::Conv2d: {
                 const Dims& xs = in_shape(0);
                 const Dims& ws = in_shape(1);
+                const float* conv_bias = n.inputs.size() == 3 ? in_f32(2) : nullptr;
+                if (conv_xmx_[i] != 0) {
+                    sycl_be::conv_xmx(q_, in_f32(0), conv_w_[i], conv_bias, out, xs[1], out_shape[2], out_shape[3],
+                                      ws[0], static_cast<int>(ws[2]),
+                                      std::get<graph::Conv2dAttrs>(n.attrs).upsample == 2);
+                    return;
+                }
                 sycl_be::Conv2dShape s{xs[0], xs[1], xs[2], xs[3], ws[0], ws[2], ws[3], out_shape[2], out_shape[3],
                                        std::get<graph::Conv2dAttrs>(n.attrs)};
                 const float* bias = n.inputs.size() == 3 ? in_f32(2) : nullptr;
@@ -4083,6 +4150,8 @@ private:
     std::vector<int8_t> geglu_;              // Mul run as geglu_gemm (plan_geglu): 1
     std::vector<uint8_t> packed_only_;       // a weight the device holds only packed (settle_packed)
     std::vector<uint8_t> packed_mm_;         // a matmul a packed kernel runs (GeGLU pairs, plan_packed)
+    std::vector<uint8_t> conv_xmx_;          // a Conv2d conv_xmx runs (plan_conv_xmx)
+    std::vector<char*> conv_w_;              // its packed weights (upload_conv_xmx)
     std::vector<char*> geglu_w_;             // a GeGLU Mul's packed weights
     struct PackedMember {
         int32_t out;  // the node whose value the part writes

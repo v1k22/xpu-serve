@@ -2354,15 +2354,16 @@ DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60
 
 | Size | A flow step | Decoder | The image |
 |---|---|---|---|
-| 1024 x 1024 | 1.18 s | 2.1 s | about 49.5 s |
-| 1536 x 1024 | 1.94 s | 3.4 s | about 81 s |
-| 2048 x 2048 | 6.31 s | 10.6 s | about 263 s |
+| 1024 x 1024 | 1.18 s | 0.56 s | about 48 s |
+| 1536 x 1024 | 1.94 s | 0.90 s | about 79 s |
+| 2048 x 2048 | 6.32 s | 2.7 s | about 256 s |
 
 Before the long-attention kernel (`sycl_long_attention.cpp`) a step took 1.78 s at 1024 x 1024 and 17.8 s at 2048 x
-2048; before the decoder's norms ran in place and its stages handed their outputs over on the device, the decoder
-took 3.8, 9.7 and 29 s. vLLM-Omni on two B60s: 54.5 s and 240 s. Every size up to 2528 x 1696 fits the one card: the
-decoder's up blocks run over windows of rows sized to the memory left (decision 0042). Against the release at f16
-with the same seed and prompt (two cards): PSNR 43.2 dB, mean |pixel difference| 0.47 of 255.
+2048; before the decoder's norms ran in place, its stages handed their outputs over on the device and its convolutions
+ran on the matrix engines, the decoder took 3.8, 9.7 and 29 s. vLLM-Omni on two B60s: 54.5 s and 240 s. Every size up to
+2528 x 1696 fits the one card: the decoder's up blocks run over windows of rows sized to the memory left (decision
+0042). Against the release at f16 with the same seed and prompt (two cards): PSNR 43.2 dB, mean |pixel difference|
+0.47 of 255.
 
 What each of unsloth's DiT files keeps, measured with diffusers on one B60 (1024 x 1024, 40 steps, 4 prompts, a seed,
 LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): F16 (14.2 GB) 0.005, Q8_0

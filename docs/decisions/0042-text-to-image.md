@@ -100,6 +100,10 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
   steps differs from FlashKernel's by 0.02 of 255 on average (PSNR 64.5 dB).
 - The VAE's norms over each pixel's channels run in place (RmsNorm over an axis, `rms_norm_over`) instead of
   between two transposes, which took two thirds of the decoder's device time: 3.3 -> 2.1 s at 1024 x 1024.
+- Its convolutions run on the matrix engines (`sycl_conv_xmx.cpp`, an implicit GEMM over input rows staged in local
+  memory as f16, 57 to 91 TFLOPS where unfolding patches into oneMKL GEMMs ran 4 to 27), the upsampler's over the
+  half-resolution map (Conv2dAttrs::upsample, which the IR gained for it): a decode 2.1 -> 0.56 s at 1024 x 1024 and
+  10.6 -> 2.7 s at 2048 x 2048.
 - More speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
   planning does not take), attention after the cache copies the step's keys into one buffer, and the decoder's
   convolutions go through unfolded patches and oneMKL.

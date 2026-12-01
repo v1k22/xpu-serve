@@ -2,12 +2,17 @@
 
 // Backend-agnostic cases for Conv2d, against an fp64 reference: Qwen3-ASR's audio front end (3 x 3, stride 2, padding
 // 1, over one input channel and then many), and the 1-D convolutions of speech codecs (causal and dilated, depthwise,
-// grouped), a symbolic batch. Each backend's test file runs them with its own tolerance.
+// grouped), a symbolic batch, a decoder's 3 x 3 over a nearest-upsampled input (Conv2dAttrs::upsample), and a
+// decoder's shapes the SYCL backend's matrix-engine kernel takes at f16 (rows of 16 pixels, channels in 16s: 4, 48 and
+// 96 outputs, 1 x 1, from 576 channels, upsampled). Each backend's test file runs them with its own tolerance.
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <memory>
+#include <string>
 
 #include "backend_test_util.h"
 #include "reference_ops.h"
@@ -30,6 +35,7 @@ struct Case {
     graph::Conv2dAttrs attrs;
     bool bias = true;
     bool symbolic_batch = false;
+    float w_scale = 0.5f;  // the weights' range (smaller over many channels: outputs of the same size)
 };
 
 inline ref::Conv2dSpec spec_of(const graph::Conv2dAttrs& a) {
@@ -38,10 +44,11 @@ inline ref::Conv2dSpec spec_of(const graph::Conv2dAttrs& a) {
 }
 
 inline void run_case(const Env& env, const Case& c, uint32_t seed) {
-    CAPTURE(c.name);
+    const std::string name = c.name;
+    CAPTURE(name);
     TensorRng rng(seed);
     const HostTensor x = rng.uniform(DType::F32, c.x, 2.0f);
-    const HostTensor w = rng.uniform(DType::F32, c.w, 0.5f);
+    const HostTensor w = rng.uniform(DType::F32, c.w, c.w_scale);
     const HostTensor b = rng.uniform(DType::F32, {c.w[0]}, 1.0f);
     MemoryWeights weights;
     weights.add("w", w);
@@ -55,7 +62,24 @@ inline void run_case(const Env& env, const Case& c, uint32_t seed) {
     TensorMap result;
     env.compile(g, weights)->run({{"x", x}}, result);
     const Tensor64 b64 = to_f64(b);
-    const Tensor64 expected = ref::conv2d(to_f64(x), to_f64(w), c.bias ? &b64 : nullptr, spec_of(c.attrs));
+    Tensor64 x64 = to_f64(x);
+    if (c.attrs.upsample > 1) {  // the upsampled map, materialized
+        const int64_t u = c.attrs.upsample, h = c.x[2], w = c.x[3];
+        Tensor64 up({c.x[0], c.x[1], h * u, w * u});
+        for (int64_t i = 0; i < up.numel(); ++i) {
+            const int64_t j = i % (w * u), r = i / (w * u) % (h * u), nc = i / (w * u) / (h * u);
+            up[i] = x64[(nc * h + r / u) * w + j / u];
+        }
+        x64 = up;
+    }
+    const Tensor64 expected = ref::conv2d(x64, to_f64(w), c.bias ? &b64 : nullptr, spec_of(c.attrs));
+    double worst = 0, scale = 0;
+    for (int64_t i = 0; i < expected.numel(); ++i) {
+        worst = std::max(worst, std::abs(result.at("out").data<float>()[i] - expected[i]));
+        scale = std::max(scale, std::abs(expected[i]));
+    }
+    CAPTURE(worst);
+    CAPTURE(scale);
     CHECK(all_close(result.at("out"), expected, env.atol, env.rtol));
 }
 
@@ -73,6 +97,10 @@ inline void cases(const Env& env) {
     graph::Conv2dAttrs grouped;
     grouped.groups = 2;
     grouped.pad_top = grouped.pad_left = 1;
+    graph::Conv2dAttrs pad1;  // a decoder's 3 x 3
+    pad1.pad_top = pad1.pad_bottom = pad1.pad_left = pad1.pad_right = 1;
+    graph::Conv2dAttrs up2 = pad1;  // a decoder's upsampler: over the input doubled
+    up2.upsample = 2;
     const Case all[] = {
         {"one input channel, stride 2", {3, 1, 128, 100}, {16, 1, 3, 3}, s2},
         {"many channels, stride 2, odd sizes", {2, 16, 33, 25}, {8, 16, 3, 3}, s2},
@@ -80,6 +108,13 @@ inline void cases(const Env& env) {
         {"depthwise 1-D", {2, 8, 1, 40}, {8, 1, 1, 7}, depthwise, false},
         {"grouped, padded on two sides only", {1, 6, 9, 10}, {4, 3, 3, 3}, grouped},
         {"symbolic batch", {4, 2, 8, 9}, {3, 2, 3, 3}, s2, true, true},
+        {"over the input upsampled 2x", {1, 16, 7, 9}, {8, 16, 3, 3}, up2},
+        {"a decoder's 3 x 3 into 48", {1, 32, 10, 32}, {48, 32, 3, 3}, pad1},
+        {"a decoder's 3 x 3 into 96, rows past a block", {1, 16, 5, 80}, {96, 16, 3, 3}, pad1},
+        {"a decoder's 3 x 3 into 4 (conv_out)", {1, 32, 9, 16}, {4, 32, 3, 3}, pad1},
+        {"a decoder's 1 x 1", {1, 48, 6, 32}, {16, 48, 1, 1}, {}},
+        {"a decoder's 3 x 3 from 576 channels", {1, 576, 4, 32}, {96, 576, 3, 3}, pad1, true, false, 0.05f},
+        {"a decoder's 3 x 3 over the input upsampled 2x", {1, 32, 5, 16}, {48, 32, 3, 3}, up2},
     };
     uint32_t seed = 50;
     for (const Case& c : all) run_case(env, c, seed++);
