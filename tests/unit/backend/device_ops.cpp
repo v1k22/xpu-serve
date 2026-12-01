@@ -637,6 +637,21 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("rms_norm over a map's channels (axis 1 of [N, C, H, W])") {
+        test::TensorRng rng(42);
+        test::MemoryWeights w;
+        w.add("gamma", rng.uniform(DType::F32, {144}, 2.0f));
+        const HostTensor x = rng.uniform(DType::F32, {1, 144, 33, 70}, 3.0f);
+        Graph g;
+        g.output("out", g.rms_norm_over(g.input("x", DType::F32, {1, 144, 33, 70}), g.weight(w, "gamma"), 1, 1e-6f));
+        const HostTensor out = run_out(g, w, {{"x", x}});
+        const Tensor64 gamma = to_f64(w.tensor("gamma"));
+        CHECK(dev::close("rms_norm_over", out, test::ref::rms_norm_over(to_f64(x), gamma, 1, 1e-6),
+                         dev::tolerance({1e-5, 1e-5}, {4e-3, 4e-3})));
+        CHECK_FALSE(dev::close("rms_norm_over planted", out, test::ref::rms_norm_over(to_f64(x), gamma, 2, 1e-6),
+                               dev::tolerance({1e-5, 1e-5}, {4e-3, 4e-3})));
+    }
+
     TEST_CASE("gather picks rows of a bf16 table by i32 and i64 ids") {
         test::TensorRng rng(5);
         test::MemoryWeights w;

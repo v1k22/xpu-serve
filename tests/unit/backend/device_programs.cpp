@@ -41,6 +41,9 @@ TEST_SUITE("device programs" * doctest::skip(!dev::enabled())) {
     TEST_CASE("a run asked for some outputs: just those, the state advanced all the same") {
         xs::test::session::requested_outputs(device_env());
     }
+    TEST_CASE("buffers: rows a run writes, windows a later run of another program reads; freed with the scratch") {
+        xs::test::session::buffers(device_env());
+    }
     TEST_CASE("attention after a cache: a prefix keyed once, read with each step's own keys, over two sequences") {
         xs::test::session::after_cache(device_env());
         xs::test::session::after_cache(device_env(), 128);

@@ -335,6 +335,30 @@ TEST_CASE("a graph that allows segments keeps its rows independent: what reads a
     CHECK(g.rewritten([](Graph&, const Node&, Value v) { return v; }).segmented());
 }
 
+TEST_CASE("buffers: a static shape and axis a label, the rows read inside it; no buffer in a graph of segments") {
+    const Dims shape{1, 8, 10, 4};
+    Graph g;
+    const Value at = g.input("at", DType::I32, {1});
+    const Value place = g.input("place", DType::I32, {3});
+    const Value rows = g.buffer_read("a", shape, 2, 6, at);
+    CHECK(g.type(rows).shape == Dims{1, 8, 6, 4});
+    CHECK(g.type(g.buffer_write("b", {1, 8, 20, 4}, 2, rows, place)).dtype == DType::I32);
+    CHECK_THROWS_AS(g.buffer_read("a", shape, 2, 11, at), xs::Error);                // more rows than it has
+    CHECK_THROWS_AS(g.buffer_read("a", {1, 8, kT, 4}, 2, 6, at), xs::Error);         // a symbolic dim
+    CHECK_THROWS_AS(g.buffer_write("b", {1, 4, 20, 4}, 2, rows, place), xs::Error);  // x's channels differ
+    CHECK_THROWS_AS(g.buffer_write("b", {1, 8, 20, 4}, 2, rows, at), xs::Error);     // place is [3] i32
+    g.output("rows", rows);
+    g.validate();
+    g.output("other", g.buffer_read("a", {1, 8, 12, 4}, 2, 6, at));  // the label with another shape
+    CHECK_THROWS_WITH_AS(g.validate(), doctest::Contains("buffer 'a'"), xs::Error);
+
+    Graph seg;
+    seg.allow_segments();
+    const Value zero = seg.constant(HostTensor::from_vector(DType::I32, {1}, std::vector<int32_t>{0}));
+    seg.output("rows", seg.buffer_read("a", {4, 8}, 0, 2, zero));
+    CHECK_THROWS_WITH_AS(seg.validate(), doctest::Contains("keeps no buffer"), xs::Error);
+}
+
 TEST_CASE("extracted: only what the outputs read, slots renumbered, weights retyped from a store") {
     FakeWeights w;
     w.add("embed", DType::BF16, {100, 16});

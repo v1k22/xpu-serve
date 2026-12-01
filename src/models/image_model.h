@@ -46,17 +46,20 @@ struct ImageModelSpec {
 };
 
 // One stage of a decoder (ImageModel::decoder). The first stage's input is "latents" [tokens, latent_channels] (the
-// denoiser's), each stage's output "x" [1, C, rows, columns] is the next one's input "x", and the last one's output
-// is "image" [channels, height, width], values in [-1, 1]. A stage whose program reads `window` rows, fewer than its
-// input's `rows`, runs over windows of them: a window's output rows that come from input rows at least `halo` rows
-// from both of its edges inside the input are the whole stage's (an edge of the input is no cut), so the runtime
-// takes each output row from a window where that holds (run_decoder).
+// denoiser's); a stage hands its output [1, C, rows, columns] to the next on the device, through a buffer (graph.h)
+// the next one reads `window` rows of from row "at" ([1] i32), and writes the rows of its own output it keeps there
+// at "place" ([3] i32: the first of its rows to keep, how many, the buffer's row they go to; output "written"). The
+// last stage's output is "image" [channels, window's rows, width], values in [-1, 1]. A stage whose `window` is
+// fewer than its input's `rows` runs over windows of them: a window's output rows that come from input rows at least
+// `halo` rows from both of its edges inside the input are the whole stage's (an edge of the input is no cut), so the
+// runtime takes each output row from a window where that holds (run_decoder).
 struct DecoderStage {
     graph::Graph program;
     int64_t rows = 0;    // of the stage's input
     int64_t window = 0;  // input rows a run reads: `rows` for a stage run whole
     int64_t halo = 0;
-    int64_t scale = 1;  // output rows per input row
+    int64_t scale = 1;            // output rows per input row
+    int64_t buffer_elements = 0;  // of the buffer its output goes to (0: the last stage's, the image)
 };
 
 // A prompt as the text encoder reads it.

@@ -83,10 +83,12 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
   blocks that fit whole as one program and each block that does not over even windows of rows (`DecoderStage`), and
   the runtime (`run_decoder`) takes each output row from a window it is far enough inside. The image is the whole
   decoder's: identical on cpu-ref (a test plants a halo one row short). The windows are sized to the memory the
-  device has left once the denoiser's values are freed (`Session::release_scratch`, `free_device_bytes`); each
-  boundary between stages goes through the host, about 0.35 s a GB each way on that box's PCIe link, so a stage runs
-  whole where it fits. The alternative, diffusers' tiled decoding (tiles of 256 pixels blended over 64), changes the
-  image (each tile's attention sees only the tile) and was not taken.
+  device has left once the denoiser's values are freed (`Session::release_scratch`, `free_device_bytes`). Each stage
+  hands its output to the next on the device through a buffer (graph.h's BufferWrite and BufferRead: rows of a
+  tensor the session keeps between runs, by label, in f16 at f16 precision): through the host the hand-offs took most
+  of a 2048 x 2048 decode (about 0.35 s a GB each way on that box's PCIe link, 23.5 s of decode against 9.8). The
+  alternative, diffusers' tiled decoding (tiles of 256 pixels blended over 64), changes the image (each tile's
+  attention sees only the tile) and was not taken.
 - The SYCL backend refuses an allocation past what the device holds (global_mem_size less 1/128, by device): Level
   Zero hands out more and then loses the device at the first kernel that touches the rest (UR_RESULT_ERROR_DEVICE_LOST
   for every session on it), which a 1536 x 1024 image did before the stages.
@@ -96,6 +98,8 @@ on one B60 takes 48 s (1.19 s a step, its decoder 0.7 s) and vLLM-Omni on both B
   tokens and 70 at 16384 on a B60 where FlashKernel (8 rows a sub-group) ran 12.3 and 10.4; its errors against fp64
   are FlashKernel's (it rounds q times the scale to f16 once, where FlashKernel rounds q), and the image after 40
   steps differs from FlashKernel's by 0.02 of 255 on average (PSNR 64.5 dB).
+- The VAE's norms over each pixel's channels run in place (RmsNorm over an axis, `rms_norm_over`) instead of
+  between two transposes, which took two thirds of the decoder's device time: 3.3 -> 2.1 s at 1024 x 1024.
 - More speed is left for later: the step program's activations stay f32 (its shapes are `kT`, which the backend's f16
   planning does not take), attention after the cache copies the step's keys into one buffer, and the decoder's
   convolutions go through unfolded patches and oneMKL.

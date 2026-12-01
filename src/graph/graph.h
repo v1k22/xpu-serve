@@ -57,6 +57,7 @@ enum class OpKind : uint8_t {
     Softplus,   // log(1 + exp(x))
     Clamp,      // min(max(x, lo), hi); either bound may be infinite
     RmsNorm,    // (x [..., D] [, w [D]]) -> x * (mean(x^2) + eps)^-1/2 [* w], computed in f32. No "+1" offset.
+                // Over NormAttrs::axis when it is not the last: each vector along that axis (a map's channels).
     LayerNorm,  // (x [..., D], w [D], b [D]) -> (x - mean(x)) * (var(x) + eps)^-1/2 * w + b, over the last dim, f32
     Reshape,    // same element count; target may use kT / kL
     Slice,      // python-style [begin, end) on one axis; a symbolic axis only supports "last n" (begin < 0, end = kSliceEnd)
@@ -92,7 +93,18 @@ enum class OpKind : uint8_t {
                 // vector longer than the threshold is scaled down to it, a shorter one passes
     DynamicConv, // (x [T, C], w [K, C], taps [T, G, K]) -> [T, C]; a depthwise causal conv with taps per token, see
                  // below
+    BufferWrite, // (x, place [3] i32) -> [1] i32 (nothing in it): x's rows [place[0], place[0] + place[1]) along
+                 // BufferAttrs::axis into the session's buffer from its row place[2]; see below
+    BufferRead,  // (at [1] i32) -> the buffer's BufferAttrs::rows rows along its axis from row at[0], f32; see below
 };
+
+// Buffers (BufferWrite, BufferRead): a tensor of BufferAttrs::shape that the session keeps on its device between
+// runs under BufferAttrs::label, for all of its programs (not a sequence's: no reset, truncate or snapshot touches
+// it), until Session::release_scratch (the SYCL backend keeps it in f16 at f16 precision). One run writes rows of it
+// and a later run, of any of the session's programs, reads them: a value reaches another program without a trip
+// through the host (an image decoder's stages, a window of rows a run). A new buffer holds zeros; rows a write leaves
+// out keep what they held. The rows a node names (from the run's i32 inputs) must lie inside the buffer and the
+// value. Every node of a label agrees on its shape and axis.
 
 // Conv2d (torch.nn.functional.conv2d: cross-correlation, NCHW): with x zero-padded by Conv2dAttrs::pad,
 // out[n, o, i, j] = b[o] + sum over c in o's group, u < KH, v < KW of
@@ -150,6 +162,7 @@ struct SoftcapAttrs {
 };
 struct NormAttrs {  // RmsNorm, LayerNorm
     float eps = 1e-6f;
+    int axis = -1;  // RmsNorm: the axis it normalizes over (-1: the last; 1: a [N, C, H, W] map's channels)
 };
 struct ReshapeAttrs {
     Dims shape;
@@ -192,6 +205,12 @@ struct MhcRouteAttrs {
 struct L2ClipAttrs {
     float threshold = 0.0f;
     float eps = 1e-6f;
+};
+struct BufferAttrs {  // BufferWrite and BufferRead
+    std::string label;
+    Dims shape;       // the buffer's, static
+    int axis = 0;     // the axis rows are counted along
+    int64_t rows = 0; // BufferRead: rows it reads
 };
 struct StateAttrs {  // CausalConv, DynamicConv and GatedDelta: the slot that carries the op's state across runs
     int slot = -1;
@@ -252,7 +271,7 @@ struct AttentionAttrs {
 using Attrs = std::variant<std::monostate, InputAttrs, WeightAttrs, ConstantAttrs, ScaleAttrs, SoftcapAttrs,
                            ClampAttrs, NormAttrs, ReshapeAttrs, SliceAttrs, TransposeAttrs, KvCacheAttrs,
                            RopeAttrs, StateAttrs, AttentionAttrs, TopKAttrs, AxisAttrs, MhcRouteAttrs, Conv2dAttrs,
-                           L2ClipAttrs>;
+                           L2ClipAttrs, BufferAttrs>;
 
 struct TensorType {
     DType dtype = DType::F32;
@@ -323,6 +342,8 @@ public:
     Value clamp(Value x, float lo, float hi);
     Value rms_norm(Value x, float eps);
     Value rms_norm(Value x, Value weight, float eps);
+    // RmsNorm over `axis` (not the last) of x, weight [x's dim there]: e.g. each pixel's channels of [N, C, H, W].
+    Value rms_norm_over(Value x, Value weight, int axis, float eps);
     Value l2_clip(Value x, float threshold, float eps = 1e-6f);
     Value layer_norm(Value x, Value weight, Value bias, float eps);
     Value reshape(Value x, Dims shape);
@@ -353,6 +374,10 @@ public:
     Value dynamic_conv(int slot, Value x, Value w, Value taps);
     int add_recurrent_slot(int64_t heads, int64_t key_dim, int64_t value_dim, std::string label);
     Value gated_delta(int slot, Value q, Value k, Value v, Value g, Value beta, float qk_l2norm_eps);
+    // A buffer's rows (see above): x f32 of `shape` but along `axis`, place [3] i32 (x's first row, rows, the
+    // buffer's first row); and `rows` rows from at [1] i32.
+    Value buffer_write(const std::string& label, Dims shape, int axis, Value x, Value place);
+    Value buffer_read(const std::string& label, Dims shape, int axis, int64_t rows, Value at);
     Value div(Value a, Value b);
     Value softmax(Value x);
     std::pair<Value, Value> topk(Value x, int64_t k);  // (values, indices)

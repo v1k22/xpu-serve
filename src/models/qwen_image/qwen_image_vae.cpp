@@ -50,8 +50,8 @@ public:
         return g_.rms_norm(r, w, 1e-24f / static_cast<float>(ch));
     }
     Value channel_norm(Value x, const std::string& gamma) const {
-        const Dims& s = shape(x);
-        return image(channel_norm_rows(rows(x), gamma), s[2], s[3]);
+        const int64_t ch = shape(x)[1];
+        return g_.rms_norm_over(x, g_.reshape(weight(gamma), {ch}), 1, 1e-24f / static_cast<float>(ch));
     }
 
     // QwenImage21ResidualBlock: shortcut (a 1x1 convolution when the channels change), norm, SiLU, conv, norm, SiLU,
@@ -95,12 +95,31 @@ public:
     Value dup_up(Value x, int64_t in, int64_t out, int64_t ft) const {
         const Dims& s = shape(x);
         const int64_t r = out * ft * 4 / in;
+        const auto row = [&](int64_t c, int64_t i, int64_t j) { return (c * ft * 4 + (ft - 1) * 4 + 2 * i + j) / r; };
+        const Value table = g_.reshape(x, {in, s[2] * s[3]});
+        bool by_row = true;  // the channel read depends on the output row's parity alone: whole rows move
+        for (int64_t c = 0; c < out; ++c) {
+            for (int64_t i = 0; i < 2; ++i)
+                by_row = by_row && row(c, i, 0) == row(c, i, 1);
+        }
+        if (by_row) {  // [out, 2, h, w] -> [out, h, 2, w], each column doubled: x's rows copied whole, then widened
+            std::vector<int32_t> ids;
+            for (int64_t c = 0; c < out; ++c) {
+                for (int64_t i = 0; i < 2; ++i)
+                    ids.push_back(static_cast<int32_t>(row(c, i, 0)));
+            }
+            const Value picked = g_.gather(table, g_.constant(HostTensor::from_vector(DType::I32, {out * 2}, ids)));
+            const Value rows2 = g_.transpose(g_.reshape(picked, {out, 2, s[2], s[3]}), {0, 2, 1, 3});
+            const Value ones =
+                g_.constant(HostTensor::from_vector(DType::F32, {1, 1, 1, 1, 2}, std::vector<float>(2, 1.0f)));
+            const Value wide = g_.mul(g_.reshape(rows2, {out, s[2], 2, s[3], 1}), ones);
+            return g_.reshape(wide, {1, out, 2 * s[2], 2 * s[3]});
+        }
         std::vector<int32_t> ids;
         for (int64_t c = 0; c < out; ++c) {
             for (int64_t ij = 0; ij < 4; ++ij)
-                ids.push_back(static_cast<int32_t>((c * ft * 4 + (ft - 1) * 4 + ij) / r));
+                ids.push_back(static_cast<int32_t>(row(c, ij / 2, ij % 2)));
         }
-        const Value table = g_.reshape(x, {in, s[2] * s[3]});
         const Value picked = g_.gather(table, g_.constant(HostTensor::from_vector(DType::I32, {out * 4}, ids)));
         const Value moved = g_.transpose(g_.reshape(picked, {out, 2, 2, s[2], s[3]}), {0, 3, 1, 4, 2});
         return g_.reshape(moved, {1, out, 2 * s[2], 2 * s[3]});
@@ -149,17 +168,32 @@ private:
     const WeightStore& w_;
 };
 
-// Up blocks [first, last) over `rows` rows of the first one's input (all of its columns), after the head when `head`
-// (its rows then the latent grid's).
+// The buffer up block i's input goes through (graph.h's buffers).
+std::string buffer_label(size_t i) {
+    return "decoder.up." + std::to_string(i);
+}
+
+// Up blocks [first, last) over `window` of the `rows` rows of the first one's input (all of its columns): after the
+// head when `head` (its rows the latent grid's), else read from the first's buffer from row "at"; written to the
+// next block's buffer at "place", or the image past the last.
 Graph stage_program(const VaeConfig& c, const WeightStore& w, bool head, size_t first, size_t last, int64_t rows,
-                    int64_t columns) {
+                    int64_t window, int64_t columns) {
     Graph g;
     const Decoder d(g, c, w);
     Value x = head ? d.head(g.input("latents", DType::F32, {rows * columns, c.z_dim}), rows, columns)
-                   : g.input("x", DType::F32, {1, c.up_in(first), rows, columns});
-    for (size_t i = first; i < last; ++i)
+                   : g.buffer_read(buffer_label(first), {1, c.up_in(first), rows, columns}, 2, window,
+                                   g.input("at", DType::I32, {1}));
+    int64_t scale = 1;
+    for (size_t i = first; i < last; ++i) {
         x = d.up(i, x);
-    g.output(last == c.levels() ? "image" : "x", x);
+        scale *= i + 1 < c.levels() ? 2 : 1;
+    }
+    if (last == c.levels()) {
+        g.output("image", x);
+    } else {
+        g.output("written", g.buffer_write(buffer_label(last), {1, c.up_in(last), rows * scale, columns * scale}, 2, x,
+                                           g.input("place", DType::I32, {3})));
+    }
     g.validate();
     return g;
 }
@@ -195,7 +229,7 @@ std::vector<DecoderStage> decoder_stages(const VaeConfig& c, const WeightStore& 
     std::vector<int64_t> window(levels, 0);
     for (size_t i = 0, rows = height / c.scale, columns = width / c.scale; i < levels && band_elements > 0; ++i) {
         const auto r = static_cast<int64_t>(rows), col = static_cast<int64_t>(columns);
-        const int64_t per_row = ceil_div(widest(stage_program(c, w, false, i, i + 1, r, col)), r);
+        const int64_t per_row = ceil_div(widest(stage_program(c, w, false, i, i + 1, r, r, col)), r);
         const int64_t most = std::max(4 * halo, band_elements / per_row);
         if (most < r) {
             const int64_t n = ceil_div(r, most - 2 * halo);
@@ -224,7 +258,8 @@ std::vector<DecoderStage> decoder_stages(const VaeConfig& c, const WeightStore& 
         }
         for (size_t i = first; i < last; ++i)
             s.scale *= scale(i);
-        s.program = stage_program(c, w, head, first, last, s.window, columns);
+        if (last < levels) s.buffer_elements = c.up_in(last) * rows * s.scale * columns * s.scale;
+        s.program = stage_program(c, w, head, first, last, rows, s.window, columns);
         rows *= s.scale;
         columns *= s.scale;
         first = last;

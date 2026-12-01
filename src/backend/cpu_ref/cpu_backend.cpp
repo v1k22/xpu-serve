@@ -108,7 +108,27 @@ struct FixedSlotState {  // a conv or recurrent slot
 struct SharedState {
     std::vector<KvSlotState> kv;
     std::vector<FixedSlotState> fixed;
+    std::map<std::string, HostTensor> buffers;  // graph.h's buffers, by label (f32)
 };
+
+// Rows of a [outer, rows, inner] view: `count` from `from` of x to `to` of y.
+void copy_axis_rows(const HostTensor& x, int64_t from, HostTensor& y, int64_t to, int64_t count, size_t axis) {
+    const Dims& xs = x.shape();
+    const Dims& ys = y.shape();
+    int64_t outer = 1, inner = 1;
+    for (size_t d = 0; d < axis; ++d)
+        outer *= xs[d];
+    for (size_t d = axis + 1; d < xs.size(); ++d)
+        inner *= xs[d];
+    XS_CHECK(from >= 0 && to >= 0 && count >= 0 && from + count <= xs[axis] && to + count <= ys[axis],
+             "cpu-ref: buffer rows [", from, ", ", from + count, ") into [", to, ", ", to + count, ") of ",
+             dims_to_string(xs), " and ", dims_to_string(ys));
+    const float* src = x.data<float>();
+    float* dst = y.data<float>();
+    for (int64_t o = 0; o < outer; ++o) {
+        std::copy_n(src + (o * xs[axis] + from) * inner, count * inner, dst + (o * ys[axis] + to) * inner);
+    }
+}
 
 // One program (graph) of a session: its leaves, and which shared slots its slots are.
 class CpuProgram {
@@ -429,7 +449,31 @@ class CpuProgram {
             return values[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
         };
         const auto f32 = [&](size_t k) { return as_f32(in(k)); };
+        const auto buffer = [&](const graph::BufferAttrs& b) -> HostTensor& {
+            auto [it, fresh] = shared_.buffers.try_emplace(b.label);
+            if (fresh) {
+                it->second = HostTensor(DType::F32, b.shape);
+                std::fill_n(it->second.data<float>(), it->second.numel(), 0.0f);
+            }
+            XS_CHECK(it->second.shape() == b.shape, "cpu-ref: buffer '", b.label, "' is ",
+                     dims_to_string(it->second.shape()), ", node ", i, " takes it as ", dims_to_string(b.shape));
+            return it->second;
+        };
         switch (n.kind) {
+            case OpKind::BufferWrite: {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                const int32_t* p = in(1).data<int32_t>();
+                copy_axis_rows(f32(0), p[0], buffer(b), p[2], p[1], static_cast<size_t>(b.axis));
+                return {HostTensor::from_vector(DType::I32, {1}, std::vector<int32_t>{0})};
+            }
+            case OpKind::BufferRead: {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                Dims shape = b.shape;
+                shape[static_cast<size_t>(b.axis)] = b.rows;
+                HostTensor out(DType::F32, shape);
+                copy_axis_rows(buffer(b), in(0).data<int32_t>()[0], out, 0, b.rows, static_cast<size_t>(b.axis));
+                return {out};
+            }
             case OpKind::Input:
                 return {normalize_dtype(inputs.at(std::get<graph::InputAttrs>(n.attrs).name))};
             case OpKind::Weight:
@@ -468,10 +512,10 @@ class CpuProgram {
                 return {cpu_ref::l2_clip(f32(0), a.threshold, a.eps)};
             }
             case OpKind::RmsNorm: {
-                const float eps = std::get<graph::NormAttrs>(n.attrs).eps;
-                if (n.inputs.size() == 1) return {cpu_ref::rms_norm(f32(0), nullptr, eps)};
+                const auto& a = std::get<graph::NormAttrs>(n.attrs);
+                if (n.inputs.size() == 1) return {cpu_ref::rms_norm(f32(0), nullptr, a.eps, a.axis)};
                 const HostTensor weight = f32(1);
-                return {cpu_ref::rms_norm(f32(0), &weight, eps)};
+                return {cpu_ref::rms_norm(f32(0), &weight, a.eps, a.axis)};
             }
             case OpKind::Reshape:
                 return {cpu_ref::reshape(in(0), resolve(std::get<graph::ReshapeAttrs>(n.attrs).shape, step))};
@@ -685,6 +729,7 @@ class CpuSession final : public Session {
         at(program).copy_prefix(stored_[static_cast<size_t>(from)], tokens);
     }
     int64_t current_sequence() const override { return current_; }
+    void release_scratch() override { shared_.buffers.clear(); }
     // A step over several sequences runs their segments one after another: the definition of such a step.
     void run_segments(size_t program, std::span<const Segment> segments, const TensorMap& inputs, TensorMap& outputs,
                       std::span<const std::string> only) override {

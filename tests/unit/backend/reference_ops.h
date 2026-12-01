@@ -93,6 +93,24 @@ inline Tensor64 rms_norm(const Tensor64& x, const Tensor64* weight, double eps) 
     return out;
 }
 
+// rms_norm over `axis`: each vector along it (a map's channels at each pixel for [N, C, H, W] and axis 1).
+inline Tensor64 rms_norm_over(const Tensor64& x, const Tensor64& weight, size_t axis, double eps) {
+    const int64_t d = x.shape[axis];
+    int64_t inner = 1;
+    for (size_t k = axis + 1; k < x.shape.size(); ++k)
+        inner *= x.shape[k];
+    Tensor64 out(x.shape);
+    for (int64_t v = 0; v < x.numel() / d; ++v) {
+        const int64_t base = v / inner * d * inner + v % inner;
+        double ms = 0;
+        for (int64_t i = 0; i < d; ++i)
+            ms += x[base + i * inner] * x[base + i * inner] / static_cast<double>(d);
+        for (int64_t i = 0; i < d; ++i)
+            out[base + i * inner] = x[base + i * inner] / std::sqrt(ms + eps) * weight[i];
+    }
+    return out;
+}
+
 inline Tensor64 gather(const Tensor64& table, const std::vector<int64_t>& ids) {
     const int64_t width = table.shape[1];
     Tensor64 out({static_cast<int64_t>(ids.size()), width});

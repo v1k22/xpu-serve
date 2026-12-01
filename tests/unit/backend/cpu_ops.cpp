@@ -140,6 +140,23 @@ TEST_SUITE("cpu-ref ops") {
         }
     }
 
+    TEST_CASE("rms_norm over a map's channels (axis 1 of [N, C, H, W]); refused over the last axis or a missing one") {
+        test::TensorRng rng(41);
+        test::MemoryWeights w;
+        w.add("gamma", rng.uniform(DType::F32, {48}, 2.0f));
+        const HostTensor x = rng.uniform(DType::F32, {2, 48, 5, 7}, 4.0f);
+        Graph g;
+        g.output("out", g.rms_norm_over(g.input("x", DType::F32, {2, 48, 5, 7}), g.weight(w, "gamma"), 1, 1e-6f));
+        const HostTensor out = run_single_output(g, w, {{"x", x}});
+        const Tensor64 gamma = to_f64(w.tensor("gamma"));
+        CHECK(test::all_close(out, test::ref::rms_norm_over(to_f64(x), gamma, 1, 1e-6), kAtol, kRtol));
+        CHECK_FALSE(test::all_close(out, test::ref::rms_norm_over(to_f64(x), gamma, 2, 1e-6), kAtol, kRtol));
+        Graph bad;
+        const Value in = bad.input("x", DType::F32, {2, 48, 5, 7});
+        CHECK_THROWS_AS(bad.rms_norm_over(in, bad.weight(w, "gamma"), 3, 1e-6f), xs::Error);
+        CHECK_THROWS_AS(bad.rms_norm_over(in, bad.weight(w, "gamma"), 2, 1e-6f), xs::Error);
+    }
+
     TEST_CASE("gather picks table rows by i32 and i64 ids") {
         test::TensorRng rng(5);
         test::MemoryWeights w;

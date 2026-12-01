@@ -75,42 +75,44 @@ ImageRequest resolve_image_request(const ImageModelSpec& spec, ImageRequest r) {
 
 HostTensor run_decoder(Session& session, std::span<const DecoderStage> stages, const HostTensor& latents) {
     XS_CHECK(!stages.empty(), "image: a decoder without stages");
-    HostTensor x = latents;
+    const auto ints = [](std::vector<int32_t> v) {
+        const auto n = static_cast<int64_t>(v.size());
+        return HostTensor::from_vector(DType::I32, {n}, std::move(v));
+    };
+    HostTensor image;
     for (size_t k = 0; k < stages.size(); ++k) {
         const DecoderStage& s = stages[k];
-        const std::string out_name = k + 1 == stages.size() ? "image" : "x";
-        TensorMap inputs, outputs;
-        if (k == 0 || s.window >= s.rows) {
-            inputs[k == 0 ? "latents" : "x"] = std::move(x);
-            session.run(k, inputs, outputs, {});
-            x = std::move(outputs.at(out_name));
-            continue;
-        }
-        const int64_t rows = s.rows, window = s.window, own = window - 2 * s.halo;
-        XS_CHECK(own > 0 && x.rank() >= 2 && x.dim(x.rank() - 2) == rows, "image: decoder stage ", k, " of ", window,
-                 " rows (", s.halo, " past each cut) over ", dims_to_string(x.shape()));
-        HostTensor y;
-        Dims band = x.shape();
-        band[band.size() - 2] = window;
-        for (int64_t r0 = 0; r0 < rows; r0 += own) {
+        const bool last = k + 1 == stages.size();
+        const int64_t rows = s.rows, window = s.window, own = window < rows ? window - 2 * s.halo : rows;
+        XS_CHECK(own > 0 && window <= rows && (k > 0 || window == rows), "image: decoder stage ", k, " of ", window,
+                 " of ", rows, " rows (", s.halo, " past each cut)");
+        for (int64_t r0 = 0; r0 < rows; r0 += own) {  // each window's rows [r0, r1) from one starting at `start`
             const int64_t r1 = std::min(rows, r0 + own);
             const int64_t start = std::clamp(r0 - s.halo, int64_t{0}, rows - window);
-            HostTensor in(x.dtype(), band);
-            copy_rows(x, start, in, 0, window);
-            inputs["x"] = std::move(in);
-            outputs.clear();
+            TensorMap inputs, outputs;
+            if (k == 0) {
+                inputs["latents"] = latents;
+            } else {
+                inputs["at"] = ints({static_cast<int32_t>(start)});
+            }
+            if (!last) {
+                inputs["place"] = ints({static_cast<int32_t>((r0 - start) * s.scale),
+                                        static_cast<int32_t>((r1 - r0) * s.scale), static_cast<int32_t>(r0 * s.scale)});
+                const std::string written[] = {"written"};
+                session.run(k, inputs, outputs, written);
+                continue;
+            }
             session.run(k, inputs, outputs, {});
-            const HostTensor& out = outputs.at(out_name);
+            const HostTensor& out = outputs.at("image");
             if (r0 == 0) {
                 Dims shape = out.shape();
                 shape[shape.size() - 2] = rows * s.scale;
-                y = HostTensor(out.dtype(), shape);
+                image = HostTensor(out.dtype(), shape);
             }
-            copy_rows(out, (r0 - start) * s.scale, y, r0 * s.scale, (r1 - r0) * s.scale);
+            copy_rows(out, (r0 - start) * s.scale, image, r0 * s.scale, (r1 - r0) * s.scale);
         }
-        x = std::move(y);
     }
-    return x;
+    return image;
 }
 
 HostTensor seeded_noise(const Dims& shape, uint64_t seed) {
@@ -188,16 +190,26 @@ ImageRunner::Decoder& ImageRunner::decoder(int64_t width, int64_t height, double
     while (!decoders_.empty() && decoders_.size() >= std::max<size_t>(options_.decoders, 1))
         decoders_.pop_back();
     const auto start = std::chrono::steady_clock::now();
-    int64_t band = options_.decoder_band_elements;
-    if (band < 0) {
-        // What the device has left once the denoiser's values are gone, less the decoder's weights and its
-        // convolutions' scratch (1 GiB), over what a window takes a value of its widest: about 5 values of that size
-        // at f32 (its plan reuses memory of values done with, not all of it).
-        const int64_t free = denoiser_->free_device_bytes();
-        band = free < 0 ? 0 : std::max<int64_t>(1, (free - (int64_t{1} << 30)) / (5 * 4));
-    }
     Decoder d;
-    d.stages = model_->decoder(width, height, band);
+    if (options_.decoder_band_elements >= 0) {
+        d.stages = model_->decoder(width, height, options_.decoder_band_elements);
+    } else {
+        // What the device has left once the denoiser's values are gone, less the decoder's weights and scratch (its
+        // convolutions' patches, its mid block's attention scores over every pixel: 1.5 GiB) and the buffers its
+        // stages hand their outputs over in (f16 at f16 precision), over what a window takes a value of its widest:
+        // about 5 values of that size at f32 (its plan reuses memory of values done with, not all of it). The
+        // buffers depend on the windows: twice is enough to settle.
+        const int64_t free = denoiser_->free_device_bytes();
+        const int64_t element = options_.session.precision == DType::F16 ? 2 : 4;
+        int64_t buffers = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            const int64_t band = free < 0 ? 0 : std::max<int64_t>(1, (free - (int64_t{3} << 29) - buffers) / (5 * 4));
+            d.stages = model_->decoder(width, height, band);
+            buffers = 0;
+            for (const DecoderStage& s : d.stages)
+                buffers += s.buffer_elements * element;
+        }
+    }
     std::vector<const graph::Graph*> programs;
     std::string windows;
     for (const DecoderStage& s : d.stages) {

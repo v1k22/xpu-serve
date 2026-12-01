@@ -68,6 +68,8 @@ std::string_view op_name(OpKind kind) {
         case OpKind::StreamMix: return "StreamMix";
         case OpKind::L2Clip: return "L2Clip";
         case OpKind::DynamicConv: return "DynamicConv";
+        case OpKind::BufferWrite: return "BufferWrite";
+        case OpKind::BufferRead: return "BufferRead";
     }
     return "?";
 }
@@ -422,6 +424,53 @@ Value Graph::rms_norm(Value x, Value weight, float eps) {
     XS_CHECK(!xs.empty() && ws.size() == 1 && ws[0] == xs.back(), "rms_norm weight ", shape_to_string(ws),
              " does not match the last dim of ", shape_to_string(xs), " (", where(weight), ")");
     return add_node(OpKind::RmsNorm, {x, weight}, NormAttrs{eps}, {TensorType{DType::F32, xs}}, "rms_norm");
+}
+
+Value Graph::rms_norm_over(Value x, Value weight, int axis, float eps) {
+    const Dims& xs = type(x).shape;
+    const Dims& ws = type(weight).shape;
+    const auto rank = static_cast<int>(xs.size());
+    XS_CHECK(axis >= 0 && axis + 1 < rank && ws.size() == 1 && ws[0] == xs[static_cast<size_t>(axis)] &&
+                 xs[static_cast<size_t>(axis)] > 0,
+             "rms_norm over axis ", axis, " of ", shape_to_string(xs), " with a weight ", shape_to_string(ws),
+             ": an axis before the last, of a static size the weight's (", where(weight), ")");
+    return add_node(OpKind::RmsNorm, {x, weight}, NormAttrs{eps, axis}, {TensorType{DType::F32, xs}}, "rms_norm");
+}
+
+namespace {
+
+void check_buffer(const std::string& label, const Dims& shape, int axis) {
+    XS_CHECK(!label.empty() && !shape.empty() && axis >= 0 && static_cast<size_t>(axis) < shape.size() &&
+                 std::all_of(shape.begin(), shape.end(), [](int64_t d) { return d > 0; }),
+             "buffer '", label, "' of ", shape_to_string(shape), " along axis ", axis,
+             ": a label, a static shape and one of its axes");
+}
+
+}  // namespace
+
+Value Graph::buffer_write(const std::string& label, Dims shape, int axis, Value x, Value place) {
+    check_buffer(label, shape, axis);
+    const TensorType& t = type(x);
+    Dims expect = shape;
+    expect[static_cast<size_t>(axis)] = t.shape.size() == shape.size() ? t.shape[static_cast<size_t>(axis)] : -3;
+    XS_CHECK(t.dtype == DType::F32 && t.shape == expect && expect[static_cast<size_t>(axis)] > 0 &&
+                 type(place).dtype == DType::I32 && type(place).shape == Dims{3},
+             "buffer_write '", label, "' of ", shape_to_string(shape), ": x f32 of that shape but along axis ", axis,
+             " (", shape_to_string(t.shape), ") and place [3] i32 (", where(place), ")");
+    return add_node(OpKind::BufferWrite, {x, place}, BufferAttrs{label, std::move(shape), axis, 0},
+                    {TensorType{DType::I32, {1}}}, "buffer_write");
+}
+
+Value Graph::buffer_read(const std::string& label, Dims shape, int axis, int64_t rows, Value at) {
+    check_buffer(label, shape, axis);
+    XS_CHECK(rows > 0 && rows <= shape[static_cast<size_t>(axis)] && type(at).dtype == DType::I32 &&
+                 type(at).shape == Dims{1},
+             "buffer_read '", label, "' of ", shape_to_string(shape), ": 1 to ", shape[static_cast<size_t>(axis)],
+             " rows (", rows, ") from at [1] i32 (", where(at), ")");
+    Dims out = shape;
+    out[static_cast<size_t>(axis)] = rows;
+    return add_node(OpKind::BufferRead, {at}, BufferAttrs{label, std::move(shape), axis, rows},
+                    {TensorType{DType::F32, out}}, "buffer_read");
 }
 
 Value Graph::l2_clip(Value x, float threshold, float eps) {
@@ -900,6 +949,15 @@ void Graph::validate() const {
         }
         if (n.kind == OpKind::GatedDelta) ++recurrents[static_cast<size_t>(std::get<StateAttrs>(n.attrs).slot)];
     }
+    std::map<std::string, const BufferAttrs*> buffers;  // a label's shape and axis, as its first node names them
+    for (const Node& n : nodes_) {
+        if (n.kind != OpKind::BufferWrite && n.kind != OpKind::BufferRead) continue;
+        const auto& b = std::get<BufferAttrs>(n.attrs);
+        const auto [it, fresh] = buffers.emplace(b.label, &b);
+        XS_CHECK(fresh || (it->second->shape == b.shape && it->second->axis == b.axis), "buffer '", b.label,
+                 "' is ", shape_to_string(it->second->shape), " along axis ", it->second->axis, " and ",
+                 shape_to_string(b.shape), " along axis ", b.axis);
+    }
     for (size_t s = 0; s < appended.size(); ++s) {
         XS_CHECK(appended[s] == 1, "kv slot ", s, " (", kv_slots_[s].label, ") is used ", appended[s],
                  " times; expected exactly once per graph");
@@ -946,6 +1004,10 @@ void Graph::validate_segments() const {
         const auto axis = [&]() { return n.kind == OpKind::Slice ? std::get<SliceAttrs>(n.attrs).axis
                                                                  : std::get<AxisAttrs>(n.attrs).axis; };
         switch (n.kind) {
+            case OpKind::BufferWrite:
+            case OpKind::BufferRead:
+                refuse(i, "keeps no buffer: a buffer is the session's, not a sequence's");
+                break;
             case OpKind::PrevRow:
             case OpKind::KvRead:
                 refuse(i, "has no ", op_name(n.kind), ": it reads across the step's rows");
@@ -954,9 +1016,15 @@ void Graph::validate_segments() const {
             case OpKind::ReduceSum:
                 if (axis() == 0 && has_tokens(in(0))) refuse(i, "does not ", op_name(n.kind), " along the token axis");
                 break;
+            case OpKind::RmsNorm: {
+                const int a = std::get<NormAttrs>(n.attrs).axis;
+                if ((a >= 0 ? in(0)[static_cast<size_t>(a)] : in(0).back()) == kT) {
+                    refuse(i, "does not reduce over the token axis");
+                }
+                break;
+            }
             case OpKind::Softmax:
             case OpKind::TopK:
-            case OpKind::RmsNorm:
             case OpKind::LayerNorm:
             case OpKind::L2Clip:
             case OpKind::MhcRoute:
@@ -1007,8 +1075,12 @@ std::string attrs_to_string(const Attrs& a) {
                 os << "cap=" << v.cap;
             } else if constexpr (std::is_same_v<T, ClampAttrs>) {
                 os << "lo=" << v.lo << " hi=" << v.hi;
+            } else if constexpr (std::is_same_v<T, BufferAttrs>) {
+                os << "label=" << v.label << " shape=" << shape_to_string(v.shape) << " axis=" << v.axis;
+                if (v.rows > 0) os << " rows=" << v.rows;
             } else if constexpr (std::is_same_v<T, NormAttrs>) {
                 os << "eps=" << v.eps;
+                if (v.axis >= 0) os << " axis=" << v.axis;
             } else if constexpr (std::is_same_v<T, ReshapeAttrs>) {
                 os << "shape=" << shape_to_string(v.shape);
             } else if constexpr (std::is_same_v<T, SliceAttrs>) {

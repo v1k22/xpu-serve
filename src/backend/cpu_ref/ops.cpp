@@ -257,24 +257,30 @@ HostTensor clamp(const HostTensor& x, float lo, float hi) {
     return map_unary(x, [lo, hi](float v) { return std::min(std::max(v, lo), hi); });
 }
 
-HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps) {
+HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps, int axis) {
     check_f32(x, "rms_norm x");
-    const int64_t width = x.shape().back();
+    const size_t a = axis < 0 ? x.rank() - 1 : static_cast<size_t>(axis);
+    XS_CHECK(a < x.rank(), "rms_norm over axis ", axis, " of ", dims_to_string(x.shape()));
+    const int64_t width = x.dim(a);
+    int64_t inner = 1;
+    for (size_t d = a + 1; d < x.rank(); ++d)
+        inner *= x.dim(d);
     if (weight != nullptr) {
         check_f32(*weight, "rms_norm weight");
         XS_CHECK(weight->numel() == width, "rms_norm weight has ", weight->numel(), " elements for rows of ", width);
     }
     HostTensor out(DType::F32, x.shape());
-    for (int64_t row = 0; row < x.numel() / width; ++row) {
-        const float* in = x.data<float>() + row * width;
-        float* o = out.data<float>() + row * width;
+    for (int64_t row = 0; row < x.numel() / width; ++row) {  // (outer, inner) pairs: a vector of `width` at `inner`
+        const int64_t base = row / inner * width * inner + row % inner;
+        const float* in = x.data<float>() + base;
+        float* o = out.data<float>() + base;
         double sum_sq = 0;
         for (int64_t i = 0; i < width; ++i)
-            sum_sq += static_cast<double>(in[i]) * in[i];
+            sum_sq += static_cast<double>(in[i * inner]) * in[i * inner];
         const double inv_rms = 1.0 / std::sqrt(sum_sq / static_cast<double>(width) + eps);
         for (int64_t i = 0; i < width; ++i) {
             const double w = weight != nullptr ? weight->data<float>()[i] : 1.0;
-            o[i] = static_cast<float>(in[i] * inv_rms * w);
+            o[i * inner] = static_cast<float>(in[i * inner] * inv_rms * w);
         }
     }
     return out;

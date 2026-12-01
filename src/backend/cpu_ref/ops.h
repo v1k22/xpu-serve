@@ -27,7 +27,8 @@ HostTensor silu(const HostTensor& x);
 HostTensor softplus(const HostTensor& x);
 HostTensor clamp(const HostTensor& x, float lo, float hi);
 // `weight` may be null (no scaling).
-HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps);
+// Over `axis` (-1: the last): each vector along it.
+HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps, int axis = -1);
 HostTensor l2_clip(const HostTensor& x, float threshold, float eps);
 // Any dtype; `shape` is concrete.
 HostTensor reshape(const HostTensor& x, const Dims& shape);

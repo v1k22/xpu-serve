@@ -84,6 +84,19 @@ void expert_matmul(sycl::queue& q, const float* x, bool per_slot, const W* w, co
 template <typename Y>
 void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias, Y* y, int64_t rows, int64_t width,
               float eps);
+// graph.h's buffers: rows along an axis between a buffer [outer, dim, inner] (B float or half) and a value
+// [outer, n, inner] f32, the rows from device i32s. read: out = the buffer's n rows from at[0]; write: x's rows
+// [place[0], place[0] + place[1]) to the buffer's rows from place[2]. Rows past either end are left alone (read: 0).
+template <typename B>
+void buffer_read_rows(sycl::queue& q, const B* buf, float* out, int64_t outer, int64_t dim, int64_t n, int64_t inner,
+                      const int32_t* at);
+template <typename B>
+void buffer_write_rows(sycl::queue& q, const float* x, B* buf, int64_t outer, int64_t n, int64_t dim, int64_t inner,
+                       const int32_t* place);
+// x [outer, width, inner]: each vector along `width` (at stride inner) / rms [* w] (a map's channels at each pixel).
+template <typename Y>
+void rms_norm_strided(sycl::queue& q, const float* x, const float* w, Y* y, int64_t outer, int64_t width,
+                      int64_t inner, float eps);
 // Rows of `width`: (x - mean) / sqrt(var + eps) * w + b; with `shift` (a row, or null), of x + shift.
 template <typename Y>
 void layer_norm(sycl::queue& q, const float* x, const float* shift, const float* w, const float* b, Y* y, int64_t rows,

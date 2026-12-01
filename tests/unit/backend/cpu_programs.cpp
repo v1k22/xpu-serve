@@ -36,6 +36,9 @@ TEST_SUITE("cpu-ref programs") {
     TEST_CASE("a run asked for some outputs: just those, the state advanced all the same") {
         xs::test::session::requested_outputs(cpu_env());
     }
+    TEST_CASE("buffers: rows a run writes, windows a later run of another program reads; freed with the scratch") {
+        xs::test::session::buffers(cpu_env());
+    }
     TEST_CASE("attention after a cache: a prefix keyed once, read with each step's own keys, over two sequences") {
         xs::test::session::after_cache(cpu_env());
         xs::test::session::after_cache(cpu_env(), 128);

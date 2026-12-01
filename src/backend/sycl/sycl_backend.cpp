@@ -401,6 +401,31 @@ public:
         arena = DeviceBuffer();
         scratch_ = DeviceBuffer();
         kv_scratch.release();
+        buffers.clear();
+    }
+
+    // graph.h's buffer `b` stored as `dtype` (zeros when new).
+    struct SharedBuffer {
+        DeviceBuffer mem;
+        DType dtype = DType::F32;
+        Dims shape;
+        int axis = 0;
+    };
+    SharedBuffer& buffer(const graph::BufferAttrs& b, DType dtype) {
+        auto [it, fresh] = buffers.try_emplace(b.label);
+        SharedBuffer& s = it->second;
+        if (fresh) {
+            s.dtype = dtype;
+            s.shape = b.shape;
+            s.axis = b.axis;
+            const size_t bytes = static_cast<size_t>(numel(b.shape)) * dtype_size(dtype);
+            s.mem = DeviceBuffer(q, bytes);
+            q.memset(s.mem.get(), 0, bytes);
+        }
+        XS_CHECK(s.shape == b.shape && s.axis == b.axis && s.dtype == dtype, "sycl: buffer '", b.label, "' is ",
+                 dims_to_string(s.shape), " along axis ", s.axis, " in ", dtype_name(s.dtype), "; a node takes it as ",
+                 dims_to_string(b.shape), " along axis ", b.axis, " in ", dtype_name(dtype));
+        return s;
     }
 
     void reset() {
@@ -441,6 +466,7 @@ public:
     std::map<BlockFormat, const uint32_t*> block_grids;                // codebook tables, uploaded once each
     DeviceBuffer arena;
     GrowingScratch kv_scratch{q};  // a quantized KV cache decoded for the matrix attention paths
+    std::map<std::string, SharedBuffer> buffers;  // graph.h's buffers, by label (release_scratch frees them)
 
 private:
     DeviceBuffer scratch_;
@@ -898,7 +924,7 @@ public:
         for (size_t i = 0; i < nodes.size(); ++i) {
             const OpKind kind = nodes[i].kind;
             if (kind == OpKind::KvCache || kind == OpKind::CausalConv || kind == OpKind::DynamicConv ||
-                kind == OpKind::GatedDelta) {
+                kind == OpKind::GatedDelta || kind == OpKind::BufferWrite) {
                 need(i);
             }
         }
@@ -1414,6 +1440,9 @@ private:
                 case OpKind::TopK:
                     dtype_[i][1] = DType::I32;
                     break;
+                case OpKind::BufferWrite:  // its output holds nothing: a value for the node
+                    dtype_[i][0] = DType::I32;
+                    break;
                 case OpKind::Gather:
                     if (dt(n.inputs[0]) == DType::I32) dtype_[i][0] = DType::I32;
                     break;
@@ -1445,6 +1474,13 @@ private:
                 case OpKind::Input:
                 case OpKind::Weight:
                 case OpKind::Constant:
+                    break;
+                case OpKind::BufferWrite:
+                    need(0, is_f32(0), "f32");
+                    need(1, dt(n.inputs[1]) == DType::I32, "i32");
+                    break;
+                case OpKind::BufferRead:
+                    need(0, dt(n.inputs[0]) == DType::I32, "i32");
                     break;
                 case OpKind::Reshape:
                 case OpKind::Slice:
@@ -1625,7 +1661,8 @@ private:
                 const auto u = static_cast<size_t>(x.node);
                 const Dims& os = graph_.type(other).shape;
                 if (readers[u] != 1 || fused_[u] != Fused::No || graph_.type(x).shape != out ||
-                    nodes[u].kind != OpKind::RmsNorm || os.size() != 1 || out.empty() || os[0] != out.back())
+                    nodes[u].kind != OpKind::RmsNorm || std::get<graph::NormAttrs>(nodes[u].attrs).axis >= 0 ||
+                    os.size() != 1 || out.empty() || os[0] != out.back())
                     continue;
                 fused_[u] = Fused::Skip;
                 norm_bias_[i] = static_cast<int32_t>(u);
@@ -3302,11 +3339,22 @@ private:
                 return;
             }
             case OpKind::RmsNorm: {
-                const int64_t width = out_shape.back();
+                const auto& a = std::get<graph::NormAttrs>(n.attrs);
                 const float* w = n.inputs.size() == 2 ? in_f32(1) : nullptr;
+                if (a.axis >= 0 && static_cast<size_t>(a.axis) + 1 < out_shape.size()) {  // each vector along it
+                    const int64_t width = out_shape[static_cast<size_t>(a.axis)];
+                    int64_t inner = 1;
+                    for (size_t d = static_cast<size_t>(a.axis) + 1; d < out_shape.size(); ++d)
+                        inner *= out_shape[d];
+                    with_out([&](auto* y) {
+                        sycl_be::rms_norm_strided(q_, in_f32(0), w, y, out_n / (width * inner), width, inner, a.eps);
+                    });
+                    return;
+                }
+                const int64_t width = out_shape.back();
                 with_out([&](auto* y) {
                     sycl_be::rms_norm(q_, in_f32(0), w, static_cast<const float*>(nullptr), y, out_n / width, width,
-                                      std::get<graph::NormAttrs>(n.attrs).eps);
+                                      a.eps);
                 });
                 return;
             }
@@ -3659,6 +3707,33 @@ private:
                     f.kernel = in_shape(1)[1];
                     keep_inputs(f, {{in_f32(0), x[1]}}, x[0]);
                 }
+                return;
+            }
+            case OpKind::BufferWrite:
+            case OpKind::BufferRead: {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                SyclShared::SharedBuffer& buf = shared_.buffer(b, precision_);
+                const auto ax = static_cast<size_t>(b.axis);
+                int64_t outer = 1, inner = 1;
+                for (size_t d = 0; d < ax; ++d)
+                    outer *= b.shape[d];
+                for (size_t d = ax + 1; d < b.shape.size(); ++d)
+                    inner *= b.shape[d];
+                const auto* index = reinterpret_cast<const int32_t*>(in_ptr(n.kind == OpKind::BufferWrite ? 1 : 0));
+                const auto go = [&](auto* mem) {
+                    if (n.kind == OpKind::BufferWrite) {
+                        sycl_be::buffer_write_rows(q_, in_f32(0), mem, outer, in_shape(0)[ax], b.shape[ax], inner,
+                                                   index);
+                    } else {
+                        sycl_be::buffer_read_rows(q_, mem, out, outer, b.shape[ax], b.rows, inner, index);
+                    }
+                };
+                if (buf.dtype == DType::F16) {
+                    go(reinterpret_cast<half*>(buf.mem.get()));
+                } else {
+                    go(reinterpret_cast<float*>(buf.mem.get()));
+                }
+                if (n.kind == OpKind::BufferWrite) q_.memset(out_raw, 0, sizeof(int32_t));
                 return;
             }
             case OpKind::DynamicConv: {

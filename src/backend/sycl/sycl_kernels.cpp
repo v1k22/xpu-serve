@@ -1759,6 +1759,60 @@ void layer_norm(sycl::queue& q, const float* x, const float* shift, const float*
     });
 }
 
+template <typename B>
+void buffer_read_rows(sycl::queue& q, const B* buf, float* out, int64_t outer, int64_t dim, int64_t n, int64_t inner,
+                      const int32_t* at) {
+    syclex::parallel_for(q, sycl::range<1>(static_cast<size_t>(outer * n * inner)), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t e = i % inner, r = i / inner % n, o = i / inner / n;
+        const int64_t row = at[0] + r;
+        out[i] = row >= 0 && row < dim ? static_cast<float>(buf[(o * dim + row) * inner + e]) : 0.0f;
+    });
+}
+
+template <typename B>
+void buffer_write_rows(sycl::queue& q, const float* x, B* buf, int64_t outer, int64_t n, int64_t dim, int64_t inner,
+                       const int32_t* place) {
+    syclex::parallel_for(q, sycl::range<1>(static_cast<size_t>(outer * n * inner)), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t e = i % inner, r = i / inner % n, o = i / inner / n;
+        const int64_t row = place[2] + r - place[0];
+        if (r >= place[0] && r < place[0] + place[1] && row >= 0 && row < dim) {
+            buf[(o * dim + row) * inner + e] = static_cast<B>(x[i]);
+        }
+    });
+}
+
+template void buffer_read_rows<float>(sycl::queue&, const float*, float*, int64_t, int64_t, int64_t, int64_t,
+                                      const int32_t*);
+template void buffer_read_rows<half>(sycl::queue&, const half*, float*, int64_t, int64_t, int64_t, int64_t,
+                                     const int32_t*);
+template void buffer_write_rows<float>(sycl::queue&, const float*, float*, int64_t, int64_t, int64_t, int64_t,
+                                       const int32_t*);
+template void buffer_write_rows<half>(sycl::queue&, const float*, half*, int64_t, int64_t, int64_t, int64_t,
+                                      const int32_t*);
+
+template <typename Y>
+void rms_norm_strided(sycl::queue& q, const float* x, const float* w, Y* y, int64_t outer, int64_t width,
+                      int64_t inner, float eps) {
+    // A work-item a vector, consecutive ones at consecutive inner positions: each step over the width reads and
+    // writes a contiguous run across the work-items.
+    syclex::parallel_for(q, sycl::range<1>(static_cast<size_t>(outer * inner)), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t base = i / inner * width * inner + i % inner;
+        const float* xv = x + base;
+        float sum = 0.0f;
+        for (int64_t c = 0; c < width; ++c) {
+            const float v = xv[c * inner];
+            sum += v * v;
+        }
+        const float inv = 1.0f / sycl::sqrt(sum / static_cast<float>(width) + eps);
+        Y* yv = y + base;
+        for (int64_t c = 0; c < width; ++c)
+            yv[c * inner] = static_cast<Y>(w != nullptr ? xv[c * inner] * inv * w[c] : xv[c * inner] * inv);
+    });
+}
+
 #define XS_INSTANTIATE_OUT(Y)                                                                                         \
     template void unary<Y>(sycl::queue&, UnaryOp, const float*, Y*, int64_t, float, float);                           \
     template void act_mul<float, Y>(sycl::queue&, UnaryOp, const float*, const float*, Y*, int64_t);                  \
@@ -1768,6 +1822,7 @@ void layer_norm(sycl::queue& q, const float* x, const float* shift, const float*
     template void binary_period<Y>(sycl::queue&, BinaryOp, const float*, const float*, Y*, int64_t, int64_t);        \
     template void binary_block<Y>(sycl::queue&, BinaryOp, const float*, const float*, Y*, int64_t, int64_t);         \
     template void rms_norm<Y>(sycl::queue&, const float*, const float*, const float*, Y*, int64_t, int64_t, float);   \
+    template void rms_norm_strided<Y>(sycl::queue&, const float*, const float*, Y*, int64_t, int64_t, int64_t, float); \
     template void layer_norm<Y>(sycl::queue&, const float*, const float*, const float*, const float*, Y*, int64_t, \
                                 int64_t, float);
 XS_INSTANTIATE_OUT(float)

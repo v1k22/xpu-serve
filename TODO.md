@@ -647,18 +647,20 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [x] Every size on one B60 at Q8_0 (up to 2528 x 1696): the decoder in stages, its up blocks over windows of rows
       sized to the memory left (the whole decoder's image), the denoiser's values freed for it; the SYCL backend
       refuses an allocation past what the device holds instead of losing the device
-- [ ] The decoder's stage boundaries stay on the device (they go through the host now: 6 s of a 1536 x 1024 decode,
-      9.7 s, against 3.3 s for 1024 x 1024 whole); f16 activations in its convolutions would halve its memory
+- [x] The decoder's stage boundaries stay on the device (graph.h's buffers) and its channel norms run in place: a
+      decode 3.3 -> 2.1 s at 1024 x 1024, 9.7 -> 3.4 s at 1536 x 1024, 29 -> 10.6 s at 2048 x 2048
+- [ ] f16 activations in the decoder's convolutions (half its memory, bigger windows); a stage's input buffer freed
+      once the stage is done
 - [ ] Serve a DiT's GGUF file by its path or `-hf unsloth/Qwen-Image-2.1-GGUF:Q8_0` (the base and the text decoder's
       file found as companions, imported into the cache once)
 - [ ] q8 / q4 packs of the release (`convert`: the denoiser's and the text encoder's matmuls; refused by name now)
 - [x] Attention over the image's tokens on the matrix engines at 65 to 70 TFLOPS (`sycl_long_attention.cpp`, five
       times FlashKernel's): a step 1.78 -> 1.17 s at 1024 x 1024 and 17.8 -> 6.3 s at 2048 x 2048 on one B60; a
       1024 x 1024 image in 50.9 s (vLLM-Omni on two B60s: 54.5 s)
-- [ ] Speed at 2048 x 2048 (282 s against vLLM-Omni's 240 on two cards): the decoder's stages on the device, the VAE's
-      convolutions without unfolding (an implicit-GEMM kernel on the matrix engines, 4 TFLOPS now), f16 activations
-      in the step program (a static step per image size, or the backend's f16 planning over `kT`), fused modulated
-      norms and gated residuals
+- [ ] Speed at 2048 x 2048 (about 264 s against vLLM-Omni's 240 on two cards): the VAE's convolutions without
+      unfolding (an implicit-GEMM kernel on the matrix engines, 4 to 27 TFLOPS now), f16 activations in the step
+      program (a static step per image size, or the backend's f16 planning over `kT`), fused modulated norms and gated
+      residuals
 - [ ] Image editing (`/v1/images/edits`): condition images through Qwen3-VL's vision tower and the VAE's encoder (up
       to 10), RGBA layers; the Turbo variants (fixed sigmas) and LoRA adapters
 - **Done when:** a client of OpenAI's images API gets Qwen-Image 2.1's images from one B60 at least as fast as

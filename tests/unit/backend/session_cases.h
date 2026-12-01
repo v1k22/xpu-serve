@@ -11,6 +11,7 @@
 #include <limits>
 #include <memory>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -401,6 +402,62 @@ inline void shared_kv_slot(const Env& env) {
     const auto wide = reader(2 * kD);
     const Graph* mismatched[] = {first.get(), wide.get()};
     CHECK_THROWS_AS(env.compile(mismatched, MemoryWeights{}, 0, 1), xs::Error);
+}
+
+// Buffers (graph.h): a writer program puts rows of its input into a buffer a part a run, a reader program takes
+// windows of them (exact at f32, f16 storage at f16 precision); release_scratch empties it; a node that takes the
+// label with another shape is refused. Planted: a window one row off.
+inline void buffers(const Env& env) {
+    const Dims shape{2, 10, 6};  // rows along axis 1
+    auto writer = std::make_unique<Graph>();
+    writer->output("written", writer->buffer_write("map", shape, 1, writer->input("x", DType::F32, {2, 4, 6}),
+                                                   writer->input("place", DType::I32, {3})));
+    auto reader = std::make_unique<Graph>();
+    reader->output("rows", reader->buffer_read("map", shape, 1, 5, reader->input("at", DType::I32, {1})));
+    auto other = std::make_unique<Graph>();
+    other->output("rows", other->buffer_read("map", {2, 12, 6}, 1, 5, other->input("at", DType::I32, {1})));
+    const Graph* programs[] = {writer.get(), reader.get(), other.get()};
+    const auto session = env.compile(programs, MemoryWeights{}, 0, 1);
+    const auto ints = [](std::vector<int32_t> v) {
+        const auto n = static_cast<int64_t>(v.size());
+        return HostTensor::from_vector(DType::I32, {n}, std::move(v));
+    };
+    const auto window = [](const Tensor64& all, int64_t at, int64_t rows) {  // rows [at, at + rows) along axis 1
+        Tensor64 w({2, rows, 6});
+        for (int64_t o = 0; o < 2; ++o) {
+            for (int64_t r = 0; r < rows; ++r) {
+                for (int64_t e = 0; e < 6; ++e)
+                    w[(o * rows + r) * 6 + e] = all[(o * 10 + at + r) * 6 + e];
+            }
+        }
+        return w;
+    };
+    Tensor64 all(shape);
+    TensorRng rng(53);
+    for (const auto& [from, count, at] : {std::tuple{1, 3, 0}, std::tuple{0, 4, 3}, std::tuple{0, 3, 7}}) {
+        const HostTensor x = rng.uniform(DType::F32, {2, 4, 6});
+        TensorMap out;
+        session->run(0, {{"x", x}, {"place", ints({from, count, at})}}, out);
+        const Tensor64 x64 = to_f64(x);
+        for (int64_t o = 0; o < 2; ++o) {
+            for (int64_t r = 0; r < count; ++r) {
+                for (int64_t e = 0; e < 6; ++e)
+                    all[(o * 10 + at + r) * 6 + e] = x64[(o * 4 + from + r) * 6 + e];
+            }
+        }
+    }
+    for (const int32_t at : {0, 3, 5}) {
+        CAPTURE(at);
+        TensorMap out;
+        session->run(1, {{"at", ints({at})}}, out);
+        CHECK(all_close(out.at("rows"), window(all, at, 5), env.atol, env.rtol));
+        if (at == 3) CHECK_FALSE(all_close(out.at("rows"), window(all, 4, 5), env.atol, env.rtol));  // planted
+    }
+    TensorMap out;
+    CHECK_THROWS_AS(session->run(2, {{"at", ints({0})}}, out), xs::Error);
+    session->release_scratch();
+    session->run(1, {{"at", ints({2})}}, out);
+    CHECK(all_close(out.at("rows"), Tensor64({2, 5, 6}), env.atol, env.rtol));  // a new buffer: zeros
 }
 
 // Attention after a cache (AttentionAttrs::after_cache): a writer keys a prefix into a slot once, a reader attends to
