@@ -2355,8 +2355,8 @@ DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60
 | Size | A flow step | Decoder | The image | vLLM-Omni 0.34, two B60s |
 |---|---|---|---|---|
 | 1024 x 1024 | 1.02 s | 0.56 s | 42.2 s | 54.5 s |
-| 1536 x 1024 | | 0.90 s | | |
-| 2048 x 2048 | 5.41 s | 2.7 s | about 219 s | 240 s |
+| 1536 x 1024 | 1.61 s | 0.90 s | about 65.4 s | 83 s |
+| 2048 x 2048 | 5.41 s | 2.7 s | 219.6 s | 240 s |
 
 Every size up to 2528 x 1696 fits the one card: the decoder's up blocks run over windows of rows sized to the memory
 left (decision 0042); at 2048 x 2048 the device peaks at 22.5 of its 23.1 GB. Against the release at f16 with the
@@ -2375,7 +2375,7 @@ the decoder are p50s of `xpu-serve bench --steps 2 --runs 2 --warmup 1`; an imag
 | 25a7a76 | long attention on the matrix engines | 1.17 s | 6.31 s | 3.3 / 9.7 / 29.4 s | 50.9 s / about 282 s |
 | d4ff48d | decoder: channel norms in place, stage hand-offs on the device | 1.18 s | 6.32 s | 2.1 / 3.4 / 10.6 s | about 49.5 s / about 263 s |
 | 81484bf | decoder: convolutions on the matrix engines, upsampling fused | 1.18 s | 6.28 s | 0.56 / 0.90 / 2.7 s | 48.2 s / 254.7 s |
-| min_tokens | the step's values in f16 between matrix-engine kernels (`Graph::min_tokens`) | 1.02 s | 5.41 s | 0.56 / 0.90 / 2.7 s | 42.2 s / about 219 s |
+| ad8ae82 | the step's values in f16 between matrix-engine kernels (`Graph::min_tokens`) | 1.02 s | 5.41 s | 0.56 / 0.90 / 2.7 s | 42.2 s / 219.6 s |
 
 References on the same cards: diffusers 0.42 in bf16 on one B60, 48 s at 1024² (1.19 s a step, its decoder 0.7 s);
 vLLM-Omni 0.34 on both B60s (tensor parallel 2, VAE tiling), 54.5 s at 1024², 83 s at 1536x1024, 240 s at 2048².
@@ -2419,7 +2419,9 @@ f16 (2e-4 to 2.6e-4 of the largest output).
 **The DiT's matmuls** at 2048² (M = 16384 tokens, f16, random data, median of 8): oneMKL 92 to 94 TFLOPS on 4096 x
 4096 and 12288 x 4096, but 56 on the MLP's down projection (N 4096, K 12288: 29.5 ms; splitting N or M does not help);
 the repo's packed GEMM (sycl_packed_gemm.cpp) runs that one at 78.7 TFLOPS (21.0 ms) and the others at 79 to 85. In
-the engine the Q8_0 weights are dequantized each call and x converted to f16 unless its producer writes f16.
+the engine the Q8_0 weights are dequantized each call (and x is f16 since ad8ae82). Tried and not kept: the down
+projection on the packed GEMM, its weight dequantized and packed each call (2.8 ms of packing): a 2048² step went 5.41
+-> 5.94 s in the engine although the kernel alone measured faster.
 
 **Hand-offs through the host** (before d4ff48d): this box's PCIe link moves 1 GiB host to device in 302 ms pinned and
 390 ms pageable, device to host in 375 and 400 to 900 ms, so a 2048² decode spent 13 of its 23.5 s moving its stages'
