@@ -509,9 +509,10 @@ inline void buffers(const Env& env) {
 
 // Attention after a cache (AttentionAttrs::after_cache): a writer keys a prefix into a slot once, a reader attends to
 // that prefix and its step's own keys, every key visible, run again and again over the same prefix (a denoising
-// loop's flow steps) and over two sequences' prefixes; with a bias over the cache's rows. Steps of `tokens` and 13 more
-// (and of 1): past 128 at head_dim 128 the SYCL backend's long kernel takes them at f16. Planted: the step's keys left
-// out, causal.
+// loop's flow steps) and over two sequences' prefixes; with a bias over the cache's rows; and causal over the step's
+// own keys (SmolVLA's action tokens: query i sees the cache and the step's keys 0 to i), with and without the bias.
+// Steps of `tokens` and 13 more (and of 1): past 128 at head_dim 128 the SYCL backend's long kernel takes them at f16.
+// Planted: the step's keys left out, causal over everything, the step's keys all visible.
 inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
     constexpr int64_t kHkv = 4, kHq = 4;
     auto writer = std::make_unique<Graph>();
@@ -522,12 +523,12 @@ inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
         writer->output("out", writer->attention(writer->input("q", DType::F32, {kT, kHq, d}), k_all, v_all,
                                                 graph::AttentionAttrs{0.125f}));
     }
-    const auto reader = [&](bool bias) {
+    const auto reader = [&](bool bias, bool causal) {
         auto g = std::make_unique<Graph>();
         const int slot = g->add_kv_slot(kHkv, d, 0, "prefix");
         const auto [k_cache, v_cache] = g->kv_read(slot);
         graph::AttentionAttrs a{0.125f};
-        a.causal = false;
+        a.causal = causal;
         a.after_cache = true;
         const Value cache_bias = bias ? g->input("bias", DType::F32, {graph::kL}) : Value{};
         g->output("out", g->attention_after_cache(g->input("q", DType::F32, {kT, kHq, d}), k_cache, v_cache,
@@ -535,8 +536,9 @@ inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
                                                   g->input("v", DType::F32, {kT, kHkv, d}), cache_bias, a));
         return g;
     };
-    const auto plain = reader(false), biased = reader(true);
-    const Graph* programs[] = {writer.get(), plain.get(), biased.get()};
+    const auto plain = reader(false, false), biased = reader(true, false);
+    const auto causal_plain = reader(false, true), causal_biased = reader(true, true);
+    const Graph* programs[] = {writer.get(), plain.get(), biased.get(), causal_plain.get(), causal_biased.get()};
     const auto session = env.compile(programs, MemoryWeights{}, 0, 2);
     TensorRng rng(47);
     const auto join = [](const HostTensor& a, const HostTensor& b) {
@@ -556,10 +558,12 @@ inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
     }
     for (int step = 0; step < 3; ++step) {
         for (int64_t seq = 0; seq < 2; ++seq) {
-            for (const bool bias : {false, true}) {
+            for (const int program : {1, 2, 3, 4}) {
+                const bool bias = program % 2 == 0, causal_step = program >= 3;
                 CAPTURE(step);
                 CAPTURE(seq);
                 CAPTURE(bias);
+                CAPTURE(causal_step);
                 session->use(seq);
                 const auto& [pk, pv] = prefixes[static_cast<size_t>(seq)];
                 const int64_t tokens = step == 2 ? 1 : tokens0 + 13 * step;
@@ -569,7 +573,7 @@ inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
                 TensorMap in{{"q", q}, {"k", k}, {"v", v}};
                 ref::AttentionSpec spec;
                 spec.scale = 0.125;
-                spec.causal = false;
+                spec.causal = causal_step;  // the queries sit at the last positions: the cache's keys all visible
                 if (bias) {
                     std::vector<float> b(static_cast<size_t>(pk.dim(0)), 0.0f);
                     for (size_t i = 0; i < b.size(); i += 3) b[i] = -std::numeric_limits<float>::infinity();
@@ -579,11 +583,17 @@ inline void after_cache(const Env& env, int64_t d = 64, int64_t tokens0 = 70) {
                     spec.key_bias.resize(static_cast<size_t>(pk.dim(0) + tokens), 0.0);
                 }
                 TensorMap out;
-                session->run(bias ? 2 : 1, in, out);
+                session->run(program, in, out);
                 CHECK(session->num_cached(0) == pk.dim(0));  // the reader appends nothing
                 const Tensor64 ref_out = ref::attention(to_f64(q), join(pk, k), join(pv, v), spec);
                 CHECK(all_close(out.at("out"), ref_out, env.atol, env.rtol));
-                if (!bias && step == 0) {
+                if (causal_step && step == 0) {
+                    ref::AttentionSpec every = spec;  // planted: every step key visible
+                    every.causal = false;
+                    CHECK_FALSE(all_close(out.at("out"), ref::attention(to_f64(q), join(pk, k), join(pv, v), every),
+                                          env.atol, env.rtol));
+                }
+                if (!bias && !causal_step && step == 0) {
                     ref::AttentionSpec cache_only = spec;  // planted: the step's own keys left out
                     CHECK_FALSE(all_close(out.at("out"), ref::attention(to_f64(q), to_f64(pk), to_f64(pv), cache_only),
                                           env.atol, env.rtol));

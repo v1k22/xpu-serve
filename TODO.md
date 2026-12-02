@@ -522,6 +522,12 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [x] The third π0.5 latency pass (docs/design-vla.md 6.3): mqa_attention, geglu_gemm, block_attention_d72,
       packed_gemm, few_gemm_*, attention writing f16; 271.3 -> 174.7 ms at 3 cameras on the Arc B390, 116.7 -> 101.3
       on the Arc Pro B60 (device suites and parity on both)
+- [x] SmolVLA (`lerobot/smolvla_base`, decision 0043): parity with LeRobot 0.7.0 f32 (cpu-ref 1.4e-6, B60 and
+      B390 f32 2.3e-6, f16 8e-4); a call at f16, 1 / 2 / 3 cameras: B60 45.8 / 59.3 / 72.5 ms, B390 54.3 / 71.9 /
+      91.7 ms
+- [ ] SmolVLA latency: the flow steps are launch-bound (about 4,100 ops a call; 28 of the B60's 62 device ms), and
+      the vision tower's head_dim 64 attention runs at about 21 TFLOPS on the fused flash kernel (mark's long-attention
+      kernel covers head_dim 64); the expert's attention after a cache copies the prefix's keys each step
 - [ ] π0.5 latency, next: a deterministic K split for the shapes still on oneMKL (the prefix down projection, SigLIP
       fc2, the prefix output projection at 3 cameras: about 1.2 ms, ranges added in K order behind per-tile
       counters); RoPE reading f16 (the q and k projections then write f16); the expert's attention (about 25 us a

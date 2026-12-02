@@ -18,8 +18,8 @@ namespace {
 
 namespace fs = std::filesystem;
 using nlohmann::json;
-using xs::pi05::Normalizer;
-using xs::pi05::NormMode;
+using xs::lerobot::Normalizer;
+using xs::lerobot::NormMode;
 
 // One f32 statistics file: "<key>.<stat>" -> values.
 void write_stats(const fs::path& path, const std::vector<std::pair<std::string, std::vector<float>>>& stats) {
@@ -87,7 +87,7 @@ struct Processors {
 
 }  // namespace
 
-TEST_CASE("pi05 normalizers compute LeRobot's float32 formulas and invert them") {
+TEST_CASE("LeRobot normalizers compute LeRobot's float32 formulas and invert them") {
     Normalizer mean_std{NormMode::MeanStd, {1.0f, -2.0f}, {0.5f, 4.0f}};
     const std::vector<float> state = {2.0f, 6.0f};
     CHECK(mean_std.normalize(state) ==

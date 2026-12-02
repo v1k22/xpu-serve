@@ -28,6 +28,14 @@
 #include "backend/sycl/sycl_xmx.h"
 #include "util/error.h"
 
+// The vectors' largest elements: maximumnum where the compiler has it (oneAPI 2026), else maxnum, the same for the
+// scores here (no NaN; a -0 against a 0 changes no exponential).
+#if __has_builtin(__builtin_elementwise_maximumnum)
+#define XS_VEC_MAX __builtin_elementwise_maximumnum
+#else
+#define XS_VEC_MAX __builtin_elementwise_max
+#endif
+
 namespace xs::sycl_be {
 namespace {
 
@@ -254,7 +262,7 @@ struct LongAttentionKernel {
             float8_v vm = st[0];
             #pragma unroll
             for (int j = 1; j < kSt; ++j)
-                vm = __builtin_elementwise_maximumnum(vm, st[j]);
+                vm = XS_VEC_MAX(vm, st[j]);
             float mloc = vm[0];
             #pragma unroll
             for (int i = 1; i < 8; ++i)

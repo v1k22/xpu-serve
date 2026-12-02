@@ -2,7 +2,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <span>
 
@@ -308,34 +307,10 @@ public:
     }
 
 private:
-    // A camera's image as the network's square of values in [0, 1] (height x width x 3): u8 / 255, and when its size
-    // is not the network's, openpi's resize_with_pad_torch as LeRobot runs it: bilinear to fit the square keeping
-    // the aspect ratio, clamped to [0, 1], centred with zeros around it.
+    // A camera's image as the network's square of values in [0, 1]: openpi's resize_with_pad_torch as LeRobot runs
+    // it when its size is not the network's.
     std::vector<float> square_unit(const image::Image& img) const {
-        const int64_t size = cfg_.image_size;
-        std::vector<float> out(static_cast<size_t>(size * size * 3), 0.0f);
-        if (img.width == size && img.height == size) {
-            for (size_t i = 0; i < out.size(); ++i)
-                out[i] = static_cast<float>(img.rgb[i]) / 255.0f;
-            return out;
-        }
-        const double ratio = std::max(static_cast<double>(img.width) / static_cast<double>(size),
-                                      static_cast<double>(img.height) / static_cast<double>(size));
-        const auto height = static_cast<int64_t>(static_cast<double>(img.height) / ratio);
-        const auto width = static_cast<int64_t>(static_cast<double>(img.width) / ratio);
-        XS_CHECK(height > 0 && width > 0, "pi05: a ", img.width, "x", img.height, " image leaves nothing at ", size,
-                 "x", size);
-        const std::vector<float> resized = image::resize_bilinear_unit(img, width, height);
-        const int64_t top = (size - height) / 2, left = (size - width) / 2;
-        for (int64_t y = 0; y < height; ++y) {
-            for (int64_t x = 0; x < width; ++x) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    const float v = resized[static_cast<size_t>((y * width + x) * 3 + ch)];
-                    out[static_cast<size_t>(((y + top) * size + x + left) * 3 + ch)] = std::clamp(v, 0.0f, 1.0f);
-                }
-            }
-        }
-        return out;
+        return lerobot::fit_square(img, cfg_.image_size, lerobot::Padding::Centered);
     }
 
     Value weight(Graph& g, const std::string& name) const { return g.weight(*weights_, name); }
@@ -520,16 +495,7 @@ private:
 
 std::unique_ptr<Policy> load(const std::filesystem::path& dir, const nlohmann::json& config) {
     // The cameras in the file's order, as LeRobot reads them (a parsed nlohmann::json sorts its keys).
-    std::vector<std::string> order;
-    {
-        std::ifstream in(dir / "config.json");
-        const auto ordered = nlohmann::ordered_json::parse(in, nullptr, false);
-        if (ordered.is_object() && ordered.contains("input_features") && ordered.at("input_features").is_object()) {
-            for (const auto& [name, feature] : ordered.at("input_features").items())
-                order.push_back(name);
-        }
-    }
-    Config cfg = parse_config(config, order);
+    Config cfg = parse_config(config, lerobot::feature_order(dir));
     read_processors(dir, cfg);
     if (!std::filesystem::exists(dir / "tokenizer.json")) {
         fail("pi05: ", (dir / "tokenizer.json").string(),

@@ -256,7 +256,8 @@ struct StateAttrs {  // CausalConv, DynamicConv and GatedDelta: the slot that ca
 // denoising loop): q [T, Hq, D], k and v a cache's [L, Hkv, D] (a KvRead's, or any static length), and a fourth and
 // fifth input k_step, v_step [T, Hkv, D], the step's own. The keys are the cache's L, then the step's T, every one
 // visible to every query; an optional sixth input cache_bias [L] f32 is added to the scores of the cache's keys (-inf:
-// a row the cache holds as padding). No window, block, groups, reach, relative bias or softcap.
+// a row the cache holds as padding). With `causal` the step's keys are causal: query i sees every key of the cache
+// and the step's keys 0 to i (SmolVLA's action tokens). No window, block, groups, reach, relative bias or softcap.
 // scores = scale * q.k (f32); if softcap > 0: scores = softcap * tanh(scores / softcap); softmax in f32.
 struct AttentionAttrs {
     float scale = 1.0f;
@@ -368,7 +369,8 @@ public:
     // sliding window, those reach[i][0] behind it, reach [T, 2] i32 (AttentionAttrs::reaching).
     Value attention_reaching(Value q, Value k_all, Value v_all, Value reach, const AttentionAttrs& attrs);
     // Attention over a cache's keys k, v [L, Hkv, D] and then the step's own k_step, v_step [T, Hkv, D], every key
-    // visible; cache_bias [L] f32 (optional) added to the cache keys' scores (AttentionAttrs::after_cache).
+    // visible (the step's causal with AttentionAttrs::causal); cache_bias [L] f32 (optional) added to the cache
+    // keys' scores (AttentionAttrs::after_cache).
     Value attention_after_cache(Value q, Value k, Value v, Value k_step, Value v_step, Value cache_bias,
                                 const AttentionAttrs& attrs);
     int add_conv_slot(int64_t channels, int64_t kernel, std::string label);

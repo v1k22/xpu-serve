@@ -70,7 +70,7 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Embedding models** behind `/v1/embeddings`: all-MiniLM-L6-v2, bge-small-en-v1.5, nomic-embed-text-v1.5
 - ✅ **Text to image** (Qwen-Image 2.1, RGBA) behind OpenAI's images API (`/v1/images/generations`), with
   vLLM-Omni's diffusion fields (seed, steps, negative prompt and guidance)
-- ✅ **Robot policy** (π0.5) behind the policy API
+- ✅ **Robot policy** (π0.5, SmolVLA) behind the policy API
 - ✅ **Several requests at once** (`--sequences N`): each its own cached prompt, their decode steps run as one
   ([how it scales](model_recipes.md#several-requests-at-once))
 - ✅ **Prefix reuse**: a request keeps the KV cache of the longest prefix it shares with the one before on its
@@ -124,6 +124,7 @@ Each model's recipe has its commands and numbers.
 | nomic-embed-text-v1.5 | embedding | `nomic-ai/nomic-embed-text-v1.5` | original | [recipe](model_recipes.md#nomic-embed-text-v15) |
 | Qwen-Image 2.1 | text to image | `Qwen/Qwen-Image-2.1`, `unsloth/Qwen-Image-2.1-GGUF` | GGUF (Q8_0, one 24 GB card), original (text encoder on a second card) | [recipe](model_recipes.md#qwen-image-21) |
 | π0.5 | robot policy | `lerobot/pi05_base`, `lerobot/pi05_libero_finetuned_v044` | original, q8 pack | [recipe](model_recipes.md#π05) |
+| SmolVLA | robot policy | `lerobot/smolvla_base` | original | [recipe](model_recipes.md#smolvla) |
 
 "Original" is the Hugging Face checkpoint at f16; a model listed without it is larger than a 24 GB card at f16 and
 was run from the form named. Some checkpoints carry their own license (OpenJev's weights: CC BY-NC 4.0; d1's
@@ -192,7 +193,7 @@ smaller and faster; [model_recipes.md](model_recipes.md) has the combination to 
   stopped, and every file is checked against its SHA-256 before it is used.
 - **Gated and private repositories** need `HF_TOKEN` (or the token file `hf auth login` writes) from an account that
   accepted the model's terms. π0.5 reads PaliGemma's tokenizer, which `-hf lerobot/pi05_base` fetches from the gated
-  `google/paligemma-3b-pt-224`.
+  `google/paligemma-3b-pt-224` (SmolVLA reads SmolVLM2's, which is not gated).
 - **The rest as huggingface_hub reads it**: `@revision` after the name (a branch, tag or commit), `HF_ENDPOINT` for a
   mirror, `HF_HUB_OFFLINE=1` for the cache alone (also used, with a warning, when the Hub cannot be reached), the
   proxies of `https_proxy` and `no_proxy`.
@@ -597,10 +598,11 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 
 ### Robot policy
 
-A robot policy runs from its LeRobot checkpoint and PaliGemma's tokenizer, which `-hf` fetches beside it (from the
-gated `google/paligemma-3b-pt-224`: set `HF_TOKEN`; a local directory needs `tokenizer.json` in it). Its processors
-run as LeRobot runs them: the state normalized with the checkpoint's statistics, the actions unnormalized, a camera
-of any size resized to the network's square. `bench` times calls on synthetic camera images after a warm-up, for the
+A robot policy (π0.5, SmolVLA) runs from its LeRobot checkpoint and the tokenizer of the model it was built on,
+which `-hf` fetches beside it (π0.5's from the gated `google/paligemma-3b-pt-224`: set `HF_TOKEN`; SmolVLA's from
+`HuggingFaceTB/SmolVLM2-500M-Video-Instruct`; a local directory needs `tokenizer.json` in it). Its processors run as
+LeRobot runs them: the state normalized with the checkpoint's statistics, the actions unnormalized, a camera of any
+size resized to the network's square. `bench` times calls on synthetic camera images after a warm-up, for the
 cameras present and the flow steps asked for, and `serve` puts it behind the policy API:
 
 ```bash
@@ -631,7 +633,7 @@ Every layer is tested against a reference:
 | Audio decoding, resampling and log-mel features | libsndfile, torchaudio and transformers' feature extractor | `tests/unit/audio/` |
 | Speech recognition (Qwen3-ASR) | transformers fp32 log-mel, encoder rows, prompt, logits and greedy text | `tests/unit/model/audio_parity.cpp` |
 | Realtime transcription | OpenAI's GA event shapes over a real WebSocket; turns at the samples the VAD should find | `tests/unit/server/test_realtime_*.cpp`, `tests/unit/audio/test_vad.cpp` |
-| Robot policy (π0.5) | LeRobot's whole pipeline in fp32 (its processors too): actions and prompt token ids, all cameras, one, cameras resized | `tests/unit/model/policy_parity.cpp` |
+| Robot policy (π0.5, SmolVLA) | LeRobot's whole pipeline in fp32 (its processors too): actions and prompt token ids, all cameras, one, cameras resized | `tests/unit/model/policy_parity.cpp` |
 | Decision models | the checkpoint's own Python code in fp32: prompt token ids and every option's probability | `tests/unit/model/decision_parity.cpp` |
 | Embedding models | sentence-transformers in fp32: token ids, hidden states and embeddings | `tests/unit/model/embedding_parity.cpp` |
 | Text to image (Qwen-Image 2.1) | diffusers' pipeline in fp32: prompt ids, text rows, the first step's velocity, the decoder's image, latents and RGBA bytes end to end | `tests/unit/model/image_parity.cpp` |

@@ -2,7 +2,10 @@
 """Reference outputs for robot policies from LeRobot (test-only; needs lerobot installed, Python >= 3.12).
 
     python -I tests/parity/policy/lerobot_reference.py --policy-dir <lerobot checkpoint> --tokenizer <dir with
-        tokenizer.json and tokenizer_config.json> [--out tests/fixtures/generated/<type>]
+        tokenizer.json and tokenizer_config.json> [--vlm <dir>] [--out tests/fixtures/generated/<type>]
+
+Policies: pi05 (PI05Policy) and smolvla (SmolVLAPolicy; --vlm: a local copy of SmolVLM2's config and processor
+files, read in place of config.json's vlm_model_name, whose weights are the checkpoint's own).
 
 Runs the policy in float32 on the CPU through LeRobot's own pipeline, as lerobot-eval does: the checkpoint's
 preprocessor (normalization of the state, the state's bins in the prompt, the tokenizer), predict_action_chunk (which
@@ -14,8 +17,8 @@ inputs: images (uint8 HWC, as [0, 1] floats), the robot state in its own units, 
 Per case it writes the images, the prompt token ids (BOS included, unpadded), the velocity of the first denoising
 step (in the network's units) and the final actions [horizon, action dim] in the robot's units.
 
-LeRobot's tokenizer step loads the PaliGemma tokenizer by name; --tokenizer points it at a local copy of the same
-tokenizer instead (the Hugging Face repository is gated).
+LeRobot's tokenizer step loads the tokenizer by name (PaliGemma's, SmolVLM2's); --tokenizer points it at a local copy
+of the same tokenizer instead (PaliGemma's Hugging Face repository is gated).
 """
 
 import argparse
@@ -37,7 +40,8 @@ def synthetic_image(seed, height, width):
 
 
 def state_range(policy_dir, dim):
-    """The state's 1st and 99th percentiles from the preprocessor's statistics, or [-1, 1] without them."""
+    """The state's 1st and 99th percentiles from the preprocessor's statistics (else its mean +- 2 std), or [-1, 1]
+    without them."""
     path = os.path.join(policy_dir, "policy_preprocessor.json")
     if os.path.exists(path):
         from safetensors.numpy import load_file
@@ -49,6 +53,9 @@ def state_range(policy_dir, dim):
                 stats = load_file(os.path.join(policy_dir, step["state_file"]))
                 if "observation.state.q01" in stats:
                     return stats["observation.state.q01"], stats["observation.state.q99"]
+                if "observation.state.mean" in stats:
+                    mean, std = stats["observation.state.mean"], stats["observation.state.std"]
+                    return mean - 2 * std, mean + 2 * std
     return -np.ones(dim, np.float32), np.ones(dim, np.float32)
 
 
@@ -56,13 +63,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--policy-dir", required=True)
     ap.add_argument("--tokenizer", required=True)
+    ap.add_argument("--vlm")
     ap.add_argument("--out")
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     from lerobot.configs.policies import PreTrainedConfig
-    from lerobot.policies.factory import make_pre_post_processors
-    from lerobot.policies.pi05.modeling_pi05 import PI05Policy
+    from lerobot.policies.factory import get_policy_class, make_pre_post_processors
     from lerobot.utils.constants import OBS_LANGUAGE_ATTENTION_MASK, OBS_LANGUAGE_TOKENS, OBS_STATE
 
     with open(os.path.join(args.policy_dir, "config.json")) as f:
@@ -75,7 +82,12 @@ def main():
     policy_config.device = "cpu"
     policy_config.dtype = torch.float32  # a checkpoint trained in bfloat16 says so; the reference runs in float32
     policy_config.compile_model = False  # eager: torch.compile's CPU kernels are not the reference
-    policy = PI05Policy.from_pretrained(args.policy_dir, config=policy_config)
+    if policy_type == "smolvla":
+        policy_config.load_vlm_weights = False  # the checkpoint holds the VLM's weights; its config and processor
+        if args.vlm:
+            policy_config.vlm_model_name = args.vlm
+    policy = get_policy_class(policy_type).from_pretrained(args.policy_dir, config=policy_config)
+    policy = policy.to(torch.float32)  # SmolVLA keeps its VLM in the checkpoint's bfloat16 otherwise
     policy.eval()
     cfg = policy.config
     pre, post = make_pre_post_processors(
@@ -132,7 +144,8 @@ def main():
             actions = post(chunk)
         ids = tokens[0][mask[0].bool()].tolist()
         case = {"name": name, "cameras": list(present), "images": images, "instruction": instruction,
-                "input_ids": ids, "steps": cfg.num_inference_steps, "velocity0": f"{name}.velocity0.bin",
+                "input_ids": ids, "steps": getattr(cfg, "num_inference_steps", None) or cfg.num_steps,
+                "velocity0": f"{name}.velocity0.bin",
                 "actions": f"{name}.actions.bin"}
         velocities[0][0].numpy().astype(np.float32).tofile(os.path.join(args.out, case["velocity0"]))
         actions[0].numpy().astype(np.float32).tofile(os.path.join(args.out, case["actions"]))

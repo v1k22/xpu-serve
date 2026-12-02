@@ -7,6 +7,7 @@
 
 #include "image/image.h"
 #include "util/error.h"
+#include "util/parallel.h"
 
 namespace xs::image {
 
@@ -173,20 +174,27 @@ std::vector<float> resize_bilinear_unit(const Image& src, int64_t width, int64_t
     const LinearAxis ay = linear_axis(src.height, height);
     const auto unit = [&](int64_t y, int64_t x, int ch) { return static_cast<float>(src.at(y, x, ch)) / 255.0f; };
     std::vector<float> out(static_cast<size_t>(width * height * 3));
-    for (int64_t y = 0; y < height; ++y) {
-        const size_t yi = static_cast<size_t>(y);
-        for (int64_t x = 0; x < width; ++x) {
-            const size_t xi = static_cast<size_t>(x);
-            for (int ch = 0; ch < 3; ++ch) {
-                // Rows first, then the columns of each, as torch's Interpolate<2> nests them.
-                const float t0 =
-                    unit(ay.i0[yi], ax.i0[xi], ch) * ax.w0[xi] + unit(ay.i0[yi], ax.i1[xi], ch) * ax.w1[xi];
-                const float t1 =
-                    unit(ay.i1[yi], ax.i0[xi], ch) * ax.w0[xi] + unit(ay.i1[yi], ax.i1[xi], ch) * ax.w1[xi];
-                out[static_cast<size_t>((y * width + x) * 3 + ch)] = t0 * ay.w0[yi] + t1 * ay.w1[yi];
+    // Rows on up to 8 of the host's threads (each row's values as one thread computes them alone: the same result);
+    // more cost more to wake (a two-socket host's 192) than the rows take.
+    parallel_ranges(
+        height,
+        [&](int64_t y0, int64_t y1) {
+            for (int64_t y = y0; y < y1; ++y) {
+                const size_t yi = static_cast<size_t>(y);
+                for (int64_t x = 0; x < width; ++x) {
+                    const size_t xi = static_cast<size_t>(x);
+                    for (int ch = 0; ch < 3; ++ch) {
+                        // Rows first, then the columns of each, as torch's Interpolate<2> nests them.
+                        const float t0 =
+                            unit(ay.i0[yi], ax.i0[xi], ch) * ax.w0[xi] + unit(ay.i0[yi], ax.i1[xi], ch) * ax.w1[xi];
+                        const float t1 =
+                            unit(ay.i1[yi], ax.i0[xi], ch) * ax.w0[xi] + unit(ay.i1[yi], ax.i1[xi], ch) * ax.w1[xi];
+                        out[static_cast<size_t>((y * width + x) * 3 + ch)] = t0 * ay.w0[yi] + t1 * ay.w1[yi];
+                    }
+                }
             }
-        }
-    }
+        },
+        height * width >= (int64_t{1} << 16) ? 8 : 1);  // a small image on the calling thread
     return out;
 }
 

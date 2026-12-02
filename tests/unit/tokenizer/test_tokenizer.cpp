@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "scratch_model_dir.h"
+#include "tokenizer/pre_tokenizer.h"
 #include "tokenizer/regex_split.h"
 #include "tokenizer/tokenizer.h"
 #include "tokenizer/tokenizer_json.h"
@@ -191,6 +192,18 @@ TEST_SUITE("tokenizer") {
         CHECK(bl->token_bytes(2) == "\xC3");
         CHECK(bl->token_bytes(5) == "é");
         CHECK(bl->decode(Ids{2}) == "\xEF\xBF\xBD");  // where a whole text replaces the half character
+    }
+
+    TEST_CASE("tokenizer: the Digits pre-tokenizer sets numeric characters apart, one by one or in runs") {
+        const auto split = [](bool individual, const std::string& text) {
+            return xs::tok::make_pre_tokenizer({{"type", "Digits"}, {"individual_digits", individual}})->split({text});
+        };
+        using Pieces = std::vector<std::string>;
+        CHECK(split(true, "Hey 123 friend!") == Pieces{"Hey ", "1", "2", "3", " friend!"});
+        CHECK(split(false, "Hey 123 friend!") == Pieces{"Hey ", "123", " friend!"});
+        CHECK(split(true, "x²٣Ⅻ") == Pieces{"x", "²", "٣", "Ⅻ"});  // No, Nd and Nl
+        CHECK(split(false, "12ab34") == Pieces{"12", "ab", "34"});
+        CHECK(split(true, "").empty());
     }
 
     TEST_CASE("tokenizer: unsupported components are refused by name") {

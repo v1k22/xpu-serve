@@ -17,6 +17,7 @@
 #include "models/model.h"
 #include "models/nomic_bert/nomic_bert.h"
 #include "models/pi05/pi05.h"
+#include "models/smolvla/smolvla.h"
 #include "models/policy.h"
 #include "models/pplx_decider/pplx_decider.h"
 #include "models/qwen3/qwen3.h"
@@ -193,13 +194,14 @@ std::unique_ptr<EmbeddingModel> load_embedding_model(const std::filesystem::path
     return nomic_bert::load(dir, config, pipeline);
 }
 
-std::vector<std::string> supported_policy_types() { return {"pi05"}; }
+std::vector<std::string> supported_policy_types() { return {"pi05", "smolvla"}; }
 
 std::unique_ptr<Policy> load_policy(const std::filesystem::path& dir) {
     if (!std::filesystem::is_directory(dir)) fail("policy directory '", dir.string(), "' does not exist");
     const auto config = cfg::read_json(dir / "config.json");
     const std::string type = cfg::get_string(config, "type", "config.json");
     if (type == "pi05") return pi05::load(dir, config);
+    if (type == "smolvla") return smolvla::load(dir, config);
     std::string list;
     for (const auto& t : supported_policy_types()) list += (list.empty() ? "" : ", ") + t;
     fail("policy type '", type, "' is not supported (supported: ", list, ")");
@@ -209,7 +211,12 @@ std::vector<CompanionFile> missing_companion_files(const std::filesystem::path& 
     const std::filesystem::path config = dir / "config.json";
     if (!std::filesystem::exists(config) || std::filesystem::exists(dir / "tokenizer.json")) return {};
     const auto j = cfg::read_json(config);
-    if (j.is_object() && j.value("type", "") == "pi05") return {{"google/paligemma-3b-pt-224", "tokenizer.json"}};
+    if (!j.is_object()) return {};
+    if (j.value("type", "") == "pi05") return {{"google/paligemma-3b-pt-224", "tokenizer.json"}};
+    // SmolVLA tokenizes with its VLM's tokenizer (vlm_model_name, a Hugging Face repository)
+    if (j.value("type", "") == "smolvla" && j.contains("vlm_model_name") && j.at("vlm_model_name").is_string()) {
+        return {{j.at("vlm_model_name").get<std::string>(), "tokenizer.json"}};
+    }
     return {};
 }
 

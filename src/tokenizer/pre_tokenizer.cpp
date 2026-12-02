@@ -209,6 +209,33 @@ public:
     }
 };
 
+// Hugging Face's Digits: numeric characters (Rust's char::is_numeric: \p{N}) apart from the rest, each one a piece of
+// its own (individual_digits, SmolLM2's) or a run of them one piece.
+class DigitsPreTokenizer final : public PreTokenizer {
+public:
+    explicit DigitsPreTokenizer(bool individual) : individual_(individual) {}
+
+    std::vector<std::string> split(std::vector<std::string> pieces) const override {
+        std::vector<std::string> out;
+        for (const std::string& piece : pieces) {
+            std::vector<std::pair<size_t, size_t>> digits;
+            for (size_t pos = 0; pos < piece.size();) {
+                const size_t len = utf8::char_length(piece, pos);
+                if (unicode::category(utf8::decode_at(piece, pos)) == unicode::Category::kNumber) {
+                    digits.emplace_back(pos, pos + len);
+                }
+                pos += len;
+            }
+            const SplitBehavior behavior = individual_ ? SplitBehavior::kIsolated : SplitBehavior::kContiguous;
+            append_spans(piece, apply_behavior(to_spans(piece, digits, false), behavior), out);
+        }
+        return out;
+    }
+
+private:
+    bool individual_;
+};
+
 class SequencePreTokenizer final : public PreTokenizer {
 public:
     explicit SequencePreTokenizer(std::vector<std::unique_ptr<PreTokenizer>> steps) : steps_(std::move(steps)) {
@@ -286,6 +313,9 @@ std::unique_ptr<PreTokenizer> make_pre_tokenizer(const nlohmann::json& config) {
     if (type == "ByteLevel") return make_byte_level(config);
     if (type == "Metaspace") return make_metaspace(config);
     if (type == "BertPreTokenizer") return std::make_unique<BertPreTokenizer>();
+    if (type == "Digits") {
+        return std::make_unique<DigitsPreTokenizer>(bool_field_or(config, "individual_digits", false, kWhat));
+    }
     if (type == "Sequence") return make_sequence(config);
     refuse_component(kWhat, type);
 }

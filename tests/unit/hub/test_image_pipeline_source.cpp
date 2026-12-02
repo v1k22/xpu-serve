@@ -7,6 +7,7 @@
 // with --base and the text encoder's file beside it, imported again when one changes; refusals by name.
 #include <doctest/doctest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -224,6 +225,9 @@ TEST_SUITE("hub image pipeline") {
         // The text encoder's file rewritten: imported again.
         const std::string before = read_file(m.dir / "text_encoder" / "model.safetensors");
         fs::rename(f.te_q4, f.te_q8);
+        // the files were written within one tick of the file system's clock: a later modification time, as a rewrite
+        // a moment later has
+        fs::last_write_time(f.te_q8, fs::last_write_time(f.te_q8) + std::chrono::seconds(2));
         CHECK(resolve_model(spec, FileRole::Model, o).dir == m.dir);
         CHECK(read_file(m.dir / "text_encoder" / "model.safetensors") != before);
         // Alone in its folder: the pipeline's own text encoder.

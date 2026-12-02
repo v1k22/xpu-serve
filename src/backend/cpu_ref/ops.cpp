@@ -557,7 +557,7 @@ HostTensor attention(ThreadPool& pool, const HostTensor& q, const HostTensor& k_
              "attention shapes q ", dims_to_string(q.shape()), ", k ", dims_to_string(k_all.shape()), ", v ",
              dims_to_string(v_all.shape()), " do not fit");
     const int64_t heads_per_kv = q_heads / kv_heads;
-    XS_CHECK(key_bias == nullptr || (!attrs.causal && key_bias->numel() == kv_len), "attention key bias of ",
+    XS_CHECK(key_bias == nullptr || key_bias->numel() == kv_len, "attention key bias of ",
              key_bias == nullptr ? 0 : key_bias->numel(), " for ", kv_len, " keys");
     const float* bias = key_bias != nullptr ? key_bias->data<float>() : nullptr;
     XS_CHECK(attrs.grouped == (groups != nullptr), "attention in groups needs the tokens' groups, and only it");

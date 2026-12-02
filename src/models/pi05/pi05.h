@@ -8,9 +8,9 @@
 // every prefix layer's keys and values. The flow timestep conditions the expert through adaptive RMSNorm (scale, shift
 // and a residual gate per norm), so each step's modulation is a constant of the graph. The robot state enters the
 // prompt as 256-bin integers. Serving: the checkpoint as LeRobot writes it, plus the PaliGemma tokenizer.json in the
-// same directory. Its processors (policy_preprocessor.json, policy_postprocessor.json) normalize the state before it
-// is binned and unnormalize the actions, with the statistics in their state files; a camera of any size is resized
-// to the network's square as LeRobot's _preprocess_images does.
+// same directory. Its processors (policy_preprocessor.json, policy_postprocessor.json, read by models/lerobot)
+// normalize the state before it is binned and unnormalize the actions, with the statistics in their state files; a
+// camera of any size is resized to the network's square as LeRobot's _preprocess_images does.
 
 #include <filesystem>
 #include <memory>
@@ -20,6 +20,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "models/lerobot/lerobot.h"
 #include "models/policy.h"
 
 namespace xs::pi05 {
@@ -31,21 +32,6 @@ struct GemmaDims {
     int64_t heads = 0;
     int64_t kv_heads = 0;
     int64_t head_dim = 0;
-};
-
-// LeRobot's normalization modes (processor/normalize_processor.py), per feature type.
-enum class NormMode { Identity, MeanStd, MinMax, Quantiles, Quantile10 };
-
-// How one feature (the state in, the actions out) maps to the network's range and back, as LeRobot's normalizer and
-// unnormalizer steps compute it in float32.
-struct Normalizer {
-    NormMode mode = NormMode::Identity;
-    std::vector<float> low;   // mean (MEAN_STD), min, q01 (QUANTILES) or q10 (QUANTILE10)
-    std::vector<float> high;  // std (MEAN_STD), max, q99 or q90
-    float eps = 1e-8f;
-
-    std::vector<float> normalize(std::span<const float> x) const;  // the robot's values -> the network's
-    void unnormalize(std::span<float> x) const;                    // the network's values -> the robot's, in place
 };
 
 struct Config {
@@ -61,16 +47,17 @@ struct Config {
     int64_t prompt_tokens = 200;  // tokenizer_max_length: the prompt is padded (and truncated) to this
     GemmaDims vlm;
     GemmaDims expert;
-    Normalizer state_norm;   // observation.state, before it is binned into the prompt
-    Normalizer action_norm;  // action, after the flow
+    lerobot::Normalizer state_norm;   // observation.state, before it is binned into the prompt
+    lerobot::Normalizer action_norm;  // action, after the flow
 };
 
 // Parses config.json. `feature_order` lists input_features' names in the file's order, which is the order LeRobot
 // reads the cameras in (nlohmann::json sorts keys); empty: the parsed object's order.
 Config parse_config(const nlohmann::json& config, std::span<const std::string> feature_order = {});
 
-// Reads the checkpoint's processors beside config.json into `c` (normalization of the state and the actions) and
-// refuses a step this runtime does not do by name. A checkpoint without them reads its values as they come.
+// Reads the checkpoint's processors beside config.json into `c` (lerobot::read_processors, with π0.5's own step:
+// the state's bins in the prompt) and refuses a step this runtime does not do by name. A checkpoint without them
+// reads its values as they come.
 void read_processors(const std::filesystem::path& dir, Config& c);
 
 std::unique_ptr<Policy> load(const std::filesystem::path& dir, const nlohmann::json& config);

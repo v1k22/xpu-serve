@@ -2542,3 +2542,47 @@ p = 1.0). The calls are slower than above because of the GPU driver: compute run
 SigLIP attention kernel's accumulators in memory (6.6 ms a call became 57.9). Since its loops are unrolled in the
 source, a call takes 219.6 ms at f16 on 26.44 as on 26.35, and after the third latency pass (docs/design-vla.md 6.3)
 174.7 ms (q8 160.0).
+
+### SmolVLA
+
+`lerobot/smolvla_base` (LeRobot `smolvla`, Apache-2.0, 0.45 B): SmolVLM2-500M's vision tower and the first 16 layers
+of its text model over up to three cameras, the instruction and the robot state, and a 720-wide action expert that
+runs 10 flow steps over 50 x 32 actions (6 of them the robot's), behind the policy API
+([README](README.md#robot-policy)). It reads the tokenizer of the VLM its config names; `-hf` puts `tokenizer.json`
+of `HuggingFaceTB/SmolVLM2-500M-Video-Instruct` beside it (not gated). There are no GGUF files of it.
+
+```bash
+xpu-serve bench -hf lerobot/smolvla_base --device GPU.0 --precision f16 --cameras 3 --steps 10 --runs 20
+xpu-serve serve -hf lerobot/smolvla_base --device GPU.0 --cameras 3
+```
+
+A camera of any size is resized to SmolVLM's 512 x 512 with the padding on the left and the top, as SmolVLA's
+`resize_with_pad` does; the instruction gets its trailing newline; the state and the actions go through the
+checkpoint's normalization (smolvla_base carries statistics for neither, so its values pass as they come, as LeRobot
+passes them). A fine-tune of it loads the same way. A q8 pack changes almost nothing: the expert's matrices are 720
+columns wide, not a multiple of the 64-value group, so `convert --quant q8` keeps 484 of its 500 tensors.
+
+Measured, a call at f16 (p50 of 20 after the warm-up; the host's part is the cameras' resize and the prompt):
+
+| Cameras | Arc Pro B60 (b60-dgpu) | Arc B390 (ptl-86) |
+|---|---|---|
+| 1 | 45.8 ms (device 42.0) | 54.3 ms (device 52.6) |
+| 2 | 59.3 ms (device 51.5) | 71.9 ms (device 68.6) |
+| 3 | 72.5 ms (device 62.3) | 91.7 ms (device 87.8) |
+
+(2026-12-02; the B60 in the xs container, oneAPI 2026.2, driver 25.44, its host a two-socket Xeon; ptl-86 on
+compute runtime 26.44, oneAPI 2025.3.) The program is about 4,100 small ops, most of them the flow steps' (16
+expert layers, 10 times): the B60 spends 28 ms of its 62 on the steps, which are launch-bound, and 37 on the prefix,
+half of that the vision tower's attention (three 1,024-patch images at head_dim 64, about 21 TFLOPS on the fused
+flash kernel).
+
+Checked against LeRobot 0.7.0's whole pipeline in fp32 (`tests/parity/policy/lerobot_reference.py`: its
+preprocessor, predict_action_chunk, postprocessor; the three cameras at 256 x 256, one camera, and cameras at
+360 x 360 and 320 x 240), max |action difference|:
+
+| | cpu-ref f32 | B60 f32 | B60 f16 | B390 f32 | B390 f16 |
+|---|---|---|---|---|---|
+| actions (values about 0.1 to 1) | 1.4e-6 | 2.3e-6 | 8.1e-4 | 2.3e-6 | 8.2e-4 |
+
+LeRobot itself runs SmolVLM2 in the checkpoint's bfloat16 unless it is cast; that run is 0.022 from the fp32 one,
+27 times further than xpu-serve at f16.

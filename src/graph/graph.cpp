@@ -831,11 +831,12 @@ Value Graph::attention_reaching(Value q, Value k_all, Value v_all, Value reach, 
 
 Value Graph::attention_after_cache(Value q, Value k, Value v, Value k_step, Value v_step, Value cache_bias,
                                    const AttentionAttrs& attrs) {
-    XS_CHECK(attrs.after_cache && !attrs.causal && attrs.sliding_window == 0 && attrs.block == 0 && !attrs.grouped &&
-                 !attrs.reaching && attrs.rel_extent == 0 && !attrs.anchored && attrs.softcap == 0.0f,
-             "attention after a cache is not causal, without a window, block, groups, reach, relative bias or softcap");
+    XS_CHECK(attrs.after_cache && attrs.sliding_window == 0 && attrs.block == 0 && !attrs.grouped && !attrs.reaching &&
+                 attrs.rel_extent == 0 && !attrs.anchored && attrs.softcap == 0.0f,
+             "attention after a cache has no window, block, groups, reach, relative bias or softcap");
     AttentionAttrs plain = attrs;
     plain.after_cache = false;
+    plain.causal = false;  // checked as the cache's keys alone; with `causal` the step's own are causal
     const Value out = attention(q, k, v, plain);
     const Dims& qs = type(q).shape;
     const Dims& ks = type(k).shape;

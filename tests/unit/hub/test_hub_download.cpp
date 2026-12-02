@@ -269,6 +269,13 @@ TEST_SUITE("hub download") {
         // Only the one file of the other repository.
         CHECK_FALSE(fs::exists(fs::path(o.hub.cache) / "models--google--paligemma-3b-pt-224" / "snapshots" /
                                FakeHub::kCommit / "model-00001-of-00003.safetensors"));
+        // SmolVLA reads the tokenizer of the VLM its config names.
+        hub.add("lerobot/tiny-smolvla", "config.json",
+                R"({"type": "smolvla", "vlm_model_name": "HuggingFaceTB/tiny-vlm"})", false);
+        hub.add("lerobot/tiny-smolvla", "model.safetensors", pattern_bytes(3000, 6));
+        hub.add("HuggingFaceTB/tiny-vlm", "tokenizer.json", R"({"model": {"type": "BPE"}})", false);
+        const ModelSource smol = resolve_model({.hf = "lerobot/tiny-smolvla"}, FileRole::Model, o);
+        CHECK(read_file(smol.dir / "tokenizer.json") == R"({"model": {"type": "BPE"}})");
         // A checkpoint that needs nothing more is its snapshot.
         add_checkpoint(hub, "org/tiny");
         CHECK(resolve_model({.hf = "org/tiny"}, FileRole::Model, o).dir ==

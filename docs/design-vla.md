@@ -64,7 +64,7 @@ Open-weight models we want to be able to serve (status as of 2026-11; release de
 | **π0.5** (Physical Intelligence; LeRobot port) | ~3.6 B | SigLIP So400m/14 + PaliGemma Gemma 2B | Gemma 300M action expert, **flow matching**, timestep through adaptive RMSNorm; state written into the prompt as 256-bin tokens | 3 cams 224², 200 text tokens, chunk 50 x 32, **10 Euler steps** | SigLIP tower, LayerNorm, joint two-stream attention, key padding mask, flow loop |
 | π0 | ~3.3 B | same | same expert; timestep mixed into action tokens, continuous state token | same | as π0.5 |
 | π0-FAST | ~3 B | PaliGemma | **autoregressive** FAST tokens (DCT + BPE) | ~30 to 60 decode steps | our LLM decode loop + an action detokenizer |
-| SmolVLA (Hugging Face) | ~0.45 B | SmolVLM2, truncated | flow expert, interleaved cross- and self-attention | chunk 50, 10 steps | pixel shuffle, cross-attention |
+| SmolVLA (Hugging Face) | ~0.45 B | SmolVLM2, truncated | flow expert, interleaved cross- and self-attention | chunk 50, 10 steps | pixel shuffle, cross-attention (served: decision 0043) |
 | GR00T N1.6 / N1.7 (NVIDIA) | ~3 B | Cosmos-Reason-2B VLM | 32-layer **DiT**, flow matching, AdaLN; per-embodiment state/action MLPs | ~4 steps, horizon 8 to 16 | DiT block, AdaLN, embodiment selection |
 | OpenVLA | 7 B | DINOv2 + SigLIP, Llama 2 | 7 autoregressive action tokens (256 bins) | 7 decode steps | LLM decode + bin detokenizer |
 | OpenVLA-OFT | 7 B | same | parallel decoding, L1-regression MLP, chunks | 1 forward | bidirectional pass, MLP head |
