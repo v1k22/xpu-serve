@@ -71,4 +71,11 @@ struct ImageImportOptions {
 };
 ImportReport import_image_gguf(const ImageImportOptions& options);
 
+// The release a pipeline's text encoder is, its weights unchanged, so that GGUF files of that release stand in for it:
+// "Qwen/Qwen3-VL-8B-Instruct" for a Qwen-Image 2.1 pipeline (QwenImage21Pipeline, whose text_encoder folder holds
+// that model's tensors as released); empty for a pipeline whose text encoder is known to be none (`base`: the
+// pipeline's directory, its model_index.json read). import_image_gguf checks any such file against the pipeline's
+// text_config.
+std::string image_text_encoder_release(const std::filesystem::path& base);
+
 }  // namespace xs::gguf_import

@@ -12,6 +12,7 @@
 #include "convert/gguf/gguf_import.h"
 #include "hub/download.h"
 #include "hub/file_lock.h"
+#include "hub/pipeline_source.h"
 #include "io/gguf.h"
 #include "io/safetensors.h"
 #include "models/policy.h"
@@ -116,6 +117,37 @@ void refuse_companions(const ModelSpec& spec, const std::string& what) {
     if (!spec.mmproj.empty()) fail("--mmproj names a GGUF file's vision tower, and ", what, " is not a GGUF file");
 }
 
+// --base and --text-encoder belong to a GGUF file of an image pipeline's DiT; `what` is the model.
+void refuse_pipeline(const ModelSpec& spec, const std::string& what) {
+    for (const auto& [flag, value] : {std::pair{"base", &spec.base}, std::pair{"text-encoder", &spec.text_encoder}}) {
+        if (!value->empty())
+            fail("--", flag, " goes with a GGUF file of an image pipeline's DiT, and ", what, " is not one");
+    }
+}
+
+// A GGUF file of an image pipeline's DiT (`repo`: its repository's listing, -hf; `folder`: the files beside it on
+// disk): its pipeline and text encoder into `s` (pipeline_source.h); false for any other file.
+bool add_pipeline(const ModelSpec& spec, SourceFiles& s, const RepoListing* repo, const RepoListing* folder,
+                  const SourceOptions& o) {
+    if (!gguf_import::is_image_denoiser_file(gguf::File(s.gguf))) {
+        refuse_pipeline(spec, str_cat("'", s.gguf.filename().string(), "'"));
+        return false;
+    }
+    if (!spec.mtp.empty() || !spec.mmproj.empty()) {
+        fail("--mtp and --mmproj are a language model's; '", s.gguf.filename().string(),
+             "' is an image pipeline's DiT");
+    }
+    const PipelineFiles p = pipeline_files(spec, s.gguf, repo, folder, o);
+    s.base = p.base;
+    s.text_encoder = p.text_encoder;
+    s.pipeline_sources = p.sources;
+    if (p.on_disk) {  // not the repositories' files alone
+        s.folder.clear();
+        s.commit.clear();
+    }
+    return true;
+}
+
 SourceFiles hub_files(const ModelSpec& spec, FileRole role, const SourceOptions& o) {
     const HubSpec repo = parse_hub_spec(spec.hf);
     const RepoListing listing = list_repo(repo.repo, repo.revision, o.hub);
@@ -126,6 +158,7 @@ SourceFiles hub_files(const ModelSpec& spec, FileRole role, const SourceOptions&
     s.commit = listing.commit;
     if (sel.gguf.empty()) {
         refuse_companions(spec, s.name);
+        refuse_pipeline(spec, s.name);
         constexpr int64_t kSmall = int64_t{64} << 20;
         std::vector<std::string> small, large;
         for (const std::string& p : sel.paths) {
@@ -153,7 +186,7 @@ SourceFiles hub_files(const ModelSpec& spec, FileRole role, const SourceOptions&
         s.folder.clear();
         s.commit.clear();
     }
-    if (role == FileRole::Model) {
+    if (role == FileRole::Model && !add_pipeline(spec, s, &listing, nullptr, o)) {
         const Picks p = pick_companions(gguf::File(s.gguf), listing, sel.gguf, spec, repo.repo + " publishes");
         for (const auto& [pick, file] : {std::pair{&p.mtp, &s.mtp}, std::pair{&p.mmproj, &s.mmproj}}) {
             if (pick->empty()) continue;
@@ -164,11 +197,12 @@ SourceFiles hub_files(const ModelSpec& spec, FileRole role, const SourceOptions&
     return s;
 }
 
-SourceFiles local_files(const ModelSpec& spec, FileRole role) {
+SourceFiles local_files(const ModelSpec& spec, FileRole role, const SourceOptions& o) {
     const fs::path path = spec.path;
     SourceFiles s;
     if (fs::is_directory(path)) {
         refuse_companions(spec, str_cat("'", path.string(), "'"));
+        refuse_pipeline(spec, str_cat("'", path.string(), "'"));
         s.snapshot = path;
         return s;
     }
@@ -182,7 +216,9 @@ SourceFiles local_files(const ModelSpec& spec, FileRole role) {
     s.mmproj = spec.mmproj;
     if (role == FileRole::Model) {
         const fs::path folder = path.has_parent_path() ? path.parent_path() : fs::path(".");
-        const Picks p = pick_companions(gguf::File(path), folder_listing(folder), path.filename().string(), spec,
+        const RepoListing beside = folder_listing(folder);
+        if (add_pipeline(spec, s, nullptr, &beside, o)) return s;
+        const Picks p = pick_companions(gguf::File(path), beside, path.filename().string(), spec,
                                         str_cat("its folder ", folder.string(), " holds"));
         if (!p.mtp.empty()) s.mtp = folder / p.mtp;
         if (!p.mmproj.empty()) s.mmproj = folder / p.mmproj;
@@ -207,6 +243,22 @@ std::string identity(const std::vector<fs::path>& files) {
     return s;
 }
 
+// identity's for every file of a directory (an image pipeline's), by canonical path, size and modification time.
+std::string folder_identity(const fs::path& dir) {
+    std::vector<std::string> lines;
+    for (const auto& e : fs::recursive_directory_iterator(dir)) {
+        if (!fs::is_regular_file(e.path())) continue;
+        const fs::path c = fs::canonical(e.path());
+        lines.push_back(str_cat(e.path().lexically_relative(dir).generic_string(), " ", c.string(), " ",
+                                fs::file_size(c), " ", fs::last_write_time(c).time_since_epoch().count(), "\n"));
+    }
+    std::sort(lines.begin(), lines.end());
+    std::string s;
+    for (const std::string& l : lines)
+        s += l;
+    return s;
+}
+
 // `dir` made by `make` in a partial directory renamed into place when whole, under a lock, unless `current`: an
 // interrupted run or a second process never leaves or reads half of it.
 void build_once(const fs::path& dir, const std::function<bool()>& current,
@@ -221,36 +273,48 @@ void build_once(const fs::path& dir, const std::function<bool()>& current,
     fs::rename(partial, dir);
 }
 
-// A GGUF file's pack in xpu-serve's cache. A repository's files at a commit are filed under it and imported once;
-// files the user named, under the model file's canonical path, imported again when one of them changes.
+// A GGUF file's pack in xpu-serve's cache. A repository's files at a commit are filed under it and imported once
+// (an image pipeline's DiT again when its pipeline's or text encoder's repository moves to another commit); files the
+// user named, under the model file's canonical path, imported again when one of them changes.
 fs::path gguf_pack(const SourceFiles& s, const SourceOptions& o) {
     std::string leaf = gguf::model_name(s.gguf);
-    for (const fs::path& f : {s.mtp, s.mmproj}) {
+    for (const fs::path& f : {s.mtp, s.mmproj, s.text_encoder}) {
         if (!f.empty()) leaf += "+" + gguf::model_name(f);
     }
+    const bool pipeline = !s.base.empty();
     std::string stamp;
     fs::path dir;
     if (!s.commit.empty()) {
         dir = o.cache / "packs" / s.folder / s.commit.substr(0, 12) / leaf;
+        stamp = s.pipeline_sources;
     } else {
-        stamp = identity({s.gguf, s.mtp, s.mmproj});
+        stamp = identity({s.gguf, s.mtp, s.mmproj, s.text_encoder}) + (pipeline ? folder_identity(s.base) : "");
         dir = o.cache / "packs" / "local" / sha256_hex(fs::canonical(s.gguf).string()).substr(0, 12) / leaf;
     }
-    const auto current = [&] {
-        return stamp.empty() ? fs::exists(dir / kPackManifest) : read_text(dir / kSourceStamp) == stamp;
-    };
-    if (!stamp.empty() && fs::exists(dir / kPackManifest) && !current()) {
+    const fs::path made = dir / (pipeline ? "model_index.json" : kPackManifest);
+    const auto current = [&] { return stamp.empty() ? fs::exists(made) : read_text(dir / kSourceStamp) == stamp; };
+    if (!stamp.empty() && fs::exists(made) && !current()) {
         log::info(s.gguf.filename().string(), " or a file imported with it changed: importing them again");
     }
     build_once(dir, current, [&](const fs::path& out) {
         log::info("importing ", s.gguf.filename().string(), " into ", dir.string());
-        gguf_import::ImportOptions io;
-        io.source = s.gguf;
-        io.mtp = s.mtp;
-        io.mmproj = s.mmproj;
-        io.output = out;
-        io.converter = o.converter;
-        gguf_import::import_gguf(io);
+        if (pipeline) {
+            gguf_import::ImageImportOptions io;
+            io.source = s.gguf;
+            io.base = s.base;
+            io.text_encoder = s.text_encoder;
+            io.output = out;
+            io.converter = o.converter;
+            gguf_import::import_image_gguf(io);
+        } else {
+            gguf_import::ImportOptions io;
+            io.source = s.gguf;
+            io.mtp = s.mtp;
+            io.mmproj = s.mmproj;
+            io.output = out;
+            io.converter = o.converter;
+            gguf_import::import_gguf(io);
+        }
         if (stamp.empty()) return;
         std::ofstream stamped(out / kSourceStamp, std::ios::binary);
         stamped << stamp;
@@ -277,7 +341,7 @@ SourceFiles source_files(const ModelSpec& spec, FileRole role, const SourceOptio
         if (!fs::is_regular_file(f)) fail("'", f.string(), "' is not a file");
         if (!gguf::has_gguf_magic(f)) fail("'", f.string(), "' is not a GGUF file");
     }
-    return spec.hf.empty() ? local_files(spec, role) : hub_files(spec, role, o);
+    return spec.hf.empty() ? local_files(spec, role, o) : hub_files(spec, role, o);
 }
 
 ModelSource model_dir(const SourceFiles& s, const SourceOptions& o) {

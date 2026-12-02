@@ -53,8 +53,18 @@ decoder from 64 latent channels to RGBA pixels at 16 times their size. Three thi
 - GGUF files are the default way to one card. Unsloth's Qwen-Image-2.1-GGUF holds the DiT alone, without any
   metadata (ComfyUI's layout); `convert <dit.gguf> <out> --base <pipeline> --text-encoder <qwen3vl.gguf>` makes a
   pipeline of it and a Qwen3-VL text decoder's file, each a pack of its own, the VAE, processor and scheduler from the
-  base. Q8_0 of the DiT is within the noise of fp16 arithmetic (diffusers: LPIPS 0.007 against bf16, where fp16
-  compute of the same weights gives 0.011), Q4_K_M is not (0.086): Q8_0 is the recipe's.
+  base. Like llama.cpp's `-hf` (which takes a model's vision tower from its repository), `-hf
+  unsloth/Qwen-Image-2.1-GGUF:Q8_0` finds the rest itself (hub/pipeline_source.h): the pipeline is the base_model
+  the DiT repository's model card names (unsloth's says Qwen/Qwen-Image-2.1), downloaded without the weights the GGUF
+  files stand in for; the text encoder's file is one of the release the pipeline's text encoder is
+  (QwenImage21Pipeline: Qwen/Qwen3-VL-8B-Instruct, its tensors as released) from that release's `-GGUF` repository
+  under the DiT repository's owner, else the release's own owner, at the DiT file's quantization, else Q8_0. Nothing
+  in the pipeline's files names its text encoder's release (its config is Qwen3-VL's, the shards' hashes are not the
+  release's), so that one fact is the importer's, and the import checks the file's metadata against the pipeline's
+  text_config whatever it is. Without such a file the pipeline's own text encoder is downloaded, and said so. The
+  pack is filed under the DiT repository's commit and imported again when the pipeline's or the text encoder's
+  repository moves. Q8_0 of the DiT is within the noise of fp16 arithmetic (diffusers: LPIPS 0.007 against bf16,
+  where fp16 compute of the same weights gives 0.011), Q4_K_M is not (0.086): Q8_0 is the recipe's.
 
 ## Evidence
 

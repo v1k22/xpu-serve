@@ -31,6 +31,7 @@ struct ImageRunnerOptions {
     // The decoder's windows: the most elements one of a window's values holds; 0 runs each stage over its whole
     // input; below 0 sizes them to the device memory left beside the weights (each stage whole where that fits).
     int64_t decoder_band_elements = -1;
+    std::string model_id;  // what /v1/models calls it; empty: the model directory's name
 };
 
 struct ImageRequest {
@@ -75,7 +76,7 @@ public:
     ImageRunner(const ImageRunner&) = delete;
     ImageRunner& operator=(const ImageRunner&) = delete;
 
-    const ImageModelSpec& spec() const { return model_->spec(); }
+    const ImageModelSpec& spec() const { return spec_; }
     // A generation; the request goes through resolve_image_request first.
     ImageResult generate(const ImageRequest& request);
     // The text encoder's rows of a prompt the denoiser reads (past the template's system turn) [N, D], and its ids.
@@ -92,6 +93,7 @@ private:
     Decoder& decoder(int64_t width, int64_t height, double* compile_ms);
 
     std::unique_ptr<ImageModel> model_;
+    ImageModelSpec spec_;  // the model's, under ImageRunnerOptions::model_id
     std::unique_ptr<tok::Tokenizer> tokenizer_;
     std::unique_ptr<Backend> backend_;
     ImageRunnerOptions options_;

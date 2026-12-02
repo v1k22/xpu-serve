@@ -2337,17 +2337,39 @@ bytes are identical.
 
 #### Qwen-Image 2.1 GGUF
 
-The default way to serve it on one 24 GB card: unsloth's DiT file at Q8_0 and a Qwen3-VL-8B-Instruct text decoder's
-file at Q8_0 (the release's text encoder is stock Qwen3-VL-8B-Instruct, byte for byte), imported into a pipeline with
-the release's VAE, processor and scheduler:
+The default way to serve it on one 24 GB card, as llama.cpp serves a GGUF model:
 
 ```bash
-hf download unsloth/Qwen-Image-2.1-GGUF qwen-image-2.1-Q8_0.gguf --local-dir ~/models/qi-gguf
-hf download unsloth/Qwen3-VL-8B-Instruct-GGUF Qwen3-VL-8B-Instruct-Q8_0.gguf --local-dir ~/models/qi-gguf
-xpu-serve convert ~/models/qi-gguf/qwen-image-2.1-Q8_0.gguf ~/models/qwen-image-q8 --base Qwen/Qwen-Image-2.1 \
-  --text-encoder ~/models/qi-gguf/Qwen3-VL-8B-Instruct-Q8_0.gguf
-xpu-serve serve ~/models/qwen-image-q8 --device GPU.0
+xpu-serve serve -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0 --device GPU.0
+xpu-serve run -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0 --device GPU.0 --prompt "A red fox asleep in snow" --out fox.png
+xpu-serve bench -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0 --device GPU.0 --size 2048x2048 --steps 2 --runs 2
 ```
+
+unsloth's file is the DiT alone, without even its config, so `-hf` finds the rest of the pipeline the first time and
+imports it into xpu-serve's cache once (`~/.cache/xpu-serve/packs/models--unsloth--Qwen-Image-2.1-GGUF/<commit>/`):
+
+- the pipeline its repository's model card names as `base_model`, `Qwen/Qwen-Image-2.1`: its VAE, processor,
+  scheduler and configs (1.3 GB), none of the release's DiT or text encoder weights;
+- the text encoder from `unsloth/Qwen3-VL-8B-Instruct-GGUF` at the DiT file's quantization, else its Q8_0 (the
+  release's text encoder is stock Qwen3-VL-8B-Instruct, its tensors as released; the import checks the file's
+  metadata against the release's text_config). For `:Q8_0` that is `Qwen3-VL-8B-Instruct-Q8_0.gguf`.
+
+`--text-encoder <file.gguf | org/name[:QUANT]>` names another text encoder file (unsloth's model card suggests
+`unsloth/Qwen3-VL-8B-Instruct-GGUF:UD-Q4_K_XL` beside a 4-bit DiT), `--base <dir | org/name>` another pipeline. A DiT
+file on disk works the same way with `--base` (the text encoder's file is taken from beside it):
+
+```bash
+xpu-serve serve ~/models/qi-gguf/qwen-image-2.1-Q8_0.gguf --base Qwen/Qwen-Image-2.1 --device GPU.0
+xpu-serve convert -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0 ~/models/qwen-image-q8   # the same pipeline, in a folder
+```
+
+Measured on b60-dgpu (2026-12-02), starting from an empty cache: the first `run -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0`
+downloaded 16.7 GB (the DiT 7.2, the text encoder 8.2, the release's VAE and configs 1.3), imported them and made its
+image in 552 s in all; the next `serve` listened after 16 s and served its first image once its warm-up had run (one
+1024 x 1024 image, 42 s). The image is bit-identical to the one of the pipeline `convert` makes from the same three
+files by hand, and `convert -hf` writes the same files as the cache's pack. Without a quantization (`-hf
+unsloth/Qwen-Image-2.1-GGUF`) it takes Q4_K_M, as llama.cpp does, and the text encoder's Q4_K_M with it (a step 1.04 s
+at 1024 x 1024; LPIPS 0.086 against bf16, where Q8_0 is 0.007, so `:Q8_0` is the recipe's).
 
 The pack is 17.7 GB (the DiT 7.2, the text encoder 8.2, the VAE 1.3 at fp32); on the device 15.4 GB of weights (the
 DiT 7.1 GiB, the text encoder 7.5, the decoder 0.5). Measured on one Arc Pro B60 (2026-12-01), 40 steps:

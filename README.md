@@ -517,7 +517,8 @@ A text-to-image pipeline (diffusers' layout: `model_index.json` and a folder a c
 images API, the one vLLM-Omni serves it behind, with vLLM-Omni's fields for the diffusion:
 
 ```bash
-xpu-serve serve -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU.1
+xpu-serve serve -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0 --device GPU.0   # one 24 GB card
+# the release at f16, on two: xpu-serve serve -hf Qwen/Qwen-Image-2.1 --device GPU.0 --text-encoder-device GPU.1
 curl -s http://127.0.0.1:8080/v1/images/generations -H 'Content-Type: application/json' -d '{
   "prompt": "A red fox asleep in fresh snow, ink wash painting", "size": "1024x1024", "seed": 42,
   "num_inference_steps": 40}' | python3 -c 'import json,sys,base64; r=json.load(sys.stdin);
@@ -538,9 +539,12 @@ open("fox.png","wb").write(base64.b64decode(r["data"][0]["b64_json"]))'
 - Qwen-Image 2.1 makes transparent images when the prompt asks for one (its model card's wording: "This is an RGBA
   image with transparency. ... The image has alpha channel and the background is transparent."); `background` in the
   reply says whether a pixel came out less than opaque.
-- From GGUF files: `convert <dit.gguf> <out> --base Qwen/Qwen-Image-2.1 --text-encoder <qwen3vl.gguf>` makes a
-  pipeline of unsloth's DiT file and a Qwen3-VL text decoder's file, the VAE and the processor taken from the release
-  (Q8_0 of both: 17.7 GB, one 24 GB card).
+- From GGUF files, as llama.cpp's `-hf` serves a GGUF model: `serve -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0 --device
+  GPU.0` downloads unsloth's DiT file, the pipeline its model card names as its base (`Qwen/Qwen-Image-2.1`: its
+  VAE, processor, scheduler and configs, none of its other weights) and the text encoder's file at the DiT's
+  quantization (`unsloth/Qwen3-VL-8B-Instruct-GGUF`, else Q8_0), and imports them into a pipeline in the cache once
+  (Q8_0 of both: 17.7 GB, one 24 GB card). `--base` and `--text-encoder` name others; a DiT file on disk takes
+  `--base` and the text encoder's file beside it; `convert` writes the same pipeline to a directory.
 - `run <dir> --prompt "..." --out fox.png [--size 1024x1024 --steps 40 --seed 42]` writes one image; `bench <dir>`
   times the text encoder, the prefix, a flow step and the decoder. Decision
   [0042](docs/decisions/0042-text-to-image.md) has the details.

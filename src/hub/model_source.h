@@ -6,7 +6,8 @@
 // names them or else as they are found beside it. A repository of the Hugging Face Hub (`-hf org/name[:QUANT]`) is
 // downloaded into the Hugging Face cache: a checkpoint is its snapshot (with a file its repository does not publish,
 // missing_companion_files, beside it), a GGUF file of it is imported as above with the companions the repository
-// publishes. docs/decisions/0021, 0030, 0031.
+// publishes; a GGUF file of an image pipeline's DiT with the pipeline and its text encoder's file, found as
+// pipeline_source.h says. docs/decisions/0021, 0030, 0031, 0042.
 
 #include <filesystem>
 #include <string>
@@ -34,6 +35,10 @@ struct ModelSpec {
     // the ones found beside it or published with it.
     std::filesystem::path mtp;
     std::filesystem::path mmproj;
+    // A GGUF file of an image pipeline's DiT: its pipeline (a directory, or org/name) and its text encoder's file (a
+    // GGUF file, or org/name[:QUANT]) the user names (--base, --text-encoder), in place of the ones found.
+    std::string base;
+    std::string text_encoder;
 };
 
 // What a spec names, on disk (for -hf, downloaded): a checkpoint's directory and the files it needs from other
@@ -45,6 +50,9 @@ struct SourceFiles {
     std::filesystem::path gguf;      // empty for a checkpoint
     std::filesystem::path mtp;       // a GGUF file's MTP head or drafter, when it has none in it
     std::filesystem::path mmproj;    // a GGUF file's vision tower, for a model whose importer reads one
+    std::filesystem::path base;      // a DiT's file: its pipeline's directory
+    std::filesystem::path text_encoder;  // a DiT's file: its text encoder's GGUF file; empty: the pipeline's own
+    std::string pipeline_sources;  // -hf: the repositories of `base` and `text_encoder`, at their commits
     std::string name;  // what /v1/models calls it: org/name[:QUANT], or a GGUF file's model name; empty for a directory
     // Every file a repository's at `commit` (-hf, none named by the user): what an import of them is filed under.
     std::string folder;  // the repository's cache folder name, `models--org--name`

@@ -246,6 +246,50 @@ std::string select_mtp_head(const RepoListing& l, const std::string& model_file)
     return {};
 }
 
+std::string quant_tag(const std::string& gguf_file) {
+    bool split = false;
+    const std::string stem = upper(gguf_stem(gguf_file, &split));
+    const size_t dash = stem.find_last_of("-.");
+    const std::string tag = dash == std::string::npos ? stem : stem.substr(dash + 1);
+    bool quant = false;
+    for (const char* lead : {"Q", "IQ", "TQ", "F16", "F32", "BF16", "MXFP"}) {
+        quant = quant || tag.rfind(lead, 0) == 0;
+    }
+    if (!quant || tag.size() < 2 || (tag[0] == 'Q' && !std::isdigit(static_cast<unsigned char>(tag[1])))) return {};
+    const bool dynamic = dash != std::string::npos && dash >= 3 && stem.compare(dash - 3, 4, "-UD-") == 0;
+    return dynamic ? "UD-" + tag : tag;
+}
+
+Selection select_by_quant(const RepoListing& l, const std::string& quant) {
+    std::vector<Candidate> cs;
+    for (const RepoFile& f : l.files) {
+        const std::string base = lower(basename(f.path));
+        if (extension(f.path) != ".gguf" || base.rfind("mmproj", 0) == 0 || base.rfind("imatrix", 0) == 0 ||
+            drafter_prefix(base) > 0) {
+            continue;
+        }
+        Candidate c;
+        c.path = f.path;
+        c.stem = gguf_stem(f.path, &c.split);
+        cs.push_back(std::move(c));
+    }
+    std::vector<Candidate> match;
+    for (const std::string& q : {quant, std::string("Q8_0")}) {
+        if (q.empty()) continue;
+        for (const Candidate& c : cs) {
+            // "Q4_K_M" names "<model>-Q4_K_M", not an Unsloth dynamic "<model>-UD-Q4_K_M"
+            if (has_quant(c.stem, q) && (upper(q).rfind("UD-", 0) == 0 || !has_quant(c.stem, "UD-" + q))) {
+                match.push_back(c);
+            }
+        }
+        if (!match.empty()) break;
+    }
+    if (match.empty() && models(cs) == 1) match = cs;
+    if (match.empty() || models(match) > 1) return {};
+    const std::vector<std::string> files = model_files(l, quant, match);
+    return {files, files.front()};
+}
+
 std::string select_projector(const RepoListing& l) {
     std::vector<std::string> files;
     for (const RepoFile& f : l.files) {

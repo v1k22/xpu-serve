@@ -139,5 +139,7 @@ void write_pack(const std::filesystem::path& out, ImportPlan& plan, const nlohma
 // A file of Qwen-Image 2.1's DiT (no metadata, the denoiser's tensors under "model.diffusion_model."), which only
 // import_image_gguf reads.
 bool is_image_denoiser_file(const gguf::File& file);
+// A file import_image_gguf reads as the text encoder: a Qwen3-VL text decoder's (qwen3vl).
+bool is_image_text_encoder_file(const gguf::File& file);
 
 }  // namespace xs::gguf_import

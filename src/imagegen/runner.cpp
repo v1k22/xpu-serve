@@ -138,7 +138,9 @@ std::unique_ptr<ImageRunner> ImageRunner::create(const std::filesystem::path& di
     std::unique_ptr<ImageRunner> r(new ImageRunner());
     r->options_ = options;
     r->model_ = load_image_model(dir);
-    const ImageModelSpec& s = r->model_->spec();
+    r->spec_ = r->model_->spec();
+    if (!options.model_id.empty()) r->spec_.id = options.model_id;
+    const ImageModelSpec& s = r->spec_;
     r->tokenizer_ = tok::Tokenizer::load(dir / s.tokenizer_dir);
     r->backend_ = make_backend(options.backend);
 

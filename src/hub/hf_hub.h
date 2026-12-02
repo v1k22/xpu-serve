@@ -49,6 +49,9 @@ struct RepoListing {
 // warning) and the cache has a snapshot of it. Errors name the repository and what to do (a token, a license to
 // accept on the Hub).
 RepoListing list_repo(const std::string& repo, const std::string& revision, const HubOptions& options);
+// list_repo, or nothing where the Hub has no such repository (or none the token can read) or, offline, the cache no
+// snapshot of it: a repository looked for rather than named.
+std::optional<RepoListing> find_repo(const std::string& repo, const std::string& revision, const HubOptions& options);
 
 // The snapshot directory of `listing` holding `paths` (each a RepoFile::path of it): what the cache lacks is downloaded
 // first, every file checked against its size and SHA-256.

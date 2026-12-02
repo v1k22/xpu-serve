@@ -116,10 +116,15 @@ fs::path repo_folder(const fs::path& cache, const std::string& repo) {
     return cache / name;
 }
 
-RepoListing list_repo(const std::string& repo, const std::string& revision, const HubOptions& o) {
+namespace {
+
+// list_repo; with `missing_ok`, nothing where there is no such repository (find_repo).
+std::optional<RepoListing> listing_of(const std::string& repo, const std::string& revision, const HubOptions& o,
+                                      bool missing_ok) {
     check_repo_name(repo);
     if (o.offline) {
         if (auto cached = cached_listing(repo, revision, o)) return *cached;
+        if (missing_ok) return std::nullopt;
         fail("offline (HF_HUB_OFFLINE) and the Hugging Face cache (", o.cache.string(), ") has no snapshot of ", repo,
              "@", revision);
     }
@@ -139,6 +144,9 @@ RepoListing list_repo(const std::string& repo, const std::string& revision, cons
         if (r.body.find("Revision Not Found") != std::string::npos || r.body.find("Invalid rev") != std::string::npos) {
             fail(repo, " has no revision '", revision, "'");
         }
+        // The Hub answers a repository it has not (or one the token cannot read) with a 401 without a token (an
+        // "Invalid username or password."), a 404 with one.
+        if (missing_ok) return std::nullopt;
         fail(repo, " was not found on ", o.endpoint,
              o.token.empty() ? ", or it is private: check the name, or set HF_TOKEN to a token that can read it"
                              : ", or the token in HF_TOKEN cannot read it");
@@ -169,6 +177,16 @@ RepoListing list_repo(const std::string& repo, const std::string& revision, cons
     }
     if (const auto gated = j.find("gated"); gated != j.end() && gated->is_string()) l.gated = gated->get<std::string>();
     return l;
+}
+
+}  // namespace
+
+RepoListing list_repo(const std::string& repo, const std::string& revision, const HubOptions& o) {
+    return *listing_of(repo, revision, o, false);
+}
+
+std::optional<RepoListing> find_repo(const std::string& repo, const std::string& revision, const HubOptions& o) {
+    return listing_of(repo, revision, o, true);
 }
 
 fs::path fetch_files(const RepoListing& l, const std::vector<std::string>& paths, const HubOptions& o) {

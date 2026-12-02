@@ -651,8 +651,9 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       decode 3.3 -> 2.1 s at 1024 x 1024, 9.7 -> 3.4 s at 1536 x 1024, 29 -> 10.6 s at 2048 x 2048
 - [ ] f16 activations in the decoder's convolutions (half its memory, bigger windows); a stage's input buffer freed
       once the stage is done
-- [ ] Serve a DiT's GGUF file by its path or `-hf unsloth/Qwen-Image-2.1-GGUF:Q8_0` (the base and the text decoder's
-      file found as companions, imported into the cache once)
+- [x] Serve a DiT's GGUF file by its path (`--base`) or `-hf unsloth/Qwen-Image-2.1-GGUF:Q8_0` (the base from its
+      model card, the text decoder's file at the DiT's quantization from unsloth/Qwen3-VL-8B-Instruct-GGUF, imported
+      into the cache once; hub/pipeline_source.h)
 - [ ] q8 / q4 packs of the release (`convert`: the denoiser's and the text encoder's matmuls; refused by name now)
 - [x] Attention over the image's tokens on the matrix engines at 65 to 70 TFLOPS (`sycl_long_attention.cpp`, five
       times FlashKernel's): a step 1.78 -> 1.17 s at 1024 x 1024 and 17.8 -> 6.3 s at 2048 x 2048 on one B60; a

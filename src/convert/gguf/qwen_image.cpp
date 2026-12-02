@@ -150,18 +150,22 @@ Json source_of(const gguf::File& f, std::string_view what) {
     return s;
 }
 
-// A file of the release into the pack: a hard link when the two share a file system, else a copy.
+// A file of the release into the pack: a hard link when the two share a file system, else a copy. A link is to the
+// file itself (a Hugging Face snapshot's files are relative links to its blobs, which a hard link to the link would
+// leave dangling).
 void place(const fs::path& from, const fs::path& to) {
     fs::create_directories(to.parent_path());
+    const fs::path file = fs::canonical(from);
     std::error_code ec;
-    fs::create_hard_link(from, to, ec);
-    if (ec) fs::copy_file(from, to);
+    fs::create_hard_link(file, to, ec);
+    if (ec) fs::copy_file(file, to);
 }
 
 void place_folder(const fs::path& from, const fs::path& to) {
     XS_CHECK(fs::is_directory(from), "qwen-image: the pipeline has no ", from.filename().string(), " folder");
     for (const auto& e : fs::recursive_directory_iterator(from)) {
-        if (e.is_regular_file()) place(e.path(), to / fs::relative(e.path(), from));
+        // lexically: fs::relative follows a snapshot's link to its blob, out of the folder
+        if (e.is_regular_file()) place(e.path(), to / e.path().lexically_relative(from));
     }
 }
 
@@ -174,6 +178,16 @@ uint64_t folder_bytes(const fs::path& dir) {
 }
 
 }  // namespace
+
+std::string image_text_encoder_release(const fs::path& base) {
+    const Json index = read_ordered(base / "model_index.json");
+    return index.value("_class_name", "") == "QwenImage21Pipeline" ? "Qwen/Qwen3-VL-8B-Instruct" : "";
+}
+
+bool is_image_text_encoder_file(const gguf::File& file) {
+    const gguf::Value* arch = file.find("general.architecture");
+    return arch != nullptr && arch->as_string() == "qwen3vl";
+}
 
 bool is_image_denoiser_file(const gguf::File& file) {
     return file.find("general.architecture") == nullptr &&

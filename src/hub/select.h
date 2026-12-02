@@ -46,4 +46,13 @@ std::string select_mtp_head(const RepoListing& listing, const std::string& model
 // f32, else the first; empty when the repository has none.
 std::string select_projector(const RepoListing& listing);
 
+// The quantization tag a GGUF file's name ends in ("qwen-image-2.1-Q8_0.gguf": Q8_0; "...-UD-Q4_K_XL.gguf":
+// UD-Q4_K_XL); empty when its last word is none (a tag starts Q, IQ, TQ, F16, F32, BF16 or MXFP).
+std::string quant_tag(const std::string& gguf_file);
+
+// The model file of `quant` among a listing's GGUF files (never a vision tower, an importance matrix or a drafter),
+// else its Q8_0, else its one model: an image pipeline's text encoder at its DiT file's quantization. Empty when there
+// is none.
+Selection select_by_quant(const RepoListing& listing, const std::string& quant);
+
 }  // namespace xs::hub
