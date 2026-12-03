@@ -2552,18 +2552,25 @@ p50 of 3:
 
 | | a frame (46 ms of audio) | backbone | code predictor | real-time factor | first audio | a player waits |
 |---|---|---|---|---|---|---|
-| GGUF Q8_0 | 36.4 ms | 13.8 ms | 22.6 ms | 0.89 | 687 ms | never |
-| GGUF BF16 | 44.7 ms | 22.1 ms | 22.7 ms | 1.07 | 792 ms | 44 times, 2.2 s |
-| release | 47.2 ms | 22.5 ms | 24.7 ms | 1.13 | 831 ms | 47 times, 4.3 s |
+| GGUF Q8_0 | 34.8 ms | 14.2 ms | 20.6 ms | 0.86 | 668 ms | never |
+| GGUF BF16 | 43.1 ms | 22.5 ms | 20.6 ms | 1.04 | 765 ms | 35 times, 1.1 s |
+| release | 43.0 ms | 22.4 ms | 20.6 ms | 1.04 | 768 ms | 33 times, 1.0 s |
 
 (2026-12-03, the xs container, oneAPI 2026.2, driver 25.44; the player starts 100 ms after the first piece.) Only
 Q8_0 is faster than real time, so only it streams without gaps; a reply that is not streamed plays whole either way.
 The codec takes about 0.1 s a second of audio. Cloning
 adds the reference's encoding once per clip (cached by voice, or by the clip's content): 1.1 s, the encoder's
-convolutions running over the longest clip (30 s). The code predictor is two thirds of a frame: nine steps, each
-reading its 0.8 GB of bfloat16 weights (the publishers keep it in BF16 in both forms). Next: the nine steps as one
-program with the sampling on the device, a q8 predictor, the codec's 1-D convolutions on a kernel of their own (now
-the generic im2col path), buckets for the reference encoder (TODO.md).
+convolutions running over the longest clip (30 s).
+
+- **The code predictor's nine steps are one program** (`kPredictorFrame`), each code drawn on the device by the
+  `Sample` op from the host sampler's own stream (`Sampler::uniform`): no round trip a code. With the steps a program
+  each and the draws on the host, the predictor took 22.6 ms a frame (Q8_0) to 24.7 ms (release); now 20.6 ms. Its
+  device time is the weight reads: 19.1 of 22.2 ms is its matmuls, the bfloat16 weights read at 370 to 410 GB/s
+  (0.8 GB a step, the B60's 456 GB/s), RoPE, attention, norms and the nine draws (0.46 ms) the rest. At f32 a
+  sampled utterance's 64 frames equal the host steps' (seed 42); at f16 they part after 19 frames (the program keeps
+  the predictor's keys in f32, a slot in f16), the same distribution. Greedy frames still equal fish-speech's.
+- Next: a q8 predictor (half the bytes; opt-in, as the publishers keep it in BF16), the codec's 1-D convolutions on a
+  kernel of their own (now the generic im2col path), buckets for the reference encoder (TODO.md).
 
 ## Robot policy
 

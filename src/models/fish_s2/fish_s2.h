@@ -116,6 +116,8 @@ public:
     void backbone_inputs(const SpeechRows& rows, int64_t begin, int64_t end, TensorMap& inputs) const override;
     void predictor_first_inputs(const HostTensor& hidden, int32_t code0, TensorMap& inputs) const override;
     void predictor_next_inputs(int64_t index, int32_t code, TensorMap& inputs) const override;
+    void predictor_frame_inputs(const HostTensor& hidden, int32_t code0, HostTensor draws,
+                                TensorMap& inputs) const override;
     void codec_latent_inputs(std::span<const int32_t> codes, int64_t begin, int64_t end,
                              TensorMap& inputs) const override;
     void codec_audio_inputs(const HostTensor& latent, TensorMap& inputs) const override;
@@ -125,6 +127,7 @@ public:
 private:
     graph::Graph backbone() const;
     graph::Graph predictor(bool first) const;
+    graph::Graph predictor_frame() const;
     graph::Graph codec_latent() const;
 
     Config cfg_;

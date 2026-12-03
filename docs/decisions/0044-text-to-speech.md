@@ -69,6 +69,12 @@ frames equal at f32 and f16; with two voices the model made as references, 15 of
 speaker's reference (ECAPA), and swapped references swap them. The BF16
 GGUF pack's 950 tensors are the release's within bfloat16 rounding; its codec (some weights in float16) gives 59 dB.
 Every reply of the API test (five formats, two streams, a speed change, cloning both ways) was transcribed back by
-Qwen3-ASR-1.7B served by xpu-serve. B60, f16: a frame (46 ms of audio) takes 36.9 ms from the Q8_0 file (backbone
-12.7, code predictor 24.1), 45 ms from BF16 weights; first streamed audio 0.69 s, and a player that starts 100 ms
+Qwen3-ASR-1.7B served by xpu-serve. B60, f16: a frame (46 ms of audio) takes 34.8 ms from the Q8_0 file (backbone
+14.2, code predictor 20.6), 43 ms from BF16 weights; first streamed audio 0.67 s, and a player that starts 100 ms
 after it never waits (Q8_0, a 35 s paragraph); the codec about 0.1 s a second of audio.
+
+The predictor's nine steps became one program (a program a step and the draws on the host before: 22.6 ms a frame,
+now 20.6): the graph op `Sample` draws each code on the device from a uniform draw the host's sampler makes from its
+own stream, so a seed still gives the same audio every run, and at f32 the same frames as the host steps (64 of 64
+sampled). The drawing is the host Sampler's, step for step (cpu-ref in f64 equal on 2880 of 2880 draws; the device in
+f32 on 2879). The remaining predictor time is its weight reads at 80 to 90 % of the B60's bandwidth.

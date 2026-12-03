@@ -98,7 +98,18 @@ enum class OpKind : uint8_t {
     BufferRead,  // (at [1] i32) -> the buffer's BufferAttrs::rows rows along its axis from row at[0], f32; see below
     Snake,       // (x, alpha [C], beta [C]) -> x + beta[c] sin(alpha[c] x)^2, c the index along AxisAttrs::axis (of
                  // static size C): DAC's Snake activation (beta = 1 / (alpha + 1e-9) there), f32
+    Sample,      // (logits [R, N] f32, draws [R, 4] f32) -> [R] i32: a token of each row drawn as the host's Sampler
+                 // draws it, on the device (a decoding loop unrolled in one program); see below
 };
+
+// Sample: row r's draw is (u, temperature, top_k, top_p), u in [0, 1) the uniform draw the host's Sampler would make
+// (Sampler::uniform); the token is the one Sampler::sample returns for those logits without penalties or min_p.
+// Greedy (temperature <= 0 or top_k == 1): the first of the largest logits. Otherwise the candidates are every token in
+// index order when top_k <= 0 (or >= N) and top_p >= 1; else the tokens sorted by logit (larger first, equal logits
+// the lower index first), the first top_k of them, cut after the first whose running weight reaches top_p of their
+// total. A token weighs exp((logit - largest) / temperature); the one drawn is the first candidate whose running
+// weight passes u times the candidates' total. Computed in f32 on a device (the host's Sampler in f64), so a draw
+// within rounding of a boundary may land on its neighbour.
 
 // Buffers (BufferWrite, BufferRead): a tensor of BufferAttrs::shape that the session keeps on its device between
 // runs under BufferAttrs::label, for all of its programs (not a sequence's: no reset, truncate or snapshot touches
@@ -399,6 +410,8 @@ public:
     Value conv2d(Value x, Value w, Value bias, const Conv2dAttrs& attrs);
     // Snake over `axis` (the channels: 1 of an [N, C, H, W] map), alpha and beta [C].
     Value snake(Value x, Value alpha, Value beta, int axis);
+    // A token of each row of logits [R, N], draws [R, 4] (see Sample).
+    Value sample(Value logits, Value draws);
     Value stream_mix(Value m, Value x);
     // m @ x plus the outer product of a and y: out[..., p, :] += a[..., p] y[..., :].
     Value stream_mix(Value m, Value x, Value a, Value y);

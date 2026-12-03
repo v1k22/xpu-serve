@@ -626,6 +626,8 @@ class CpuProgram {
                 auto [top_values, top_indices] = cpu_ref::topk(f32(0), std::get<graph::TopKAttrs>(n.attrs).k);
                 return {std::move(top_values), std::move(top_indices)};
             }
+            case OpKind::Sample:
+                return {cpu_ref::sample(f32(0), f32(1))};
             case OpKind::ReduceSum:
                 return {cpu_ref::reduce_sum(f32(0), std::get<graph::AxisAttrs>(n.attrs).axis)};
             case OpKind::ExpertMatMul:

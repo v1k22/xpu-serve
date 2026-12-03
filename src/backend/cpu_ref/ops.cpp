@@ -6,6 +6,7 @@
 #include <functional>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <vector>
 
 #include "util/error.h"
@@ -717,6 +718,72 @@ std::pair<HostTensor, HostTensor> topk(const HostTensor& x, int64_t k) {
         }
     }
     return {std::move(values), std::move(indices)};
+}
+
+HostTensor sample(const HostTensor& logits, const HostTensor& draws) {
+    check_f32(logits, "sample logits");
+    check_f32(draws, "sample draws");
+    XS_CHECK(logits.rank() == 2 && draws.shape() == (Dims{logits.dim(0), 4}), "sample of logits ",
+             dims_to_string(logits.shape()), " with draws ", dims_to_string(draws.shape()));
+    const int64_t rows = logits.dim(0);
+    const auto n = static_cast<size_t>(logits.dim(1));
+    HostTensor out(DType::I32, {rows});
+    std::vector<int32_t> order(n);
+    std::vector<double> weights;
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* l = logits.data<float>() + r * static_cast<int64_t>(n);
+        const float* d = draws.data<float>() + r * 4;
+        const float u = d[0], temperature = d[1], top_p = d[3];
+        const auto top_k = static_cast<int64_t>(d[2]);
+        int32_t& token = out.data<int32_t>()[r];
+        if (temperature <= 0.0f || top_k == 1) {
+            token = static_cast<int32_t>(std::max_element(l, l + n) - l);
+            continue;
+        }
+        // Sampler::distribution, then Sampler::draw.
+        const size_t k = top_k > 0 ? std::min(n, static_cast<size_t>(top_k)) : n;
+        std::iota(order.begin(), order.end(), 0);
+        float largest = *std::max_element(l, l + n);
+        weights.clear();
+        double total = 0.0;
+        const auto weight = [&](int32_t t) {
+            return std::exp((static_cast<double>(l[t]) - largest) / static_cast<double>(temperature));
+        };
+        size_t kept_n = n;
+        if (k == n && top_p >= 1.0f) {
+            for (size_t t = 0; t < n; ++t) {
+                weights.push_back(weight(static_cast<int32_t>(t)));
+                total += weights.back();
+            }
+        } else {
+            std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
+                              [&](int32_t a, int32_t b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+            largest = l[order[0]];
+            double all = 0.0;
+            for (size_t i = 0; i < k; ++i)
+                all += weight(order[i]);
+            for (size_t i = 0; i < k; ++i) {
+                weights.push_back(weight(order[i]));
+                total += weights.back();
+                if (top_p < 1.0f && total / all >= top_p) break;
+            }
+            kept_n = weights.size();
+        }
+        double left = static_cast<double>(u) * total;
+        size_t last = 0;
+        token = order[0];
+        for (size_t i = 0; i < kept_n; ++i) {
+            if (weights[i] <= 0.0) continue;
+            if (left < weights[i]) {
+                last = i;
+                break;
+            }
+            left -= weights[i];
+            last = i;
+        }
+        token = order[last];
+    }
+    return out;
 }
 
 HostTensor reduce_sum(const HostTensor& x, int axis) {

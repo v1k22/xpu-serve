@@ -23,6 +23,12 @@ public:
     int32_t verify(std::span<float> logits, std::span<const int32_t> prompt, std::span<const int32_t> generated,
                    int32_t draft);
 
+    // The uniform draw in [0, 1) the next non-greedy sample() would make (its token is where u times its candidates'
+    // total weight falls), taken from the same stream: for a sampler on a device (graph.h Sample) that this sampler's
+    // stream drives. Greedy sampling draws nothing.
+    double uniform() { return std::uniform_real_distribution<double>(0.0, 1.0)(rng_); }
+    bool greedy() const { return params_.temperature <= 0.0f || params_.top_k == 1; }
+
     // False when sample() and verify() return the largest logit's index whatever the history (greedy, no penalties):
     // a row's argmax then stands for its logits.
     bool needs_logits() const { return !greedy() || penalizes(); }
@@ -35,7 +41,6 @@ public:
 private:
     void apply_penalties(std::span<float> logits, std::span<const int32_t> prompt,
                          std::span<const int32_t> generated) const;
-    bool greedy() const { return params_.temperature <= 0.0f || params_.top_k == 1; }
     // The candidates sample() draws from: order_[i] with weight weights_[i] (unnormalized). Returns their sum.
     double distribution(std::span<const float> logits);
     // A candidate drawn by weight, the weights summing to `total`.

@@ -96,11 +96,15 @@ public:
     //    "logits" [1, codebook_sizes[1]] (the predictor's KV slots, cut back to none before each frame);
     //  kPredictorNext: the next step, the code just picked (codebook j - 1's), output "logits" [1, codebook_sizes[j]];
     //  kCodecLatent: frames [kT] through the codec's first part (KV slots, positions from the utterance's first frame),
-    //    output "latent" [T, latent_width].
+    //    output "latent" [T, latent_width];
+    //  kPredictorFrame: a frame's predictor steps in one program, each code drawn on the device (graph.h Sample) from
+    //    its row of "draws" [codebooks - 1, 4], output "codes" [codebooks - 1] i32 (codebooks 1 on); what
+    //    kPredictorFirst and kPredictorNext give with those draws on the host, without a round trip a code.
     static constexpr size_t kBackbone = 0;
     static constexpr size_t kPredictorFirst = 1;
     static constexpr size_t kPredictorNext = 2;
     static constexpr size_t kCodecLatent = 3;
+    static constexpr size_t kPredictorFrame = 4;
     virtual std::vector<graph::Graph> programs() const = 0;
     // The codec's audio part over a window of `rows` latent rows (more than codec_halo): input "latent" [rows,
     // latent_width], output "audio" [rows * samples_per_frame].
@@ -121,6 +125,9 @@ public:
     // The predictor's: `hidden` [1, width] and codebook 0's code; then codebook `index - 1`'s code (index >= 2).
     virtual void predictor_first_inputs(const HostTensor& hidden, int32_t code0, TensorMap& inputs) const = 0;
     virtual void predictor_next_inputs(int64_t index, int32_t code, TensorMap& inputs) const = 0;
+    // kPredictorFrame's: `hidden` [1, width], codebook 0's code and `draws` [codebooks - 1, 4].
+    virtual void predictor_frame_inputs(const HostTensor& hidden, int32_t code0, HostTensor draws,
+                                        TensorMap& inputs) const = 0;
     // The codec's first part over frames [begin, end) of `codes` (codebooks a frame), at positions begin, ...
     virtual void codec_latent_inputs(std::span<const int32_t> codes, int64_t begin, int64_t end,
                                      TensorMap& inputs) const = 0;

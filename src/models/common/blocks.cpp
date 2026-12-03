@@ -232,7 +232,25 @@ AttentionOut attention(Graph& g, const AttentionSpec& s, const AttentionParts& p
         }
     }
     Value o;
-    if (s.groups.valid()) {
+    if (!s.kv_cache && s.attrs.causal && shared_kv == nullptr) {  // unrolled decoding: after the prior rows, causal
+        XS_CHECK(t != graph::kT && s.attrs.sliding_window == 0 && !s.groups.valid() && !s.reach.valid(),
+                 "attention: unrolled causal rows take a static T, no window, groups or reach");
+        int64_t before = 0;
+        if (s.prior_kv.first.valid()) {
+            before = g.type(s.prior_kv.first).shape[0];
+            r.kv = {g.concat({s.prior_kv.first, r.kv.first}, 0), g.concat({s.prior_kv.second, r.kv.second}, 0)};
+        }
+        graph::AttentionAttrs each = s.attrs;
+        each.causal = false;  // row i sees the prior rows and the step's 0 to i: every key it is given
+        std::vector<Value> rows;
+        for (int64_t i = 0; i < t; ++i) {
+            const int64_t keys = before + i + 1;
+            const Value k = keys == before + t ? r.kv.first : g.slice(r.kv.first, 0, 0, keys);
+            const Value v = keys == before + t ? r.kv.second : g.slice(r.kv.second, 0, 0, keys);
+            rows.push_back(g.attention(t == 1 ? q : g.slice(q, 0, i, i + 1), k, v, each));
+        }
+        o = rows.size() == 1 ? rows[0] : g.concat(rows, 0);
+    } else if (s.groups.valid()) {
         o = g.attention_in_groups(q, r.kv.first, r.kv.second, s.groups, s.attrs);
     } else if (s.reach.valid()) {
         graph::AttentionAttrs reaching = s.attrs;

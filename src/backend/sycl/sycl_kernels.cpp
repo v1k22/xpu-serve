@@ -1292,6 +1292,114 @@ size_t topk_scratch(int64_t rows, int64_t width) {
     return static_cast<size_t>(rows * topk_blocks_per_lane(width) * kSubGroup) * (sizeof(float) + sizeof(int32_t));
 }
 
+void sample(sycl::queue& q, const float* logits, const float* draws, int32_t* tokens, int64_t rows, int64_t width) {
+    XS_CHECK(width >= 1 && width <= kSampleMaxWidth, "sycl sample: rows of ", width, " logits (at most ",
+             kSampleMaxWidth, ")");
+    constexpr int kGroup = 256;
+    int64_t padded = 1;
+    while (padded < width) padded *= 2;
+    syclex::submit(q, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> key(sycl::range<1>(static_cast<size_t>(padded)), h);
+        sycl::local_accessor<int32_t, 1> idx(sycl::range<1>(static_cast<size_t>(padded)), h);
+        sycl::local_accessor<float, 1> run(sycl::range<1>(static_cast<size_t>(padded)), h);
+        syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(rows * kGroup), kGroup), [=](sycl::nd_item<1> it) {
+            constexpr float kLowest = -std::numeric_limits<float>::infinity();
+            const auto group = it.get_group();
+            const auto r = static_cast<int64_t>(it.get_group(0));
+            const auto lane = static_cast<int64_t>(it.get_local_id(0));
+            const float* l = logits + r * width;
+            const float u = draws[r * 4], temperature = draws[r * 4 + 1], top_p = draws[r * 4 + 3];
+            const auto top_k = static_cast<int64_t>(draws[r * 4 + 2]);
+            // The first of the largest logits.
+            const auto argmax = [&](int64_t n, bool shared) {
+                float best = kLowest;
+                int64_t at = n;
+                for (int64_t i = lane; i < n; i += kGroup) {
+                    const float v = shared ? key[i] : l[i];
+                    if (at == n || v > best) {
+                        best = v;
+                        at = i;
+                    }
+                }
+                const float m = sycl::reduce_over_group(group, best, sycl::maximum<float>());
+                return std::pair{m, sycl::reduce_over_group(group, at < n && best == m ? at : n,
+                                                            sycl::minimum<int64_t>())};
+            };
+            if (temperature <= 0.0f || top_k == 1) {
+                const int64_t at = argmax(width, false).second;
+                if (lane == 0) tokens[r] = static_cast<int32_t>(at);
+                return;
+            }
+            const int64_t k = top_k > 0 ? std::min(width, top_k) : width;
+            const bool in_order = k == width && top_p >= 1.0f;  // every token, in index order: no sort
+            for (int64_t i = lane; i < padded; i += kGroup) {
+                key[i] = i < width ? l[i] : kLowest;
+                idx[i] = static_cast<int32_t>(i);
+            }
+            sycl::group_barrier(group);
+            if (!in_order) {
+                // Bitonic sort: larger logits first, equal ones the lower index first (the padding last).
+                for (int64_t size = 2; size <= padded; size *= 2) {
+                    for (int64_t stride = size / 2; stride > 0; stride /= 2) {
+                        for (int64_t t = lane; t < padded / 2; t += kGroup) {
+                            const int64_t a = (t / stride) * 2 * stride + t % stride;
+                            const int64_t b = a + stride;
+                            const auto before = [&](int64_t x, int64_t y) {
+                                return key[x] > key[y] || (key[x] == key[y] && idx[x] < idx[y]);
+                            };
+                            if ((a & size) == 0 ? before(b, a) : before(a, b)) {
+                                const float kv = key[a];
+                                key[a] = key[b];
+                                key[b] = kv;
+                                const int32_t iv = idx[a];
+                                idx[a] = idx[b];
+                                idx[b] = iv;
+                            }
+                        }
+                        sycl::group_barrier(group);
+                    }
+                }
+            }
+            const int64_t n = in_order ? width : k;  // the candidates, in key's order
+            const float largest = in_order ? argmax(width, true).first : key[0];
+            // Weights and their running sum: each lane a contiguous chunk, the chunks' sums scanned.
+            const int64_t chunk = (n + kGroup - 1) / kGroup;
+            const int64_t lo = std::min(n, lane * chunk), hi = std::min(n, lo + chunk);
+            float sum = 0.0f;
+            for (int64_t i = lo; i < hi; ++i) {
+                sum += sycl::exp((key[i] - largest) / temperature);
+                run[i] = sum;
+            }
+            const float before = sycl::exclusive_scan_over_group(group, sum, sycl::plus<float>());
+            for (int64_t i = lo; i < hi; ++i)
+                run[i] += before;
+            sycl::group_barrier(group);
+            // The cut: the first candidate whose running weight reaches top_p of the total.
+            int64_t cut = n - 1;
+            if (!in_order && top_p < 1.0f) {
+                const float reach = top_p * run[n - 1];
+                int64_t first = n;
+                for (int64_t i = lo; i < hi && first == n; ++i) {
+                    if (run[i] >= reach) first = i;
+                }
+                cut = std::min(n - 1, sycl::reduce_over_group(group, first, sycl::minimum<int64_t>()));
+            }
+            // The draw: the first candidate whose running weight passes u times the kept total (else the last one
+            // with any weight, where rounding put the draw).
+            const float left = u * run[cut];
+            int64_t first = n, last = -1;
+            for (int64_t i = lo; i <= std::min(hi - 1, cut); ++i) {
+                const float w = run[i] - (i > 0 ? run[i - 1] : 0.0f);
+                if (w > 0.0f) last = i;
+                if (first == n && run[i] > left && w > 0.0f) first = i;
+            }
+            first = sycl::reduce_over_group(group, first, sycl::minimum<int64_t>());
+            last = sycl::reduce_over_group(group, last, sycl::maximum<int64_t>());
+            if (lane == 0) tokens[r] = idx[first < n ? first : std::max<int64_t>(last, 0)];
+        });
+    });
+}
+
 void topk(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width, int64_t k,
           void* scratch) {
     if (topk_wide(rows, width)) {

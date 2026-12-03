@@ -152,6 +152,10 @@ struct AttentionSpec {
                                   // pair_axes); invalid: none
     graph::Value reach;           // [T] i32: causal attention whose query t also sees the step's next reach[t] keys
                                   // (Graph::attention_reaching: an image's tokens both ways); invalid: none
+    // Decoding unrolled in one program (kv_cache false, attrs.causal, a static T, no window): the keys and values of
+    // the rows before the step's, static [P, kv_heads, head_dim] (invalid: none). The step's rows attend causally to
+    // them and to each other, one attention a row; AttentionOut::kv holds them with the step's (the next step's).
+    std::pair<graph::Value, graph::Value> prior_kv;
 };
 
 struct AttentionParts {

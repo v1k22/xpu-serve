@@ -103,6 +103,7 @@ std::vector<Graph> Model::programs() const {
     out.push_back(predictor(true));
     out.push_back(predictor(false));
     out.push_back(codec_latent());
+    out.push_back(predictor_frame());
     return out;
 }
 
@@ -178,6 +179,63 @@ Graph Model::predictor(bool first) const {
     }
     const Value last = g.slice(g.rms_norm(x, w("norm.weight"), static_cast<float>(p.rms_norm_eps)), 0, -1);
     g.output("logits", g.matmul(last, w("head.weight")));
+    return g;
+}
+
+// The predictor's nine steps of a frame in one program: rows at positions 0 (the backbone's state) and 1 (codebook 0's
+// code's embedding), then one a step, the code just drawn (Sample, on the device); each layer's keys and values carried
+// from step to step as values, not a KV slot. The same layers as predictor()'s, step for step.
+Graph Model::predictor_frame() const {
+    const PredictorConfig& p = cfg_.predictor;
+    const std::string P = names::kPredictor;
+    const int64_t steps = p.num_codebooks - 1;
+    Graph g;
+    const auto w = [&](const std::string& name) { return g.weight(*weights_, P + name); };
+    const Value hidden = g.input("hidden", DType::F32, {1, p.hidden_size});
+    const Value code0 = g.input("code0", DType::I32, {1});
+    const Value draws = g.input("draws", DType::F32, {steps, 4});
+    const Value freq = g.constant(blocks::rope_inv_freq(p.rope_theta, p.head_dim, p.head_dim / 2, p.head_dim / 2));
+    const auto positions = [&](std::vector<int32_t> at) {
+        const auto n = static_cast<int64_t>(at.size());
+        return g.constant(HostTensor::from_vector(DType::I32, {n}, std::move(at)));
+    };
+    std::vector<std::pair<Value, Value>> kv(static_cast<size_t>(p.num_layers));
+    Value x = g.concat({hidden, g.gather(w("embed_tokens.weight"), code0)}, 0);
+    std::vector<Value> codes;
+    for (int64_t j = 1; j <= steps; ++j) {
+        const Value pos = j == 1 ? positions({0, 1}) : positions({static_cast<int32_t>(j)});
+        for (int64_t i = 0; i < p.num_layers; ++i) {
+            const std::string L = "layers." + std::to_string(i) + ".";
+            Graph::Scope s(g, "predictor.step" + std::to_string(j) + ".layers." + std::to_string(i));
+            blocks::AttentionSpec spec;
+            spec.heads = p.num_heads;
+            spec.kv_heads = p.num_kv_heads;
+            spec.head_dim = p.head_dim;
+            spec.attrs.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(p.head_dim)));
+            spec.rope_interleaved = !cfg_.rope_rotate_half;
+            spec.kv_cache = false;
+            spec.prior_kv = kv[static_cast<size_t>(i)];
+            blocks::AttentionParts parts;
+            parts.q = blocks::matmul_by(g, w(L + "self_attn.q_proj.weight"));
+            parts.k = blocks::matmul_by(g, w(L + "self_attn.k_proj.weight"));
+            parts.v = blocks::matmul_by(g, w(L + "self_attn.v_proj.weight"));
+            parts.o = blocks::matmul_by(g, w(L + "self_attn.o_proj.weight"));
+            const auto eps = static_cast<float>(p.rms_norm_eps);
+            const blocks::AttentionOut a =
+                blocks::attention(g, spec, parts, g.rms_norm(x, w(L + "input_layernorm.weight"), eps), pos, freq);
+            kv[static_cast<size_t>(i)] = a.kv;
+            x = g.add(x, a.out);
+            const Value m = g.rms_norm(x, w(L + "post_attention_layernorm.weight"), eps);
+            x = g.add(x, blocks::gated_mlp(g, m, blocks::matmul_by(g, w(L + "mlp.gate_proj.weight")),
+                                           blocks::matmul_by(g, w(L + "mlp.up_proj.weight")),
+                                           blocks::matmul_by(g, w(L + "mlp.down_proj.weight")), blocks::Act::Silu));
+        }
+        const Value last = g.slice(g.rms_norm(x, w("norm.weight"), static_cast<float>(p.rms_norm_eps)), 0, -1);
+        const Value code = g.sample(g.matmul(last, w("head.weight")), g.slice(draws, 0, j - 1, j));
+        codes.push_back(code);
+        if (j < steps) x = g.gather(w("embed_tokens.weight"), code);
+    }
+    g.output("codes", g.concat(codes, 0));
     return g;
 }
 
@@ -287,6 +345,18 @@ void Model::predictor_first_inputs(const HostTensor& hidden, int32_t code0, Tens
     inputs["use_code"] = HostTensor::from_vector(DType::F32, {2, 1}, std::vector<float>{0.0f, 1.0f});
     inputs["code"] = HostTensor::from_vector(DType::I32, {2}, std::vector<int32_t>{0, code0});
     inputs["positions"] = HostTensor::from_vector(DType::I32, {2}, std::vector<int32_t>{0, 1});
+}
+
+void Model::predictor_frame_inputs(const HostTensor& hidden, int32_t code0, HostTensor draws, TensorMap& inputs) const {
+    const int64_t d = cfg_.predictor.hidden_size;
+    XS_CHECK(hidden.numel() == d && hidden.dtype() == DType::F32, "fish_s2: the predictor's state is ",
+             dims_to_string(hidden.shape()));
+    XS_CHECK(draws.shape() == (Dims{cfg_.predictor.num_codebooks - 1, 4}), "fish_s2: predictor draws of ",
+             dims_to_string(draws.shape()));
+    inputs["hidden"] =
+        HostTensor::from_vector(DType::F32, {1, d}, std::vector<float>(hidden.data<float>(), hidden.data<float>() + d));
+    inputs["code0"] = HostTensor::from_vector(DType::I32, {1}, std::vector<int32_t>{code0});
+    inputs["draws"] = std::move(draws);
 }
 
 void Model::predictor_next_inputs(int64_t index, int32_t code, TensorMap& inputs) const {

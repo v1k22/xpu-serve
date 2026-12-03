@@ -313,6 +313,33 @@ TEST_SUITE("speech parity" * doctest::skip(!enabled())) {
         }
     }
 
+    TEST_CASE("the predictor's steps in one program draw the host steps' codes for a seed") {
+        // The frame program draws on the device from the host sampler's stream: the frames of a sampled utterance
+        // (vLLM-Omni's sampling, seed 42) equal the host steps' until a draw lands within rounding of a boundary.
+        const auto m = manifest();
+        xs::SpeechRequest r;
+        r.text = m["text"];
+        r.sampling = xs::load_speech_model(speech_dir())->spec().sampling;
+        r.max_frames = 64;
+        std::vector<int32_t> host, device;
+        for (const bool on_device : {false, true}) {
+            xs::SpeechRunnerOptions o = runner_options();
+            o.predictor_on_device = on_device;
+            auto runner = xs::SpeechRunner::create(speech_dir(), o);
+            (on_device ? device : host) = runner->generate(r).codes;
+        }
+        const int64_t n_cb = 10;
+        const int64_t frames = static_cast<int64_t>(std::min(host.size(), device.size())) / n_cb;
+        int64_t same = 0;
+        while (same < frames && std::equal(device.begin() + same * n_cb, device.begin() + (same + 1) * n_cb,
+                                           host.begin() + same * n_cb)) {
+            ++same;
+        }
+        MESSAGE("predictor on the device: ", same, " of ", frames, " sampled frames equal the host steps' from the ",
+                "start (", host.size() / n_cb, " and ", device.size() / n_cb, " frames)");
+        CHECK(same >= std::min<int64_t>(frames, 16));
+    }
+
     TEST_CASE("a GGUF import holds the release's weights" *
               doctest::skip(env_or("XS_TEST_SPEECH_GGUF_DIR", "").empty())) {
         const std::filesystem::path pack = env_or("XS_TEST_SPEECH_GGUF_DIR", "");

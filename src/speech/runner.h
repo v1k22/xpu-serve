@@ -35,6 +35,9 @@ struct SpeechRunnerOptions {
     // each piece of a streamed reply holds. A piece must be made before the one before it has played: n frames cost n
     // backbone and predictor steps plus a codec run, and the first piece's audio covers the second's making.
     int64_t chunk_frames = 16;
+    // A frame's predictor steps as one program, the codes drawn on the device from the host sampler's stream
+    // (SpeechModel::kPredictorFrame); false: a program a step and the draws on the host (a round trip a code).
+    bool predictor_on_device = true;
 };
 
 // A voice to clone for speaker `speaker` (<|speaker:N|> in the text): its transcript and either a clip (samples at any

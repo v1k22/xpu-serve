@@ -57,6 +57,10 @@ void softmax(sycl::queue& q, const float* x, float* y, int64_t rows, int64_t wid
 size_t topk_scratch(int64_t rows, int64_t width);
 void topk(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width, int64_t k,
           void* scratch);
+// Sample (graph.h): a token of each row of logits [rows, width] for its draw (u, temperature, top_k, top_p), one
+// work-group a row; width at most kSampleMaxWidth (the row sorted in local memory).
+constexpr int64_t kSampleMaxWidth = 4096;
+void sample(sycl::queue& q, const float* logits, const float* draws, int32_t* tokens, int64_t rows, int64_t width);
 // SignMatMul (graph.h): y [M, N] = x [M, K] @ w^T for the one-bit weight of signs [N, K / 32] and scales [N], meant
 // for a row or two of x. x is rounded to 12 bits of each row's largest magnitude. `scratch` (sign_matmul_scratch
 // bytes, 64-byte aligned) holds a row's bit planes while it runs.

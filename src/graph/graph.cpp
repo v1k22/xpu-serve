@@ -71,6 +71,7 @@ std::string_view op_name(OpKind kind) {
         case OpKind::BufferWrite: return "BufferWrite";
         case OpKind::BufferRead: return "BufferRead";
         case OpKind::Snake: return "Snake";
+        case OpKind::Sample: return "Sample";
     }
     return "?";
 }
@@ -454,6 +455,16 @@ Value Graph::snake(Value x, Value alpha, Value beta, int axis) {
              shape_to_string(type(alpha).shape), " and beta ", shape_to_string(type(beta).shape),
              ": an axis of a static size, alpha and beta one value along it (", where(x), ")");
     return add_node(OpKind::Snake, {x, alpha, beta}, AxisAttrs{axis}, {TensorType{DType::F32, xs}}, "snake");
+}
+
+Value Graph::sample(Value logits, Value draws) {
+    const Dims& ls = type(logits).shape;
+    const Dims& ds = type(draws).shape;
+    XS_CHECK(ls.size() == 2 && !is_symbol(ls[0]) && !is_symbol(ls[1]) && ls[1] > 0 && ds == (Dims{ls[0], 4}) &&
+                 type(draws).dtype == DType::F32,
+             "sample takes logits [R, N] and draws [R, 4] f32, both static; got ", shape_to_string(ls), " and ",
+             shape_to_string(ds), " at ", where(logits));
+    return add_node(OpKind::Sample, {logits, draws}, {}, {TensorType{DType::I32, {ls[0]}}}, "sample");
 }
 
 namespace {
@@ -1046,6 +1057,7 @@ void Graph::validate_segments() const {
             }
             case OpKind::Softmax:
             case OpKind::TopK:
+            case OpKind::Sample:
             case OpKind::LayerNorm:
             case OpKind::L2Clip:
             case OpKind::MhcRoute:

@@ -728,10 +728,12 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [x] A voice per speaker: `voice`, `ref_audio` and `ref_text` as arrays (entry i speaker i's), fish-speech's
       multi-reference prompt; speaker tags alone give a second voice for 1 to 2 seeds in 13 (model_recipes.md);
       xs-chat's Speech tab picks a voice for each speaker in the text
-- [ ] Speed: the code predictor's nine steps as one program, its sampling on the device (nine host round trips a
-      frame now); a q8 code predictor (opt-in: the publishers keep it BF16); the codec's 1-D convolutions on a kernel
-      of their own (the im2col path today: about 0.1 s a second of audio); reference-encoder buckets (it runs over 30 s
-      whatever the clip: 1.1 s); a Graph op for the transposed convolution's phase shuffle
+- [x] The code predictor's nine steps as one program, its codes drawn on the device (graph op Sample, from the host
+      sampler's stream): 22.6 to 20.6 ms a frame, now bandwidth-bound (its matmuls at 370 to 410 GB/s)
+- [ ] Speed: a q8 code predictor (opt-in: the publishers keep it BF16; half the predictor's bytes); the codec's 1-D
+      convolutions on a kernel of their own (the im2col path today: about 0.1 s a second of audio); reference-encoder
+      buckets (it runs over 30 s whatever the clip: 1.1 s); a Graph op for the transposed convolution's phase shuffle;
+      Sample's sort a top-k selection when top_k is small (0.46 ms a frame)
 - [ ] Several requests at once (vLLM-Omni batches four a step)
 - [ ] `/v1/audio/speech/stream` (text in pieces over a WebSocket), `/v1/audio/speech/batch`
 - [ ] Fish Audio Drama 3 (`fishaudio/drama-3`: a Qwen3.5 MoE backbone, a codebook tower, the same codec)

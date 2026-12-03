@@ -16,7 +16,8 @@ namespace xs {
 namespace {
 
 // Program indices within the runner's sessions.
-constexpr size_t kLmBackbone = 0, kLmFirst = 1, kLmNext = 2;  // the backbone and predictor session
+constexpr size_t kLmBackbone = 0, kLmFirst = 1, kLmNext = 2;  // the backbone and predictor session (steps on the host)
+constexpr size_t kLmFrame = 1;                                // ... (the predictor's steps in one program)
 constexpr size_t kCodecLatent = 0, kCodecAudio = 1;           // the codec's
 constexpr int64_t kPrefillChunk = 2048;                       // backbone rows a prefill step
 constexpr int64_t kLatentChunk = 256;                         // frames a codec latent step
@@ -100,14 +101,21 @@ std::unique_ptr<SpeechRunner> SpeechRunner::create(const std::filesystem::path& 
     r->tokenizer_ = tok::Tokenizer::load(dir / r->spec_.tokenizer_dir);
     r->backend_ = make_backend(o.backend);
     const std::vector<graph::Graph> programs = r->model_->programs();
-    XS_CHECK(programs.size() == 4, "speech: a model of ", programs.size(), " programs");
+    XS_CHECK(programs.size() == 5, "speech: a model of ", programs.size(), " programs");
     Timer t;
     SessionOptions lm = o.session;
     lm.max_context = r->spec_.max_context;
-    lm.max_step_tokens = {kPrefillChunk, 2, 1};
-    const graph::Graph* lm_programs[] = {&programs[SpeechModel::kBackbone], &programs[SpeechModel::kPredictorFirst],
-                                         &programs[SpeechModel::kPredictorNext]};
-    r->lm_ = r->backend_->compile(lm_programs, r->model_->weights(), lm);
+    if (o.predictor_on_device) {
+        lm.max_step_tokens = {kPrefillChunk, 0};
+        const graph::Graph* lm_programs[] = {&programs[SpeechModel::kBackbone],
+                                             &programs[SpeechModel::kPredictorFrame]};
+        r->lm_ = r->backend_->compile(lm_programs, r->model_->weights(), lm);
+    } else {
+        lm.max_step_tokens = {kPrefillChunk, 2, 1};
+        const graph::Graph* lm_programs[] = {&programs[SpeechModel::kBackbone], &programs[SpeechModel::kPredictorFirst],
+                                             &programs[SpeechModel::kPredictorNext]};
+        r->lm_ = r->backend_->compile(lm_programs, r->model_->weights(), lm);
+    }
     SessionOptions codec = o.session;
     codec.precision = o.codec_precision;
     codec.max_context = r->spec_.max_context;
@@ -260,20 +268,38 @@ SpeechResult SpeechRunner::generate(const SpeechRequest& req, const AudioSink& s
         history.push_back(c);
         frame[0] = c;
         Timer pt;
-        lm_->truncate(kLmFirst, 0);
         TensorMap in, po;
-        model_->predictor_first_inputs(out.at("hidden"), c, in);
-        lm_->run(kLmFirst, in, po, std::vector<std::string>{"logits"});
-        for (int64_t j = 1; j < n_cb; ++j) {
-            if (j > 1) {
-                in.clear();
-                model_->predictor_next_inputs(j, frame[static_cast<size_t>(j - 1)], in);
-                lm_->run(kLmNext, in, po, std::vector<std::string>{"logits"});
+        if (options_.predictor_on_device) {
+            // The draws the host's steps would make, in order, from the same stream.
+            HostTensor draws(DType::F32, {n_cb - 1, 4});
+            for (int64_t j = 0; j < n_cb - 1; ++j) {
+                float* d = draws.data<float>() + j * 4;
+                d[0] = codes.greedy() ? 0.0f : static_cast<float>(codes.uniform());
+                d[1] = req.sampling.temperature;
+                d[2] = static_cast<float>(req.sampling.top_k);
+                d[3] = req.sampling.top_p;
             }
-            const int64_t size = spec_.codebook_sizes[static_cast<size_t>(j)];
-            const float* pl = row(po, "logits", size);
-            logits.assign(pl, pl + size);
-            frame[static_cast<size_t>(j)] = codes.sample(logits, {}, {});
+            model_->predictor_frame_inputs(out.at("hidden"), c, std::move(draws), in);
+            lm_->run(kLmFrame, in, po, std::vector<std::string>{"codes"});
+            const HostTensor& got = po.at("codes");
+            XS_CHECK(got.dtype() == DType::I32 && got.numel() == n_cb - 1, "speech: predictor codes of ",
+                     dims_to_string(got.shape()));
+            std::copy_n(got.data<int32_t>(), n_cb - 1, frame.begin() + 1);
+        } else {
+            lm_->truncate(kLmFirst, 0);
+            model_->predictor_first_inputs(out.at("hidden"), c, in);
+            lm_->run(kLmFirst, in, po, std::vector<std::string>{"logits"});
+            for (int64_t j = 1; j < n_cb; ++j) {
+                if (j > 1) {
+                    in.clear();
+                    model_->predictor_next_inputs(j, frame[static_cast<size_t>(j - 1)], in);
+                    lm_->run(kLmNext, in, po, std::vector<std::string>{"logits"});
+                }
+                const int64_t size = spec_.codebook_sizes[static_cast<size_t>(j)];
+                const float* pl = row(po, "logits", size);
+                logits.assign(pl, pl + size);
+                frame[static_cast<size_t>(j)] = codes.sample(logits, {}, {});
+            }
         }
         res.timing.predictor_ms += pt.elapsed_ms();
         res.codes.insert(res.codes.end(), frame.begin(), frame.end());

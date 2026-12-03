@@ -1441,6 +1441,9 @@ private:
                 case OpKind::TopK:
                     dtype_[i][1] = DType::I32;
                     break;
+                case OpKind::Sample:
+                    dtype_[i][0] = DType::I32;
+                    break;
                 case OpKind::BufferWrite:  // its output holds nothing: a value for the node
                     dtype_[i][0] = DType::I32;
                     break;
@@ -1566,6 +1569,14 @@ private:
                         for (size_t k = 3; k < n.inputs.size(); ++k)
                             need(k, is_f32(k), "f32");
                     }
+                    break;
+                }
+                case OpKind::Sample: {
+                    need(0, is_f32(0), "f32");
+                    need(1, is_f32(1), "f32");
+                    const int64_t width = graph_.type(n.inputs[0]).shape[1];
+                    XS_CHECK(width <= sycl_be::kSampleMaxWidth, where(i), ": rows of ", width, " logits; the device ",
+                             "samples rows of at most ", sycl_be::kSampleMaxWidth);
                     break;
                 }
                 case OpKind::GatedDelta: {
@@ -3716,6 +3727,11 @@ private:
                 const int64_t rows = numel(in_shape(0)) / width;
                 const size_t scratch = sycl_be::topk_scratch(rows, width);
                 sycl_be::topk(q_, in_f32(0), out, indices, rows, width, k, scratch > 0 ? get(scratch) : nullptr);
+                return;
+            }
+            case OpKind::Sample: {
+                const Dims& ls = in_shape(0);
+                sycl_be::sample(q_, in_f32(0), in_f32(1), reinterpret_cast<int32_t*>(out_raw), ls[0], ls[1]);
                 return;
             }
             case OpKind::ReduceSum: {

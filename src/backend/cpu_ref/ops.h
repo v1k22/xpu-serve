@@ -60,6 +60,8 @@ HostTensor div(const HostTensor& a, const HostTensor& b);
 HostTensor softmax(const HostTensor& x);
 // (values f32, indices i32) of the k largest along the last axis, largest first; ties keep the lower index first.
 std::pair<HostTensor, HostTensor> topk(const HostTensor& x, int64_t k);
+// logits [R, N], draws [R, 4] -> [R] i32 (graph.h Sample), in f64 as the host's Sampler computes.
+HostTensor sample(const HostTensor& logits, const HostTensor& draws);
 HostTensor reduce_sum(const HostTensor& x, int axis);
 HostTensor layer_norm(const HostTensor& x, const HostTensor& weight, const HostTensor& bias, float eps);
 // Any dtype; the parts agree off the axis.
