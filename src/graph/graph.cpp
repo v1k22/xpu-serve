@@ -70,6 +70,7 @@ std::string_view op_name(OpKind kind) {
         case OpKind::DynamicConv: return "DynamicConv";
         case OpKind::BufferWrite: return "BufferWrite";
         case OpKind::BufferRead: return "BufferRead";
+        case OpKind::Snake: return "Snake";
     }
     return "?";
 }
@@ -442,6 +443,17 @@ Value Graph::rms_norm_over(Value x, Value weight, int axis, float eps) {
              "rms_norm over axis ", axis, " of ", shape_to_string(xs), " with a weight ", shape_to_string(ws),
              ": an axis before the last, of a static size the weight's (", where(weight), ")");
     return add_node(OpKind::RmsNorm, {x, weight}, NormAttrs{eps, axis}, {TensorType{DType::F32, xs}}, "rms_norm");
+}
+
+Value Graph::snake(Value x, Value alpha, Value beta, int axis) {
+    const Dims& xs = type(x).shape;
+    const auto rank = static_cast<int>(xs.size());
+    const bool ok = axis >= 0 && axis < rank && xs[static_cast<size_t>(axis)] > 0 &&
+                    type(alpha).shape == Dims{xs[static_cast<size_t>(axis)]} && type(beta).shape == type(alpha).shape;
+    XS_CHECK(ok, "snake over axis ", axis, " of ", shape_to_string(xs), " with alpha ",
+             shape_to_string(type(alpha).shape), " and beta ", shape_to_string(type(beta).shape),
+             ": an axis of a static size, alpha and beta one value along it (", where(x), ")");
+    return add_node(OpKind::Snake, {x, alpha, beta}, AxisAttrs{axis}, {TensorType{DType::F32, xs}}, "snake");
 }
 
 namespace {

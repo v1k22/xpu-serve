@@ -55,7 +55,8 @@ struct ImportPlan {
     // (config.json's eos_token_id) and sampling defaults. A drafter beside a target model: it is served with the
     // target's tokenizer, chat template and stop tokens, so its pack holds config.json and the weights only. A decision
     // model that writes its own prompts: config.json, `files`, the weights and the tokenizer in `tokenizer_dir`.
-    enum class Kind { Language, Drafter, Decision };
+    // A speech model (Fish Audio S2 Pro): config.json, the weights and the tokenizer; the model writes its prompts.
+    enum class Kind { Language, Drafter, Decision, Speech };
     Kind kind = Kind::Language;
     nlohmann::ordered_json config;  // config.json, without eos_token_id (the import adds the tokenizer's)
     // The pack's other JSON files, by their path in it (a decision model's head: joint_head_config.json; Laya's
@@ -101,6 +102,9 @@ public:
     virtual bool drafter_apart(const gguf::File&) const { return false; }
     // Whether the model's vision tower comes in a file of its own, which add_projector reads. The default: no.
     virtual bool reads_projector() const { return false; }
+    // Whether the model is incomplete without that file (a speech model's code predictor and codec): the import then
+    // refuses a model file alone. The default: no.
+    virtual bool needs_projector() const { return false; }
     // The checkpoint's name for `tensor`, a tensor name of this architecture's files, when the file stores that
     // weight whole and in the checkpoint's order (what an adapter of the file changes). Nothing otherwise; the
     // default: nothing, for an architecture whose adapters are not read.
@@ -115,6 +119,7 @@ const Architecture& inkling2();
 const Architecture& inkling2_loop();
 const Architecture& clef();
 const Architecture& modern_bert();
+const Architecture& fish_s2();  // "qwen3": Fish Audio S2 Pro's backbone, with its code predictor and codec
 
 // The importer of general.architecture `name`; a named error listing the supported ones otherwise.
 const Architecture& find_architecture(std::string_view name);

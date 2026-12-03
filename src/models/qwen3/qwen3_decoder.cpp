@@ -90,6 +90,7 @@ Value Decoder::layers(Graph& g, Value h, Value pos, const LayerHook& after_layer
         spec.attrs.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(cfg_.head_dim)));
         spec.kv_label = label;
         spec.rope_axes = axes;
+        spec.rope_interleaved = cfg_.rope_interleaved;
         blocks::AttentionParts parts;
         const std::string A = L + "self_attn.";
         parts.q = proj(A + "q_proj.weight");

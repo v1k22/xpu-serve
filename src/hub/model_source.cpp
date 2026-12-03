@@ -56,6 +56,12 @@ bool reads_projector(const gguf::File& f) {
     return a != nullptr && a->reads_projector();
 }
 
+// A model file whose importer needs its projector's file to make a model at all (a speech model's codec).
+bool needs_projector(const gguf::File& f) {
+    const gguf_import::Architecture* a = importer(f);
+    return a != nullptr && a->needs_projector();
+}
+
 // The companions of `model` (`model_path` in `listing`) that its import reads, the user did not name, and `listing`
 // holds: paths in the listing, empty where there is none. `where` says whose listing it is ("org/name publishes").
 struct Picks {
@@ -75,7 +81,12 @@ Picks pick_companions(const gguf::File& model, const RepoListing& listing, const
     }
     if (spec.mmproj.empty() && reads_projector(model)) {
         p.mmproj = select_projector(listing);
-        if (p.mmproj.empty()) {
+        if (needs_projector(model)) {
+            if (p.mmproj.empty()) {
+                fail(where, " no mmproj*.gguf, which ", name, " needs (its code predictor and codec)");
+            }
+            log::info(name, " takes its code predictor and codec from ", p.mmproj);
+        } else if (p.mmproj.empty()) {
             log::warn(where, " no vision tower (mmproj*.gguf): ", name, " is imported without images");
         } else {
             log::info(name, " reads images through the vision tower of ", p.mmproj);

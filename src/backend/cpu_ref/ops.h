@@ -30,6 +30,8 @@ HostTensor clamp(const HostTensor& x, float lo, float hi);
 // Over `axis` (-1: the last): each vector along it.
 HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps, int axis = -1);
 HostTensor l2_clip(const HostTensor& x, float threshold, float eps);
+// x + beta[c] sin(alpha[c] x)^2, c the index along `axis` (graph.h Snake).
+HostTensor snake(const HostTensor& x, const HostTensor& alpha, const HostTensor& beta, int axis);
 // Any dtype; `shape` is concrete.
 HostTensor reshape(const HostTensor& x, const Dims& shape);
 // Any dtype; begin/end as in graph::SliceAttrs, resolved against the runtime dim.

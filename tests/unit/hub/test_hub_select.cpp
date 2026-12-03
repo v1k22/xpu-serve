@@ -43,6 +43,22 @@ const std::vector<std::string> kGemmaGguf = {
 }  // namespace
 
 TEST_SUITE("hub select") {
+    TEST_CASE("Fish Audio S2 Pro: its safetensors, tokenizer and codec.pth, not its picture") {
+        const RepoListing l = listing("fishaudio/s2-pro",
+                                      {".gitattributes", "LICENSE.md", "README.md", "chat_template.jinja", "codec.pth",
+                                       "config.json", "model-00001-of-00002.safetensors",
+                                       "model-00002-of-00002.safetensors", "model.safetensors.index.json",
+                                       "overview.png", "special_tokens_map.json", "tokenizer.json",
+                                       "tokenizer_config.json", "extra/model.pth"});
+        const Selection s = select_files(l, parse_hub_spec("fishaudio/s2-pro"), FileRole::Model);
+        CHECK(s.gguf.empty());
+        CHECK(has(s, "codec.pth"));
+        CHECK(has(s, "model-00002-of-00002.safetensors"));
+        CHECK(has(s, "tokenizer.json"));
+        CHECK_FALSE(has(s, "overview.png"));
+        CHECK_FALSE(has(s, "extra/model.pth"));
+    }
+
     TEST_CASE("a diffusers pipeline: every component's folder, no pictures") {
         const RepoListing l = listing(
             "Qwen/Qwen-Image-2.1",
@@ -158,6 +174,11 @@ TEST_SUITE("hub select") {
               "gemma-4-E2B-it-UD-Q4_K_M.gguf");
         CHECK(select_files(gemma, parse_hub_spec("unsloth/gemma-4-E2B-it-GGUF"), FileRole::Model).gguf ==
               "gemma-4-E2B-it-Q4_K_M.gguf");
+        // No Q4_K_M: the Q8_0, as llama.cpp picks (ggml-org/s2-pro-GGUF: BF16, Q8_0 and the mmproj).
+        CHECK(select_files(listing("ggml-org/s2-pro-GGUF", {"mmproj-s2-pro-BF16.gguf", "s2-pro-BF16.gguf",
+                                                             "s2-pro-Q8_0.gguf"}),
+                           parse_hub_spec("ggml-org/s2-pro-GGUF"), FileRole::Model)
+                  .gguf == "s2-pro-Q8_0.gguf");
         // One GGUF file: no quantization needed. A repository of GGUF files only needs no ':'.
         CHECK(select_files(listing("ggml-org/Laya-GGUF", {"Laya-BF16.gguf", "README.md"}),
                            parse_hub_spec("ggml-org/Laya-GGUF"), FileRole::Model)
@@ -195,7 +216,7 @@ TEST_SUITE("hub select") {
         const RepoListing qwen = listing("unsloth/Qwen3.8-27B-GGUF", kQwen38Gguf);
         CHECK_THROWS_WITH_AS(select_files(qwen, parse_hub_spec("unsloth/Qwen3.8-27B-GGUF:Q5_K_M"), FileRole::Model),
                              doctest::Contains("Qwen3.8-27B-Q4_0.gguf"), Error);
-        CHECK_THROWS_WITH_AS(select_files(listing("ggml-org/Laya-GGUF", {"Laya-BF16.gguf", "Laya-Q8_0.gguf"}),
+        CHECK_THROWS_WITH_AS(select_files(listing("ggml-org/Laya-GGUF", {"Laya-BF16.gguf", "Laya-F16.gguf"}),
                                           parse_hub_spec("ggml-org/Laya-GGUF"), FileRole::Model),
                              doctest::Contains("name one by its quantization"), Error);
         // Projectors and importance matrices are never the model.

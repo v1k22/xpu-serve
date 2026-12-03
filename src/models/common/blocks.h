@@ -142,6 +142,7 @@ struct AttentionSpec {
     int64_t head_dim = 0;
     graph::AttentionAttrs attrs;  // scale, sliding window, softcap, causal
     int64_t rotary_dim = 0;       // Graph::rope over the first rotary_dim channels (0: all)
+    bool rope_interleaved = false;  // RoPE over pairs of adjacent channels (GPT-J's) instead of rotate-half
     bool output_gate = false;     // q projection is [query | gate] per head; the output is scaled by sigmoid(gate)
     bool kv_cache = true;         // decoder: k / v go through a new KV slot; encoder: attend over this step's k / v
     int64_t kv_window = 0;        // the slot's sliding-window hint
@@ -164,9 +165,9 @@ struct AttentionOut {
     std::pair<Value, Value> kv;   // the k / v the attention read (to share with later layers)
 };
 
-// Self-attention over x [T, hidden]: projections, per-head norms, RoPE with (pos, inv_freq) when inv_freq is valid,
-// the KV slot, attention, the output gates and the o projection. With `shared_kv` the layer reads that k / v (an
-// earlier layer's cache) instead of projecting its own.
+// Self-attention over x [T, hidden] (T symbolic or static): projections, per-head norms, RoPE with (pos, inv_freq) when
+// inv_freq is valid, the KV slot, attention, the output gates and the o projection. With `shared_kv` the layer reads
+// that k / v (an earlier layer's cache) instead of projecting its own.
 AttentionOut attention(Graph& g, const AttentionSpec& s, const AttentionParts& p, Value x, Value pos, Value inv_freq,
                        const std::pair<Value, Value>* shared_kv = nullptr);
 

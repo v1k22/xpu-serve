@@ -96,6 +96,8 @@ enum class OpKind : uint8_t {
     BufferWrite, // (x, place [3] i32) -> [1] i32 (nothing in it): x's rows [place[0], place[0] + place[1]) along
                  // BufferAttrs::axis into the session's buffer from its row place[2]; see below
     BufferRead,  // (at [1] i32) -> the buffer's BufferAttrs::rows rows along its axis from row at[0], f32; see below
+    Snake,       // (x, alpha [C], beta [C]) -> x + beta[c] sin(alpha[c] x)^2, c the index along AxisAttrs::axis (of
+                 // static size C): DAC's Snake activation (beta = 1 / (alpha + 1e-9) there), f32
 };
 
 // Buffers (BufferWrite, BufferRead): a tensor of BufferAttrs::shape that the session keeps on its device between
@@ -395,6 +397,8 @@ public:
     MhcMaps mhc_route(Value z, Value bias, int64_t streams, int iterations);
     // `bias` may be an invalid Value (none).
     Value conv2d(Value x, Value w, Value bias, const Conv2dAttrs& attrs);
+    // Snake over `axis` (the channels: 1 of an [N, C, H, W] map), alpha and beta [C].
+    Value snake(Value x, Value alpha, Value beta, int axis);
     Value stream_mix(Value m, Value x);
     // m @ x plus the outer product of a and y: out[..., p, :] += a[..., p] y[..., :].
     Value stream_mix(Value m, Value x, Value a, Value y);

@@ -8,6 +8,7 @@
 #include "models/config_util.h"
 #include "models/decision.h"
 #include "models/embedding.h"
+#include "models/fish_s2/fish_s2.h"
 #include "models/gemma4/gemma4.h"
 #include "models/image_model.h"
 #include "models/laya/laya.h"
@@ -25,6 +26,7 @@
 #include "models/qwen3_asr/qwen3_asr.h"
 #include "models/qwen3_omni/qwen3_omni.h"
 #include "models/qwen_image/qwen_image.h"
+#include "models/speech_model.h"
 #include "util/error.h"
 
 namespace xs {
@@ -119,6 +121,7 @@ ModelKind model_kind(const std::filesystem::path& dir) {
     if (laya::is_checkpoint(dir)) return ModelKind::Decision;
     // A diffusers pipeline keeps a config.json per component and model_index.json at the top.
     if (is_image_pipeline(dir)) return ModelKind::Image;
+    if (is_speech_model(dir)) return ModelKind::Speech;
     const auto config = cfg::read_json(dir / "config.json");
     // LeRobot policies name their type under "type"; Hugging Face models under "model_type".
     if (config.contains("type") && !config.contains("model_type")) return ModelKind::Policy;
@@ -246,6 +249,33 @@ const char* image_component_name(ImageComponent c) {
         case ImageComponent::Decoder: return "vae";
     }
     return "?";
+}
+
+int64_t SpeechRows::text_tokens() const {
+    int64_t n = 0;
+    for (const uint8_t f : frame) n += f == 0 ? 1 : 0;
+    return n;
+}
+
+std::vector<std::string> supported_speech_models() { return {"fish_qwen3_omni"}; }
+
+bool is_speech_model(const std::filesystem::path& dir) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dir / "config.json", ec)) return false;
+    const auto config = cfg::read_json(dir / "config.json");
+    const auto types = supported_speech_models();
+    return config.contains("model_type") && config.at("model_type").is_string() &&
+           std::find(types.begin(), types.end(), config.at("model_type").get<std::string>()) != types.end();
+}
+
+std::unique_ptr<SpeechModel> load_speech_model(const std::filesystem::path& dir) {
+    if (!std::filesystem::is_directory(dir)) fail("model directory '", dir.string(), "' does not exist");
+    const auto config = cfg::read_json(dir / "config.json");
+    const std::string type = config.value("model_type", "");
+    if (type == "fish_qwen3_omni") return fish_s2::load(dir, config);
+    std::string list;
+    for (const auto& t : supported_speech_models()) list += (list.empty() ? "" : ", ") + t;
+    fail("'", dir.string(), "' is not a text-to-speech model this build serves (", list, ")");
 }
 
 std::vector<std::string> supported_image_pipelines() { return {"QwenImage21Pipeline"}; }

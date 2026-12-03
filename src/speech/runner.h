@@ -1,0 +1,113 @@
+#pragma once
+
+// The speech runtime: one text-to-speech model (models/speech_model.h) on a device. It lays out the prompt (a voice
+// reference's clip encoded to frames first), runs the backbone over it, then the frame loop: the backbone's token
+// sampled on the host (the end of the speech stops it), the code predictor's codes one after another, the frame's row
+// back into the backbone. The codec turns frames into samples as they come: its first part over the new frames
+// (through KV slots), its audio part over windows of latent rows that reach back over its receptive field, so audio
+// made in pieces is the audio made at once. Calls run one at a time.
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "backend/backend.h"
+#include "models/speech_model.h"
+
+namespace xs {
+namespace tok {
+class Tokenizer;
+}
+
+struct SpeechRunnerOptions {
+    std::string backend = "sycl";
+    SessionOptions session;              // the backbone's and the predictor's device and precision
+    DType codec_precision = DType::F32;  // the codec decoder's
+    DType reference_precision =
+        DType::F32;           // the reference encoder's (its nearest codebook entries move with rounding)
+    std::string model_id;     // what /v1/models calls it; empty: the model directory's name
+    int64_t max_context = 0;  // backbone rows a request may take (prompt and frames); 0: the model's limit
+    // Frames a streamed response's first piece holds (later pieces hold what one codec window gives).
+    int64_t first_chunk_frames = 8;
+};
+
+// A voice to clone: its transcript and either a clip (samples at any rate, mono) or its frames already encoded.
+struct SpeechReference {
+    std::string text;
+    std::vector<float> samples;
+    int sample_rate = 0;
+    std::vector<int32_t> codes;  // [frames, codebooks]; used when not empty
+};
+
+struct SpeechRequest {
+    std::string text;
+    const SpeechReference* reference = nullptr;
+    SpeechSampling sampling;
+    int64_t max_frames = 0;  // 0: the model's default
+};
+
+struct SpeechTiming {
+    double reference_ms = 0;    // encoding the reference clip
+    double prefill_ms = 0;      // the prompt through the backbone
+    double generate_ms = 0;     // the frame loop (backbone, predictor and sampling)
+    double backbone_ms = 0;     // of which the backbone's steps over the frames
+    double predictor_ms = 0;    // and the code predictor's
+    double codec_ms = 0;        // the codec, all pieces
+    double first_audio_ms = 0;  // from the call's start until the first samples went to the sink
+    double total_ms = 0;
+};
+
+struct SpeechResult {
+    std::vector<float> audio;    // mono at the model's sample rate
+    std::vector<int32_t> codes;  // the frames' codes [frames, codebooks]
+    int64_t frames = 0;
+    int64_t text_tokens = 0;  // of the prompt's text rows
+    int64_t reference_frames = 0;
+    bool truncated = false;  // stopped at max_frames or the context before the model ended the speech
+    SpeechTiming timing;
+};
+
+// Takes each piece of audio as it is made, in order; false stops the generation (the client went away).
+using AudioSink = std::function<bool(std::span<const float> samples)>;
+
+class SpeechRunner {
+public:
+    static std::unique_ptr<SpeechRunner> create(const std::filesystem::path& dir, const SpeechRunnerOptions& options);
+    ~SpeechRunner();
+    SpeechRunner(const SpeechRunner&) = delete;
+    SpeechRunner& operator=(const SpeechRunner&) = delete;
+
+    const SpeechModelSpec& spec() const { return spec_; }
+    const tok::Tokenizer& tokenizer() const { return *tokenizer_; }
+
+    // A generation. Throws SpeechRefused for what the request cannot ask (the text, a reference too long, more frames
+    // than the context holds), xs::Error for the rest. With a sink the audio also goes to it in pieces as it is made.
+    SpeechResult generate(const SpeechRequest& request, const AudioSink& sink = {});
+    // A clip (mono, any rate) as the model's frames [frames, codebooks]: what a voice reference reads.
+    std::vector<int32_t> encode_reference(std::span<const float> samples, int sample_rate, double* ms = nullptr);
+    // The frames' audio, decoded at once (codes [frames, codebooks]).
+    std::vector<float> decode(std::span<const int32_t> codes);
+    // Generations that compile and warm the programs a request uses. Returns their ms.
+    double warm_up();
+
+private:
+    SpeechRunner() = default;
+    struct Codec;
+    Session& reference_session();
+
+    std::unique_ptr<SpeechModel> model_;
+    SpeechModelSpec spec_;
+    std::unique_ptr<tok::Tokenizer> tokenizer_;
+    std::unique_ptr<Backend> backend_;
+    SpeechRunnerOptions options_;
+    std::unique_ptr<Session> lm_;         // backbone, predictor's first and next steps
+    std::unique_ptr<Session> codec_;      // codec latent, codec audio
+    std::unique_ptr<Session> reference_;  // the reference encoder's stages, compiled on first use
+    size_t reference_stages_ = 0;
+};
+
+}  // namespace xs

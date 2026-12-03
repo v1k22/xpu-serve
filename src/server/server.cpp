@@ -17,6 +17,7 @@
 #include "server/decision_handlers.h"
 #include "server/embedding_handlers.h"
 #include "server/image_handlers.h"
+#include "server/speech_handlers.h"
 #include "server/openai_format.h"
 #include "server/openai_request.h"
 #include "server/policy_handlers.h"
@@ -113,6 +114,10 @@ struct Server::Impl {
         image_handlers.emplace(i);
         install_routes();
     }
+    Impl(SpeechService& s, ServerOptions opts) : speech(&s), options(std::move(opts)) {
+        speech_handlers.emplace(s);
+        install_routes();
+    }
 
     void install_routes();
     void serve_realtime(const httplib::Request& req, httplib::ws::WebSocket& ws);
@@ -121,6 +126,7 @@ struct Server::Impl {
         if (service != nullptr) return service->model().id;
         if (policy != nullptr) return policy->spec().id;
         if (images != nullptr) return images->spec().id;
+        if (speech != nullptr) return speech->spec().id;
         return decisions != nullptr ? decisions->spec().id : embeddings->spec().id;
     }
 
@@ -129,6 +135,7 @@ struct Server::Impl {
     DecisionService* decisions = nullptr;
     EmbeddingService* embeddings = nullptr;
     ImageService* images = nullptr;
+    SpeechService* speech = nullptr;
     const ServerOptions options;
     std::optional<CompletionHandlers> handlers;
     std::optional<TranscriptionHandlers> transcription_handlers;
@@ -136,6 +143,7 @@ struct Server::Impl {
     std::optional<DecisionHandlers> decision_handlers;
     std::optional<EmbeddingHandlers> embedding_handlers;
     std::optional<ImageHandlers> image_handlers;
+    std::optional<SpeechHandlers> speech_handlers;
     const int64_t started_at = unix_seconds_now();
     httplib::Server http;
     std::mutex bind_mutex;  // orders bind against stop(), so a stop() before run() is not lost
@@ -243,6 +251,29 @@ void Server::Impl::install_routes() {
                   }));
         return;
     }
+    if (speech_handlers) {
+        http.Get("/ready", [this](const httplib::Request&, httplib::Response& res) {
+            const bool ready = speech->ready();
+            res.status = ready ? 200 : 503;
+            res.set_content(ready ? R"({"status":"ready"})" : R"({"status":"warming up"})", "application/json");
+        });
+        http.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
+            speech_handlers->models(req, res, started_at);
+        });
+        http.Post("/v1/audio/speech", guarded([this](const httplib::Request& req, httplib::Response& res) {
+                      speech_handlers->speech(req, res);
+                  }));
+        http.Get("/v1/audio/voices", guarded([this](const httplib::Request& req, httplib::Response& res) {
+                     speech_handlers->voices(req, res);
+                 }));
+        http.Post("/v1/audio/voices", guarded([this](const httplib::Request& req, httplib::Response& res) {
+                      speech_handlers->upload_voice(req, res);
+                  }));
+        http.Delete("/v1/audio/voices/:name", guarded([this](const httplib::Request& req, httplib::Response& res) {
+                        speech_handlers->delete_voice(req, res);
+                    }));
+        return;
+    }
     if (embedding_handlers) {
         http.Get("/v1/models", [this](const httplib::Request& req, httplib::Response& res) {
             embedding_handlers->models(req, res, started_at);
@@ -293,6 +324,9 @@ Server::Server(DecisionService& decisions, ServerOptions options)
 
 Server::Server(ImageService& images, ServerOptions options)
     : impl_(std::make_unique<Impl>(images, std::move(options))) {}
+
+Server::Server(SpeechService& speech, ServerOptions options)
+    : impl_(std::make_unique<Impl>(speech, std::move(options))) {}
 
 Server::Server(EmbeddingService& embeddings, ServerOptions options)
     : impl_(std::make_unique<Impl>(embeddings, std::move(options))) {}

@@ -26,6 +26,7 @@
 #include "embedding/runner.h"
 #include "embedding/service.h"
 #include "eval/perplexity.h"
+#include "audio/audio.h"
 #include "image/encode.h"
 #include "imagegen/runner.h"
 #include "imagegen/service.h"
@@ -37,6 +38,8 @@
 #include "server/decision_handlers.h"
 #include "server/server.h"
 #include "service/engine_service.h"
+#include "speech/runner.h"
+#include "speech/service.h"
 #include "util/timer.h"
 #include "tokenizer/tokenizer.h"
 #include "util/error.h"
@@ -321,6 +324,44 @@ ImageRunnerOptions image_options(const Args& a, const ServiceOptions& so) {
     return o;
 }
 
+SpeechRunnerOptions speech_options(const Args& a, const ServiceOptions& so) {
+    if (!so.spec.empty()) fail("--spec is for language models: a speech model's frames are not drafted");
+    for (const char* flag : {"readout", "set-size", "drafter", "lora"}) {
+        if (a.has(flag)) fail("--", flag, " does not apply to a speech model");
+    }
+    SpeechRunnerOptions o;
+    o.backend = so.backend;
+    o.session = so.session;
+    o.model_id = so.model_id;
+    if (a.has("ctx")) o.max_context = a.get_int("ctx");
+    return o;
+}
+
+// The request a run or a bench makes: --prompt, a voice reference (--voice-audio and --voice-text), the sampling.
+SpeechRequest speech_request(const Args& a, const SpeechModelSpec& spec, SpeechReference& reference) {
+    SpeechRequest r;
+    r.text = a.get("prompt");
+    r.sampling = spec.sampling;
+    if (a.has("temperature")) r.sampling.temperature = static_cast<float>(a.get_double("temperature"));
+    if (a.has("top-p")) r.sampling.top_p = static_cast<float>(a.get_double("top-p"));
+    if (a.has("top-k")) r.sampling.top_k = a.get_int("top-k");
+    if (a.has("seed")) r.sampling.seed = static_cast<uint64_t>(std::stoull(a.get("seed")));
+    if (a.has("max-frames")) r.max_frames = a.get_int("max-frames");
+    XS_CHECK(a.has("voice-audio") == a.has("voice-text"),
+             "voice cloning takes both --voice-audio (a clip) and --voice-text (its transcript)");
+    if (a.has("voice-audio")) {
+        std::ifstream f(a.get("voice-audio"), std::ios::binary);
+        XS_CHECK(f.good(), "cannot read ", a.get("voice-audio"));
+        const std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+        audio::Audio clip = audio::decode(bytes);
+        reference.samples = std::move(clip.samples);
+        reference.sample_rate = clip.sample_rate;
+        reference.text = a.get("voice-text");
+        r.reference = &reference;
+    }
+    return r;
+}
+
 // --size WIDTHxHEIGHT, or the model's default (0x0).
 std::pair<int64_t, int64_t> image_size(const Args& a) {
     if (!a.has("size")) return {0, 0};
@@ -595,6 +636,7 @@ int cmd_serve(const std::vector<std::string>& argv) {
         .value("model-id",
                "model name reported by /v1/models (default: the directory's name, a GGUF file's, or --hf's org/name)")
         .value("http-threads", "HTTP worker threads", "8")
+        .value("voices-dir", "speech models: where uploaded voices are kept (default: <xpu-serve's cache>/voices)")
         .value("cameras", "policies: warm up for the first N cameras (default: all; others compile on first use)", "0");
     a.parse(argv);
     if (wants_help(a, "serve", "<model-dir> | <file.gguf> | --hf <org/name[:QUANT]> [options]")) return 0;
@@ -623,6 +665,19 @@ int cmd_serve(const std::vector<std::string>& argv) {
         auto images = ImageService::create(ImageRunner::create(dir, image_options(a, so)));
         server::Server srv(*images, opts);
         log::info("serving image model ", images->spec().id, " on http://", opts.host, ":", opts.port);
+        srv.run();
+        return 0;
+    }
+    if (model_kind(dir) == ModelKind::Speech) {  // the speech API; /ready once warmed up
+        const std::filesystem::path voices_dir = a.has("voices-dir")
+                                                     ? std::filesystem::path(a.get("voices-dir"))
+                                                     : hub::SourceOptions::from_env().cache / "voices";
+        auto runner = SpeechRunner::create(dir, speech_options(a, so));
+        auto voices = std::make_unique<VoiceStore>(voices_dir, runner->spec().voices);
+        auto speech = SpeechService::create(std::move(runner), std::move(voices));
+        server::Server srv(*speech, opts);
+        log::info("serving speech model ", speech->spec().id, " on http://", opts.host, ":", opts.port, " (voices in ",
+                  voices_dir.string(), ")");
         srv.run();
         return 0;
     }
@@ -803,6 +858,30 @@ int run_image(const Args& a, const std::string& dir) {
     return 0;
 }
 
+int run_speech(const Args& a, const std::string& dir) {
+    refuse_flags(a, {"image", "audio", "request", "system", "raw", "think", "max-tokens"}, "a speech model");
+    XS_CHECK(a.has("prompt"), "a speech model reads a text: --prompt \"...\"");
+    auto runner = SpeechRunner::create(dir, speech_options(a, service_options(a)));
+    SpeechReference reference;
+    const SpeechRequest r = speech_request(a, runner->spec(), reference);
+    const SpeechResult res = runner->generate(r);
+    const std::string out = a.has("out") ? a.get("out") : "out.wav";
+    XS_CHECK(std::filesystem::path(out).extension() == ".wav", "--out must name a .wav file, got '", out, "'");
+    const std::vector<uint8_t> bytes = audio::encode_wav({runner->spec().sample_rate, res.audio});
+    std::ofstream f(out, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    XS_CHECK(f.good(), "could not write ", out);
+    const SpeechTiming& t = res.timing;
+    const double seconds = static_cast<double>(res.audio.size()) / runner->spec().sample_rate;
+    std::fprintf(stderr,
+                 "[%s: %.2f s of audio, %lld frames%s, %.0f ms (real-time factor %.2f): reference %.0f, prefill %.0f, "
+                 "frames %.0f (%.1f a frame), codec %.0f]\n",
+                 out.c_str(), seconds, static_cast<long long>(res.frames), res.truncated ? ", truncated" : "",
+                 t.total_ms, t.total_ms / 1000.0 / std::max(seconds, 1e-9), t.reference_ms, t.prefill_ms,
+                 t.generate_ms, t.generate_ms / std::max<int64_t>(res.frames, 1), t.codec_ms);
+    return 0;
+}
+
 int cmd_run(const std::vector<std::string>& argv) {
     Args a;
     add_engine_options(a);
@@ -813,7 +892,11 @@ int cmd_run(const std::vector<std::string>& argv) {
         .value("top-k", "top-k (default: the model's)")
         .value("top-p", "top-p (default: the model's)")
         .value("seed", "sampling seed; an image model: the noise's")
-        .value("out", "image models: the image file to write (.png or .jpg)", "out.png")
+        .value("out", "image models: the image file to write (.png or .jpg); speech models: a .wav (out.wav)",
+               "out.png")
+        .value("max-frames", "speech models: the most frames of audio (2048 samples each), default the model's")
+        .value("voice-audio", "speech models: a clip of the voice to clone (WAV, MP3, FLAC), with --voice-text")
+        .value("voice-text", "speech models: the transcript of --voice-audio")
         .value("negative-prompt", "image models: what to steer away from (with --cfg-scale above 1)")
         .value("cfg-scale", "image models: classifier-free guidance scale (true CFG; above 1 with a negative prompt)")
         .value("size", "image models: WIDTHxHEIGHT (default: the model's)")
@@ -831,6 +914,7 @@ int cmd_run(const std::vector<std::string>& argv) {
     const std::string dir = model_arg(a, "run").dir.string();
     if (model_kind(dir) == ModelKind::Embedding) return run_embedding(a, dir);
     if (model_kind(dir) == ModelKind::Image) return run_image(a, dir);
+    if (model_kind(dir) == ModelKind::Speech) return run_speech(a, dir);
     if (decides(a, dir)) return run_decision(a, dir);
     refuse_flags(a, {"set-size"}, "a language model");
     auto service = EngineService::create(dir, service_options(a));
@@ -1187,6 +1271,51 @@ int bench_image(const Args& a, const std::string& dir) {
     return 0;
 }
 
+int bench_speech(const Args& a, const std::string& dir) {
+    refuse_flags(a, {"prompt-tokens", "gen-tokens", "prompts", "cameras", "request", "state-tokens", "batch", "steps"},
+                 "a speech model");
+    auto runner = SpeechRunner::create(dir, speech_options(a, service_options(a)));
+    SpeechReference reference;
+    SpeechRequest r = speech_request(a, runner->spec(), reference);
+    if (r.text.empty()) {
+        r.text = "The quick brown fox jumps over the lazy dog. Speech synthesis on an Intel GPU, measured end to end.";
+    }
+    const int runs = a.get_int("runs"), warmup = a.get_int("warmup");
+    XS_CHECK(runs >= 1 && warmup >= 0, "--runs must be at least 1, --warmup at least 0");
+    const AudioSink stream = [](std::span<const float>) { return true; };
+    for (int i = 0; i < warmup; ++i) runner->generate(r, stream);
+    std::vector<double> total, first, per_frame, rtf, prefill, codec, seconds, backbone, predictor;
+    for (int run = 0; run < runs; ++run) {
+        const SpeechResult res = runner->generate(r, stream);
+        const SpeechTiming& t = res.timing;
+        const double s = static_cast<double>(res.audio.size()) / runner->spec().sample_rate;
+        total.push_back(t.total_ms);
+        first.push_back(t.first_audio_ms);
+        per_frame.push_back(t.generate_ms / std::max<int64_t>(res.frames, 1));
+        rtf.push_back(t.total_ms / 1000.0 / std::max(s, 1e-9));
+        prefill.push_back(t.prefill_ms);
+        codec.push_back(t.codec_ms);
+        seconds.push_back(s);
+        backbone.push_back(t.backbone_ms / std::max<int64_t>(res.frames, 1));
+        predictor.push_back(t.predictor_ms / std::max<int64_t>(res.frames, 1));
+        if (a.has("verbose")) {
+            std::printf("run %d: %.2f s of audio (%lld frames) in %.0f ms, first audio %.0f ms\n", run, s,
+                        static_cast<long long>(res.frames), t.total_ms, t.first_audio_ms);
+        }
+    }
+    const ServiceOptions so = service_options(a);
+    std::printf("%s (%s): %s %s %s, streamed, seed %llu\n", runner->spec().id.c_str(), runner->spec().arch.c_str(),
+                so.backend.c_str(), so.session.device.empty() ? "default" : so.session.device.c_str(),
+                std::string(dtype_name(so.session.precision)).c_str(),
+                static_cast<unsigned long long>(r.sampling.seed));
+    std::printf("p50 of %d runs after %d untimed: %.2f s of audio in %.0f ms (real-time factor %.3f), first audio "
+                "%.0f ms | prefill %.1f ms, %.2f ms a frame (backbone %.2f, code predictor %.2f), codec %.0f ms\n",
+                runs, warmup, percentile(seconds, 0.5), percentile(total, 0.5), percentile(rtf, 0.5),
+                percentile(first, 0.5), percentile(prefill, 0.5), percentile(per_frame, 0.5),
+                percentile(backbone, 0.5), percentile(predictor, 0.5), percentile(codec, 0.5));
+    return 0;
+}
+
 int cmd_bench(const std::vector<std::string>& argv) {
     Args a;
     add_engine_options(a);
@@ -1201,7 +1330,14 @@ int cmd_bench(const std::vector<std::string>& argv) {
         .value("size", "image models: WIDTHxHEIGHT (default: the model's)")
         .value("negative-prompt", "image models: a negative prompt (with --cfg-scale above 1)")
         .value("cfg-scale", "image models: classifier-free guidance scale")
-        .value("prompt", "image models: the prompt (default: a short one)")
+        .value("prompt", "image models: the prompt; speech models: the text (default: a short one)")
+        .value("seed", "speech models: the sampling seed (default: the model's)")
+        .value("temperature", "speech models: sampling temperature (default: the model's)")
+        .value("top-p", "speech models: top-p (default: the model's)")
+        .value("top-k", "speech models: top-k (default: the model's)")
+        .value("max-frames", "speech models: the most frames of audio")
+        .value("voice-audio", "speech models: a clip of the voice to clone, with --voice-text")
+        .value("voice-text", "speech models: the transcript of --voice-audio")
         .value("warmup", "policies and embedding models: untimed runs after compiling", "3")
         .value("batch", "embedding models: texts in the request that measures throughput", "32")
         .value("request",
@@ -1219,6 +1355,7 @@ int cmd_bench(const std::vector<std::string>& argv) {
     if (model_kind(dir) == ModelKind::Policy) return bench_policy(a, dir);
     if (model_kind(dir) == ModelKind::Embedding) return bench_embedding(a, dir);
     if (model_kind(dir) == ModelKind::Image) return bench_image(a, dir);
+    if (model_kind(dir) == ModelKind::Speech) return bench_speech(a, dir);
     if (decides(a, dir)) return bench_decision(a, dir);
     refuse_flags(a, {"set-size"}, "a language model");
     auto service = EngineService::create(dir, service_options(a));

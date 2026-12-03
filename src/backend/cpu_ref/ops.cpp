@@ -419,6 +419,23 @@ HostTensor l2_clip(const HostTensor& x, float threshold, float eps) {
     return out;
 }
 
+HostTensor snake(const HostTensor& x, const HostTensor& alpha, const HostTensor& beta, int axis) {
+    check_f32(x, "snake x");
+    check_f32(alpha, "snake alpha");
+    check_f32(beta, "snake beta");
+    int64_t inner = 1;
+    for (size_t d = static_cast<size_t>(axis) + 1; d < x.rank(); ++d) inner *= x.dim(d);
+    const int64_t c = x.dim(static_cast<size_t>(axis));
+    HostTensor out(DType::F32, x.shape());
+    const float* in = x.data<float>();
+    for (int64_t i = 0; i < x.numel(); ++i) {
+        const int64_t ch = (i / inner) % c;
+        const float s = std::sin(alpha.data<float>()[ch] * in[i]);
+        out.data<float>()[i] = in[i] + beta.data<float>()[ch] * s * s;
+    }
+    return out;
+}
+
 HostTensor dynamic_conv(const HostTensor& x, const HostTensor& w, const HostTensor& taps, std::vector<float>& state) {
     check_f32(x, "dynamic_conv x");
     check_f32(w, "dynamic_conv w");

@@ -66,8 +66,11 @@ APIs look; the numbers live here.
   - [all-MiniLM-L6-v2](#all-minilm-l6-v2)
   - [bge-small-en-v1.5](#bge-small-en-v15)
   - [nomic-embed-text-v1.5](#nomic-embed-text-v15)
+- [Text to speech](#text-to-speech)
+  - [Fish Audio S2 Pro](#fish-audio-s2-pro)
 - [Robot policy](#robot-policy)
   - [π0.5](#π05)
+  - [SmolVLA](#smolvla)
 
 ## How to read a recipe
 
@@ -2453,6 +2456,87 @@ What each of unsloth's DiT files keeps, measured with diffusers on one B60 (1024
 LPIPS against bf16; the same weights computed in fp16 instead of bf16 differ by 0.011): F16 (14.2 GB) 0.005, Q8_0
 (7.6 GB) 0.007, Q6_K_XL 0.011, Q6_K 0.013, Q5_K_M 0.024, Q5_K_S 0.062, Q4_K_M (4.2 GB) 0.086, Q3_K_M 0.178, Q2_K
 (2.5 GB) 0.348, its lettering broken. Any of them imports the same way.
+
+## Text to speech
+
+A text-to-speech model served behind OpenAI's speech API as vLLM-Omni serves it ([README](README.md#speech)).
+
+### Fish Audio S2 Pro
+
+`fishaudio/s2-pro` (fish_qwen3_omni, Fish Audio Research License: research and non-commercial use): a 4B Qwen3
+backbone that picks a frame's semantic code (or the end of the speech) over the text, a 4-layer code predictor (0.4B)
+that picks the frame's nine residual codes, and Fish's DAC codec (10 codebooks, 21.5 frames a second, 2048 samples
+each at 44.1 kHz). Speaker tags (`<|speaker:0|>`, `<|speaker:1|>`) and free-form delivery tags (`[laughing]`,
+`[whisper]`, `[pause]`) go in the text. Voice cloning reads a clip of at most 30 s and its transcript.
+
+```bash
+xpu-serve serve -hf ggml-org/s2-pro-GGUF --device GPU.0           # its Q8_0 and mmproj-s2-pro-BF16 (6.3 GB)
+xpu-serve serve -hf ggml-org/s2-pro-GGUF:BF16 --device GPU.0      # its BF16 and the same mmproj (10.1 GB)
+xpu-serve serve -hf fishaudio/s2-pro --device GPU.0               # the release: safetensors and codec.pth (11 GB)
+xpu-serve run -hf ggml-org/s2-pro-GGUF --prompt "Hello! [laughing] It is a sunny day." --out hello.wav
+xpu-serve run -hf ggml-org/s2-pro-GGUF --prompt "Now in your voice." --voice-audio me.wav --voice-text "What I said."
+xpu-serve bench -hf ggml-org/s2-pro-GGUF --device GPU.0 --runs 3
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input": "<|speaker:0|>Did you remember the bread? <|speaker:1|>Of course [laughing] it is here."}' -o d.wav
+curl -sN http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input": "Streamed as it is made.", "stream": true, "response_format": "pcm"}'      # speech.audio.* events
+curl -s http://127.0.0.1:8080/v1/audio/voices -F audio_sample=@me.wav -F consent=me -F name=me \
+  -F ref_text="What I said."
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
+  -d '{"input": "Cloned by name.", "voice": "me"}' -o me.wav
+```
+
+- **Both forms, the same model.** The release is read in place: the backbone and the predictor from its safetensors,
+  the codec from `codec.pth` (a PyTorch checkpoint, read without Python: its weight norms folded, its quantizer's
+  projections folded into tables, its transposed convolutions laid out as their phases). ggml-org's GGUF files are
+  imported into a pack (`qwen3` with the speech tokens, the mmproj's code predictor and codec): every one of the
+  pack's 950 tensors equals the release's within bfloat16's rounding (the worst 0.35 % of a tensor's peak),
+  llama.cpp's reorderings undone or followed (q and k rows in rotate-half order: the model rotates that way, said in
+  config.json). `-hf ggml-org/s2-pro-GGUF` takes Q8_0 (no Q4_K_M there, as llama.cpp's `-hf` picks).
+- **Sampling, as vLLM-Omni's deployment sets it**: temperature 0.8, top-p 0.9, top-k 30 for the backbone's token
+  and for the predictor's codes (the predictor reads the 1024 entries of the residual codebooks), no repetition
+  penalty, seed 42 when a request names none: the same text gives the same audio, byte for byte. A request changes
+  them with `temperature`, `repetition_penalty`, `seed` and `extra_params` (`top_p`, `top_k`); temperature 0 picks
+  the largest logit.
+- **The prompt is vLLM-Omni's** (the same token ids): a system turn "convert the provided text to speech" (with a
+  reference: its transcript, speaker tag added, and the clip's frames between `<|audio_start|>` and `<|audio_end|>`),
+  the text as the user turn, then `<|voice|>`. A control token other than a speaker tag or a phoneme marker is
+  refused by name.
+- **Streaming is exact.** The codec's first part (its tables and an 8-layer transformer, causal within 128 frames)
+  runs over the new frames through KV slots; its convolutions over windows of 64 latent rows that reach 10 rows back,
+  past their receptive field (9.15 rows): audio made in pieces is the audio made at once. A streamed reply's first
+  piece holds 8 frames.
+
+Checked against fish-speech in float32 (`tests/parity/tts/fish_s2_reference.py`; its rotary tables in float32, as
+vLLM-Omni's and llama.cpp's are, where fish-speech rounds them to bfloat16), B60:
+
+| | release f32 | release f16 | GGUF BF16 f32 | GGUF Q8_0 f16 |
+|---|---|---|---|---|
+| prompt ids (4 texts, a clone) | equal | equal | equal | equal |
+| backbone logits, 155 frames teacher-forced | 2.9e-5, argmax 155/155 | 7.3e-3, 155/155 | 3.1e-5, 155/155 | 0.31, 153/155 |
+| predictor logits, 1386 steps | 2.3e-5, 1386/1386 | 8.5e-3, 1381/1386 | 2.1e-5, 1386/1386 | 0.15, 1363/1386 |
+| codec: 154 frames to audio | SNR 115 dB | 115 dB | 59 dB | 59 dB |
+| codec: a clip to frames (44.1 kHz, from 24 kHz) | 870/870 codes | 870/870 | 870/870 | 870/870 |
+| greedy frames, text / clone | 48/48, 24/24 | 48/48, 24/24 | 48/48, 24/24 | (quantized) |
+
+(max |logit difference|; the codec always runs at f32; the GGUF's codec holds some weights in float16, which the
+59 dB is.) Every reply of the API test, all five formats, both streams, a speed change and both kinds of cloning, was
+transcribed back by Qwen3-ASR-1.7B served by xpu-serve: the text each time.
+
+Measured, B60 (b60-dgpu, one card), f16, a 15-word sentence (about 7 s of audio), streamed, p50 of 3:
+
+| | a frame (46 ms of audio) | backbone | code predictor | real-time factor | first audio |
+|---|---|---|---|---|---|
+| GGUF Q8_0 | 36.9 ms | 12.7 ms | 24.1 ms | 0.89 | 473 ms |
+| GGUF BF16 | 45.1 ms | 20.9 ms | 24.2 ms | 1.08 | 537 ms |
+| release | 44.8 ms | 20.9 ms | 23.9 ms | 1.07 | 533 ms |
+
+(2026-12-03, the xs container, oneAPI 2026.2, driver 25.44.) The codec takes about 0.1 s a second of audio. Cloning
+adds the reference's encoding once per clip (cached by voice, or by the clip's content): 1.1 s, the encoder's
+convolutions running over the longest clip (30 s). The code predictor is two thirds of a frame: nine steps, each
+reading its 0.8 GB of bfloat16 weights (the publishers keep it in BF16 in both forms). Next: the nine steps as one
+program with the sampling on the device, a q8 predictor, the codec's 1-D convolutions on a kernel of their own (now
+the generic im2col path), buckets for the reference encoder (TODO.md).
 
 ## Robot policy
 

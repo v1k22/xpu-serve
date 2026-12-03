@@ -1,0 +1,305 @@
+#include "speech/runner.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+#include "audio/resample.h"
+#include "engine/sampler.h"
+#include "tokenizer/tokenizer.h"
+#include "util/error.h"
+#include "util/log.h"
+#include "util/timer.h"
+
+namespace xs {
+
+namespace {
+
+// Program indices within the runner's sessions.
+constexpr size_t kLmBackbone = 0, kLmFirst = 1, kLmNext = 2;  // the backbone and predictor session
+constexpr size_t kCodecLatent = 0, kCodecAudio = 1;           // the codec's
+constexpr int64_t kPrefillChunk = 2048;                       // backbone rows a prefill step
+constexpr int64_t kLatentChunk = 256;                         // frames a codec latent step
+
+SamplingParams params(const SpeechSampling& s, bool penalty, uint64_t seed) {
+    SamplingParams p;
+    p.temperature = s.temperature;
+    p.top_k = s.top_k;
+    p.top_p = s.top_p;
+    p.repetition_penalty = penalty ? s.repetition_penalty : 1.0f;
+    p.seed = seed;
+    return p;
+}
+
+const float* row(const TensorMap& out, const char* name, int64_t expect) {
+    const HostTensor& t = out.at(name);
+    XS_CHECK(t.dtype() == DType::F32 && t.numel() == expect, "speech: output ", name, " is ", dims_to_string(t.shape()),
+             ", expected ", expect, " values");
+    return t.data<float>();
+}
+
+}  // namespace
+
+// The codec over one utterance's frames as they come: latent rows through its first program (KV slots), audio through
+// its second over windows that reach back `halo` rows.
+struct SpeechRunner::Codec {
+    SpeechRunner& r;
+    const SpeechModelSpec& s;
+    std::vector<float> latent;  // [rows, latent_width], one a frame so far
+    int64_t latent_rows = 0;
+    int64_t emitted = 0;  // frames whose samples went out
+    double ms = 0;
+
+    explicit Codec(SpeechRunner& runner) : r(runner), s(runner.spec_) { r.codec_->reset(); }
+
+    // The samples of frames [emitted, end) for the frames `codes` holds ([frames, codebooks]), at most what one window
+    // gives; appends them to `out`. Returns the frames emitted.
+    int64_t step(std::span<const int32_t> codes, int64_t end, std::vector<float>& out) {
+        Timer t;
+        const int64_t frames = static_cast<int64_t>(codes.size()) / s.codebooks;
+        XS_CHECK(end <= frames && end > emitted, "speech: codec frames ", emitted, "..", end, " of ", frames);
+        while (latent_rows < end) {
+            const int64_t to = std::min(frames, latent_rows + kLatentChunk);
+            TensorMap in, o;
+            r.model_->codec_latent_inputs(codes, latent_rows, to, in);
+            r.codec_->run(kCodecLatent, in, o, std::vector<std::string>{"latent"});
+            const HostTensor& l = o.at("latent");
+            XS_CHECK(l.numel() == (to - latent_rows) * s.latent_width, "speech: codec latent of ",
+                     dims_to_string(l.shape()));
+            latent.insert(latent.end(), l.data<float>(), l.data<float>() + l.numel());
+            latent_rows = to;
+        }
+        const int64_t start = std::max<int64_t>(0, emitted - s.codec_halo);
+        const int64_t stop = std::min(end, start + s.codec_window);
+        HostTensor window(DType::F32, {s.codec_window, s.latent_width});
+        const int64_t have = std::min(latent_rows, start + s.codec_window) - start;
+        std::copy_n(latent.data() + start * s.latent_width, have * s.latent_width, window.data<float>());
+        TensorMap in, o;
+        r.model_->codec_audio_inputs(window, in);
+        r.codec_->run(kCodecAudio, in, o, std::vector<std::string>{"audio"});
+        const float* audio = row(o, "audio", s.codec_window * s.samples_per_frame);
+        out.insert(out.end(), audio + (emitted - start) * s.samples_per_frame,
+                   audio + (stop - start) * s.samples_per_frame);
+        const int64_t n = stop - emitted;
+        emitted = stop;
+        ms += t.elapsed_ms();
+        return n;
+    }
+};
+
+std::unique_ptr<SpeechRunner> SpeechRunner::create(const std::filesystem::path& dir, const SpeechRunnerOptions& o) {
+    std::unique_ptr<SpeechRunner> r(new SpeechRunner());
+    r->options_ = o;
+    r->model_ = load_speech_model(dir);
+    r->spec_ = r->model_->spec();
+    if (!o.model_id.empty()) r->spec_.id = o.model_id;
+    if (o.max_context > 0) r->spec_.max_context = std::min(r->spec_.max_context, o.max_context);
+    r->tokenizer_ = tok::Tokenizer::load(dir / r->spec_.tokenizer_dir);
+    r->backend_ = make_backend(o.backend);
+    const std::vector<graph::Graph> programs = r->model_->programs();
+    XS_CHECK(programs.size() == 5, "speech: a model of ", programs.size(), " programs");
+    Timer t;
+    SessionOptions lm = o.session;
+    lm.max_context = r->spec_.max_context;
+    lm.max_step_tokens = {kPrefillChunk, 2, 1};
+    const graph::Graph* lm_programs[] = {&programs[SpeechModel::kBackbone], &programs[SpeechModel::kPredictorFirst],
+                                         &programs[SpeechModel::kPredictorNext]};
+    r->lm_ = r->backend_->compile(lm_programs, r->model_->weights(), lm);
+    SessionOptions codec = o.session;
+    codec.precision = o.codec_precision;
+    codec.max_context = r->spec_.max_context;
+    codec.max_step_tokens = {kLatentChunk, 0};
+    const graph::Graph* codec_programs[] = {&programs[SpeechModel::kCodecLatent], &programs[SpeechModel::kCodecAudio]};
+    r->codec_ = r->backend_->compile(codec_programs, r->model_->weights(), codec);
+    log::info("speech model ", r->spec_.id, ": compiled in ", static_cast<int64_t>(t.elapsed_ms()), " ms");
+    return r;
+}
+
+SpeechRunner::~SpeechRunner() = default;
+
+Session& SpeechRunner::reference_session() {
+    if (!reference_) {
+        XS_CHECK(spec_.max_reference_seconds > 0, "speech: ", spec_.id, " has no voice cloning");
+        Timer t;
+        const std::vector<graph::Graph> stages = model_->reference_encoder();
+        std::vector<const graph::Graph*> programs;
+        for (const graph::Graph& g : stages)
+            programs.push_back(&g);
+        SessionOptions o = options_.session;
+        o.precision = options_.reference_precision;
+        o.max_context = spec_.reference_context;
+        reference_ = backend_->compile(programs, model_->weights(), o);
+        reference_stages_ = stages.size();
+        log::info("speech model ", spec_.id, ": reference encoder compiled in ", static_cast<int64_t>(t.elapsed_ms()),
+                  " ms");
+    }
+    return *reference_;
+}
+
+std::vector<int32_t> SpeechRunner::encode_reference(std::span<const float> samples, int sample_rate, double* ms) {
+    Timer t;
+    XS_CHECK(spec_.max_reference_seconds > 0, "speech: ", spec_.id, " has no voice cloning");
+    if (samples.empty()) throw SpeechRefused("the reference audio holds no samples");
+    const std::vector<float> clip = audio::resample(samples, sample_rate, spec_.sample_rate);
+    const int64_t frames = (static_cast<int64_t>(clip.size()) + spec_.samples_per_frame - 1) / spec_.samples_per_frame;
+    if (frames > spec_.reference_frames) {
+        throw SpeechRefused(str_cat("the reference audio is ", static_cast<double>(samples.size()) / sample_rate,
+                                    " s long; at most ", spec_.max_reference_seconds, " s is read"));
+    }
+    Session& s = reference_session();
+    s.reset();
+    HostTensor previous;
+    for (size_t i = 0; i < reference_stages_; ++i) {
+        TensorMap in, out;
+        model_->reference_inputs(i, clip, i == 0 ? nullptr : &previous, frames, in);
+        const bool last = i + 1 == reference_stages_;
+        s.run(i, in, out, std::vector<std::string>{last ? "codes" : "out"});
+        previous = out.at(last ? "codes" : "out");
+    }
+    XS_CHECK(previous.dtype() == DType::I32 && previous.numel() == frames * spec_.codebooks,
+             "speech: reference codes of ", dims_to_string(previous.shape()));
+    if (ms != nullptr) *ms = t.elapsed_ms();
+    return {previous.data<int32_t>(), previous.data<int32_t>() + previous.numel()};
+}
+
+std::vector<float> SpeechRunner::decode(std::span<const int32_t> codes) {
+    Codec codec(*this);
+    std::vector<float> audio;
+    const int64_t frames = static_cast<int64_t>(codes.size()) / spec_.codebooks;
+    while (codec.emitted < frames)
+        codec.step(codes, frames, audio);
+    return audio;
+}
+
+SpeechResult SpeechRunner::generate(const SpeechRequest& req, const AudioSink& sink) {
+    Timer total;
+    SpeechResult res;
+    const int64_t n_cb = spec_.codebooks;
+    std::vector<int32_t> ref_codes;
+    const std::string* ref_text = nullptr;
+    if (req.reference != nullptr) {
+        ref_text = &req.reference->text;
+        ref_codes = !req.reference->codes.empty() ? req.reference->codes
+                                                  : encode_reference(req.reference->samples, req.reference->sample_rate,
+                                                                     &res.timing.reference_ms);
+    }
+    SpeechRows rows = model_->prompt(*tokenizer_, req.text, ref_text, ref_codes);
+    res.text_tokens = rows.text_tokens();
+    res.reference_frames = rows.frames();
+    const int64_t max_frames = req.max_frames > 0 ? req.max_frames : spec_.default_max_frames;
+    if (rows.size() >= spec_.max_context) {
+        throw SpeechRefused(
+            str_cat("the prompt is ", rows.size(), " rows; the model's limit is ", spec_.max_context - 1));
+    }
+
+    // The prompt through the backbone.
+    Timer t;
+    lm_->reset();
+    TensorMap out;
+    for (int64_t b = 0; b < rows.size(); b += kPrefillChunk) {
+        TensorMap in;
+        model_->backbone_inputs(rows, b, std::min(rows.size(), b + kPrefillChunk), in);
+        lm_->run(kLmBackbone, in, out);
+    }
+    res.timing.prefill_ms = t.elapsed_ms();
+
+    // The frame loop. The backbone's sampler counts the prompt's frames and the generated ones for its repetition
+    // penalty, as its candidates (codebook 0's codes).
+    const uint64_t seed = req.sampling.seed;
+    Sampler main(params(req.sampling, true, seed));
+    Sampler codes(params(req.sampling, false, seed ^ 0x9e3779b97f4a7c15ull));
+    std::vector<int32_t> prompt_history, history;
+    for (int64_t r = 0; r < rows.size(); ++r) {
+        if (rows.frame[static_cast<size_t>(r)] != 0)
+            prompt_history.push_back(rows.codes[static_cast<size_t>(r * n_cb)]);
+    }
+    Codec codec(*this);
+    std::vector<float> piece;
+    bool stopped = false;
+    const auto send = [&](bool final) {
+        const int64_t target = codec.emitted == 0 ? options_.first_chunk_frames : spec_.codec_window - spec_.codec_halo;
+        while (!stopped && codec.emitted < res.frames && (final || res.frames - codec.emitted >= target)) {
+            piece.clear();
+            codec.step(res.codes, res.frames, piece);
+            if (res.timing.first_audio_ms == 0) res.timing.first_audio_ms = total.elapsed_ms();
+            res.audio.insert(res.audio.end(), piece.begin(), piece.end());
+            if (!sink(piece)) stopped = true;
+            if (!final) break;
+        }
+    };
+    t.reset();
+    double codec_in_loop = 0;
+    std::vector<float> logits;
+    std::vector<int32_t> frame(static_cast<size_t>(n_cb));
+    bool ended = false;
+    while (!stopped) {
+        if (res.frames == max_frames || rows.size() >= spec_.max_context) break;
+        const float* l = row(out, "logits", spec_.candidates);
+        logits.assign(l, l + spec_.candidates);
+        const int32_t c = main.sample(logits, prompt_history, history);
+        if (c == spec_.candidates - 1) {
+            ended = true;
+            break;
+        }
+        history.push_back(c);
+        frame[0] = c;
+        Timer pt;
+        lm_->truncate(kLmFirst, 0);
+        TensorMap in, po;
+        model_->predictor_first_inputs(out.at("hidden"), c, in);
+        lm_->run(kLmFirst, in, po, std::vector<std::string>{"logits"});
+        for (int64_t j = 1; j < n_cb; ++j) {
+            if (j > 1) {
+                in.clear();
+                model_->predictor_next_inputs(j, frame[static_cast<size_t>(j - 1)], in);
+                lm_->run(kLmNext, in, po, std::vector<std::string>{"logits"});
+            }
+            const int64_t size = spec_.codebook_sizes[static_cast<size_t>(j)];
+            const float* pl = row(po, "logits", size);
+            logits.assign(pl, pl + size);
+            frame[static_cast<size_t>(j)] = codes.sample(logits, {}, {});
+        }
+        res.timing.predictor_ms += pt.elapsed_ms();
+        res.codes.insert(res.codes.end(), frame.begin(), frame.end());
+        ++res.frames;
+        model_->append_frame(rows, frame);
+        if (sink) {
+            Timer c2;
+            send(false);
+            codec_in_loop += c2.elapsed_ms();
+        }
+        if (res.frames == max_frames || rows.size() >= spec_.max_context) break;
+        in.clear();
+        Timer bt;
+        model_->backbone_inputs(rows, rows.size() - 1, rows.size(), in);
+        lm_->run(kLmBackbone, in, out);
+        res.timing.backbone_ms += bt.elapsed_ms();
+    }
+    res.timing.generate_ms = t.elapsed_ms() - codec_in_loop;
+    res.truncated = !ended && !stopped;
+    if (sink) {
+        send(true);
+    } else {
+        while (codec.emitted < res.frames)
+            codec.step(res.codes, res.frames, res.audio);
+    }
+    res.timing.codec_ms = codec.ms;
+    res.timing.total_ms = total.elapsed_ms();
+    return res;
+}
+
+double SpeechRunner::warm_up() {
+    Timer t;
+    SpeechRequest r;
+    r.text = "Hello.";
+    r.sampling = spec_.sampling;
+    r.max_frames = spec_.codec_window;
+    generate(r);
+    if (spec_.max_reference_seconds > 0) {
+        const std::vector<float> clip(static_cast<size_t>(spec_.sample_rate), 0.0f);
+        encode_reference(clip, spec_.sample_rate);
+    }
+    return t.elapsed_ms();
+}
+
+}  // namespace xs

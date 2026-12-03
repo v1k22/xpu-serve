@@ -28,6 +28,7 @@ TEST_SUITE("device conv ops" * doctest::skip(!dev::enabled())) {
         xs::test::conv::cases(device_env());
     }
     TEST_CASE("conv2d: a flipped kernel is not the op") { xs::test::conv::flipped_kernel_differs(device_env()); }
+    TEST_CASE("snake over a map's channels and a row's last axis") { xs::test::conv::snake(device_env()); }
     TEST_CASE("conv2d in bands of output rows: one row, a few, a band past a batch's images") {
         for (const char* band : {"1", "3000", "40000"}) {
             CAPTURE(band);

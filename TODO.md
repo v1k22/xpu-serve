@@ -715,6 +715,23 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 - [ ] Image generation: BAGEL, Qwen-Image-2.1 (`/v1/images/generations`, `/v1/images/edits`)
 - [ ] Whisper-style encoder-decoders (cross-attention)
 
+## Text to speech (`POST /v1/audio/speech`) — docs/decisions/0044
+
+- [x] Fish Audio S2 Pro (`fishaudio/s2-pro` read in place, `codec.pth` through a native PyTorch checkpoint reader;
+      ggml-org's GGUF files, Q8_0 and BF16, with their mmproj, `-hf ggml-org/s2-pro-GGUF[:QUANT]`): parity with
+      fish-speech fp32 (logits 3e-5 at f32, codec SNR 115 dB, a clip's codes all equal, greedy frames all equal);
+      vLLM-Omni's speech API (wav, pcm, flac, mp3, opus; SSE and raw streams; speed by a phase vocoder; sample_rate;
+      cloning by ref_audio or an uploaded voice; seed 42 by default) and voices endpoints; every API reply transcribed
+      back by Qwen3-ASR; xs-chat's Speech tab
+- [ ] Speed: the code predictor's nine steps as one program, its sampling on the device (nine host round trips a
+      frame now); a q8 code predictor (opt-in: the publishers keep it BF16); the codec's 1-D convolutions on a kernel
+      of their own (the im2col path today: about 0.1 s a second of audio); reference-encoder buckets (it runs over 30 s
+      whatever the clip: 1.1 s); a Graph op for the transposed convolution's phase shuffle
+- [ ] Several requests at once (vLLM-Omni batches four a step)
+- [ ] `/v1/audio/speech/stream` (text in pieces over a WebSocket), `/v1/audio/speech/batch`
+- [ ] Fish Audio Drama 3 (`fishaudio/drama-3`: a Qwen3.5 MoE backbone, a codebook tower, the same codec)
+- [ ] Qwen3-TTS (CustomVoice, VoiceDesign, Base), and Qwen3-Omni's talker
+
 ---
 
 ## Phase 7: Packaging and release

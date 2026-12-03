@@ -1993,6 +1993,16 @@ void l2_clip(sycl::queue& q, const float* x, float* y, int64_t rows, int64_t wid
     });
 }
 
+void snake(sycl::queue& q, const float* x, const float* alpha, const float* beta, float* y, int64_t n,
+           int64_t channels, int64_t inner) {
+    syclex::parallel_for(q, sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t c = (i / inner) % channels;
+        const float s = sycl::sin(alpha[c] * x[i]);
+        y[i] = x[i] + beta[c] * s * s;
+    });
+}
+
 namespace {
 
 // Row t of channel c of a dynamic conv over x' = [state_in; x]: an output (t < tokens) or a row of the state it

@@ -513,6 +513,8 @@ class CpuProgram {
                 const auto& a = std::get<graph::L2ClipAttrs>(n.attrs);
                 return {cpu_ref::l2_clip(f32(0), a.threshold, a.eps)};
             }
+            case OpKind::Snake:
+                return {cpu_ref::snake(f32(0), f32(1), f32(2), std::get<graph::AxisAttrs>(n.attrs).axis)};
             case OpKind::RmsNorm: {
                 const auto& a = std::get<graph::NormAttrs>(n.attrs);
                 if (n.inputs.size() == 1) return {cpu_ref::rms_norm(f32(0), nullptr, a.eps, a.axis)};

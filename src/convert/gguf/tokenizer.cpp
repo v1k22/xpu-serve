@@ -117,6 +117,18 @@ const std::vector<TokenizerKind>& tokenizer_kinds() {
          {},
          {},
          {}},
+        // Qwen2 and Qwen3 (Fish Audio S2 Pro's backbone: fishaudio/s2-pro's tokenizer.json, Qwen3's with the speech
+        // tokens added): Qwen's byte-level BPE over the Qwen2 regex. The converter types every added token that looks
+        // like <|...|> control; the original's fim and repo tokens are not special.
+        {"gpt2",
+         "qwen2",
+         tok::qwen_byte_level_pipeline(tok::split_regex::kQwen2),
+         true,
+         false,
+         {"<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"},
+         {},
+         {},
+         {}},
         // Inkling 2: thinkingmachines/Inkling-2-Mini's tokenizer.json. Its sixty added tokens are all special, and the
         // converter types them control.
         {.model = "gpt2", .pre = "inkling2", .pipeline = o200k_pipeline(), .nfc = false, .added_in_vocab = false},

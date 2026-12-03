@@ -279,6 +279,20 @@ inline Tensor64 l2_clip(const Tensor64& x, double threshold, double eps) {
     return out;
 }
 
+// x + beta[c] sin(alpha[c] x)^2 with c the index along `axis` (DAC's Snake).
+inline Tensor64 snake(const Tensor64& x, const Tensor64& alpha, const Tensor64& beta, size_t axis) {
+    int64_t inner = 1;
+    for (size_t d = axis + 1; d < x.shape.size(); ++d) inner *= x.shape[d];
+    const int64_t c = x.shape[axis];
+    Tensor64 out(x.shape);
+    for (int64_t i = 0; i < x.numel(); ++i) {
+        const int64_t ch = (i / inner) % c;
+        const double s = std::sin(alpha[ch] * x[i]);
+        out[i] = x[i] + beta[ch] * s * s;
+    }
+    return out;
+}
+
 // The whole sequence x [N, C] through a depthwise causal conv whose tap j weights the token j back: w [K, C] plus
 // each token's taps [N, G, K], shared by the channels of a group. `newest_first` false plants the taps in time order.
 inline Tensor64 dynamic_conv(const Tensor64& x, const Tensor64& w, const Tensor64& taps, bool newest_first = true) {

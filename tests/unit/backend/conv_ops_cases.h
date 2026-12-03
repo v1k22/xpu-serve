@@ -120,6 +120,38 @@ inline void cases(const Env& env) {
     for (const Case& c : all) run_case(env, c, seed++);
 }
 
+// Snake over the channels of a codec's [1, C, 1, W] map and over the last axis, alphas of both signs and near zero
+// (beta = 1 / (alpha + 1e-9) as DAC's); planted: the channels read along the wrong axis.
+inline void snake(const Env& env) {
+    TensorRng rng(71);
+    for (const auto& [shape, axis] : {std::pair{Dims{1, 6, 1, 37}, 1}, std::pair{Dims{kT, 5}, 1}}) {
+        Dims concrete = shape;
+        if (concrete[0] == kT) concrete[0] = 9;
+        const int64_t c = shape[static_cast<size_t>(axis)];
+        const HostTensor x = rng.uniform(DType::F32, concrete, 4.0f);
+        HostTensor alpha = rng.uniform(DType::F32, {c}, 3.0f);
+        alpha.data<float>()[0] = 1e-4f;
+        HostTensor beta(DType::F32, {c});
+        for (int64_t i = 0; i < c; ++i) beta.data<float>()[i] = 1.0f / (alpha.data<float>()[i] + 1e-9f);
+        MemoryWeights weights;
+        weights.add("alpha", alpha);
+        weights.add("beta", beta);
+        Graph g;
+        g.output("out", g.snake(g.input("x", DType::F32, shape), g.weight(weights, "alpha"), g.weight(weights, "beta"),
+                                axis));
+        TensorMap out;
+        env.compile(g, weights)->run({{"x", x}}, out);
+        const Tensor64 expected = ref::snake(to_f64(x), to_f64(alpha), to_f64(beta), static_cast<size_t>(axis));
+        CHECK(all_close(out.at("out"), expected, env.atol, env.rtol));
+        Tensor64 wrong = to_f64(x);  // channel i % C: the channels along the last axis
+        for (int64_t i = 0; i < wrong.numel(); ++i) {
+            const double s = std::sin(alpha.data<float>()[i % c] * wrong[i]);
+            wrong[i] += beta.data<float>()[i % c] * s * s;
+        }
+        if (concrete.size() == 4) CHECK_FALSE(all_close(out.at("out"), wrong, env.atol, env.rtol));
+    }
+}
+
 // planted: a kernel read flipped (convolution instead of cross-correlation) is not the op
 inline void flipped_kernel_differs(const Env& env) {
     TensorRng rng(70);

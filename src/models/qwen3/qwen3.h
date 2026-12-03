@@ -47,6 +47,9 @@ struct Config {
     // Multimodal RoPE (rope_scaling's mrope_section, interleaved): the position axis (0 time, 1 height, 2 width) each
     // of the head's frequencies reads, when the model feeds positions on three axes. Empty: none in the config.
     std::vector<int32_t> mrope_axes;
+    // RoPE over pairs of adjacent channels (the GPT-J form): set by a model whose checkpoint rotates that way (Fish
+    // Audio S2 Pro's backbone); parse_config never sets it.
+    bool rope_interleaved = false;
 };
 
 // A Qwen3 text config (`where` names it in errors). Multimodal RoPE (rope_scaling with mrope_section) is plain RoPE

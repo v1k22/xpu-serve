@@ -3414,6 +3414,13 @@ private:
                 sycl_be::l2_clip(q_, in_f32(0), out, out_n / width, width, a.threshold, a.eps);
                 return;
             }
+            case OpKind::Snake: {
+                const auto axis = static_cast<size_t>(std::get<graph::AxisAttrs>(n.attrs).axis);
+                int64_t inner = 1;
+                for (size_t d = axis + 1; d < out_shape.size(); ++d) inner *= out_shape[d];
+                sycl_be::snake(q_, in_f32(0), in_f32(1), in_f32(2), out, out_n, out_shape[axis], inner);
+                return;
+            }
             case OpKind::RmsNorm: {
                 const auto& a = std::get<graph::NormAttrs>(n.attrs);
                 const float* w = n.inputs.size() == 2 ? in_f32(1) : nullptr;

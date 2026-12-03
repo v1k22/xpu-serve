@@ -237,6 +237,19 @@ TEST_CASE("causal attention with a relative bias takes a bias per head by distan
     CHECK_THROWS_AS(g.attention_relative(q, ka, va, rel, sink, other), xs::Error);
 }
 
+TEST_CASE("snake keeps the shape and takes one alpha and beta per channel of a static axis") {
+    FakeWeights w;
+    w.add("a", DType::F32, {4});
+    w.add("b", DType::F32, {4});
+    w.add("a5", DType::F32, {5});
+    Graph g;
+    const Value x = g.input("x", DType::F32, {1, 4, 1, kT});
+    CHECK(g.type(g.snake(x, g.weight(w, "a"), g.weight(w, "b"), 1)).shape == (Dims{1, 4, 1, kT}));
+    CHECK_THROWS_AS(g.snake(x, g.weight(w, "a5"), g.weight(w, "b"), 1), xs::Error);
+    CHECK_THROWS_AS(g.snake(x, g.weight(w, "a"), g.weight(w, "b"), 3), xs::Error);  // a symbolic axis
+    CHECK_THROWS_AS(g.snake(x, g.weight(w, "a"), g.weight(w, "b"), 4), xs::Error);
+}
+
 TEST_CASE("l2_clip keeps the shape; dynamic_conv takes taps per token and group over a conv slot") {
     Graph g;
     const Value x = g.input("x", DType::F32, {kT, 3, 16});

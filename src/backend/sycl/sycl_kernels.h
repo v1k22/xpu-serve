@@ -150,6 +150,9 @@ void copy_parts(sycl::queue& q, const CopyPart* parts, int count);
 
 // y = x * min(1, threshold / (|x| + eps)), |x| the L2 norm of each row of `width` values (graph.h L2Clip).
 void l2_clip(sycl::queue& q, const float* x, float* y, int64_t rows, int64_t width, float threshold, float eps);
+// y = x + beta[c] sin(alpha[c] x)^2 over n values, c = (i / inner) % channels (graph.h Snake).
+void snake(sycl::queue& q, const float* x, const float* alpha, const float* beta, float* y, int64_t n,
+           int64_t channels, int64_t inner);
 
 // graph.h DynamicConv: x [T, C], w [K, C], taps [T, G, K]; the state as causal_conv's.
 void dynamic_conv(sycl::queue& q, const float* x, const float* w, const float* taps, const float* state_in,

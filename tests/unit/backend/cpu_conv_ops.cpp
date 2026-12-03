@@ -20,4 +20,5 @@ TEST_SUITE("cpu-ref conv ops") {
         xs::test::conv::cases(cpu_env());
     }
     TEST_CASE("conv2d: a flipped kernel is not the op") { xs::test::conv::flipped_kernel_differs(cpu_env()); }
+    TEST_CASE("snake over a map's channels and a row's last axis") { xs::test::conv::snake(cpu_env()); }
 }

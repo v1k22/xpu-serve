@@ -70,6 +70,8 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Embedding models** behind `/v1/embeddings`: all-MiniLM-L6-v2, bge-small-en-v1.5, nomic-embed-text-v1.5
 - ✅ **Text to image** (Qwen-Image 2.1, RGBA) behind OpenAI's images API (`/v1/images/generations`), with
   vLLM-Omni's diffusion fields (seed, steps, negative prompt and guidance)
+- ✅ **Text to speech** (Fish Audio S2 Pro, 44.1 kHz, voice cloning from a clip) behind OpenAI's speech API
+  (`/v1/audio/speech`), with vLLM-Omni's fields and voices endpoints; streamed as Server-Sent Events or raw audio
 - ✅ **Robot policy** (π0.5, SmolVLA) behind the policy API
 - ✅ **Several requests at once** (`--sequences N`): each its own cached prompt, their decode steps run as one
   ([how it scales](model_recipes.md#several-requests-at-once))
@@ -123,6 +125,7 @@ Each model's recipe has its commands and numbers.
 | bge-small-en-v1.5 | embedding | `BAAI/bge-small-en-v1.5` | original | [recipe](model_recipes.md#bge-small-en-v15) |
 | nomic-embed-text-v1.5 | embedding | `nomic-ai/nomic-embed-text-v1.5` | original | [recipe](model_recipes.md#nomic-embed-text-v15) |
 | Qwen-Image 2.1 | text to image | `Qwen/Qwen-Image-2.1`, `unsloth/Qwen-Image-2.1-GGUF` | GGUF (Q8_0, one 24 GB card), original (text encoder on a second card) | [recipe](model_recipes.md#qwen-image-21) |
+| Fish Audio S2 Pro | text to speech | `fishaudio/s2-pro`, `ggml-org/s2-pro-GGUF` | original, GGUF (Q8_0, BF16) | [recipe](model_recipes.md#fish-audio-s2-pro) |
 | π0.5 | robot policy | `lerobot/pi05_base`, `lerobot/pi05_libero_finetuned_v044` | original, q8 pack | [recipe](model_recipes.md#π05) |
 | SmolVLA | robot policy | `lerobot/smolvla_base` | original | [recipe](model_recipes.md#smolvla) |
 
@@ -267,8 +270,9 @@ xpu-serve convert ~/models/Qwen3.5-4B-Q4_K_M.gguf ~/models/Qwen3.5-4B-Q4_K_M   #
   mainline llama.cpp's layout (Unsloth's files, and AtomicChat's uncensored ones), with its drafter's file
   (`dspark-*.gguf`, in mainline's format or Unsloth's earlier one) and its vision tower's (`mmproj-*.gguf`), both
   fetched by `-hf`, and AtomicChat's LoRA adapter file with `--lora`; `inkling2`, the same model in Unsloth's earlier
-  layout (the `Old_Support/` copies of its repository); `clef`, the Clef decision models; and `modern-bert` with a
-  Laya read-out, the files of Laya and Julia-1. Others are refused by name.
+  layout (the `Old_Support/` copies of its repository); `clef`, the Clef decision models; `modern-bert` with a
+  Laya read-out, the files of Laya and Julia-1; and `qwen3` as Fish Audio S2 Pro's backbone, with its code predictor
+  and codec from its `mmproj-*.gguf` (fetched by `-hf`, needed). Others are refused by name.
 - A file split into parts (llama.cpp's gguf-split: `*-00001-of-00003.gguf` and on) is named by its first part, the
   others found beside it; it gives the pack the whole file gives.
 - A Qwen3.5-family file that comes without its MTP head (the smallest files of Qwen3.8-27B) takes the head from its
@@ -550,6 +554,38 @@ open("fox.png","wb").write(base64.b64decode(r["data"][0]["b64_json"]))'
   times the text encoder, the prefix, a flow step and the decoder. Decision
   [0042](docs/decisions/0042-text-to-image.md) has the details.
 
+### Speech
+
+A text-to-speech model is served behind OpenAI's speech API, the one vLLM-Omni serves Fish Audio S2 Pro behind, with
+vLLM-Omni's fields for it and its voices endpoints:
+
+```bash
+xpu-serve serve -hf ggml-org/s2-pro-GGUF --device GPU.0      # Q8_0 (no Q4_K_M there), its mmproj beside it
+# the release: xpu-serve serve -hf fishaudio/s2-pro --device GPU.0
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' -d '{
+  "input": "Hello! [laughing] It is a sunny day.", "voice": "default", "response_format": "wav"}' -o hello.wav
+```
+
+- OpenAI's fields: `input`, `voice` (`default`, or an uploaded voice), `response_format` (`wav` by default, as
+  vLLM-Omni's; `pcm` is 16-bit little-endian mono; `flac`, `mp3` and `opus` go through libsndfile, loaded when the
+  server has it: refused by name where it does not), `speed` (0.25 to 4: a phase vocoder on the finished audio, as
+  vLLM-Omni's), `stream_format` (`sse`: `speech.audio.delta` and `speech.audio.done` events; `audio`: the bytes as they
+  are made, a WAV header with unknown sizes first). vLLM-Omni's: `stream`, `sample_rate`, `ref_audio` (a data: URL of
+  a WAV, MP3 or FLAC clip; the server fetches no URL and reads no file) with `ref_text`, `max_new_tokens` (frames of
+  2048 samples, 2048 by default), `seed` (42 when absent, as vLLM-Omni's deployment pins it: the same text gives the
+  same audio), `temperature`, `repetition_penalty`, `extra_params` (`top_p`, `top_k`). Anything else is refused with
+  a 400 naming the field (Qwen3-TTS's `task_type`, `language` and `instructions` among them: S2 Pro reads delivery
+  from tags in the text, `[whisper]`, `[laughing]`, and speakers from `<|speaker:0|>`).
+- The reply carries `x-audio-sample-rate`, `x-audio-channels`, `x-audio-duration-seconds`, `x-audio-truncated` (the
+  speech stopped at `max_new_tokens`) and vLLM-Omni's `x-vllm-omni-*-tokens` usage. Opus takes no 44.1 kHz audio: it
+  comes at 48 kHz unless `sample_rate` names another rate Opus takes.
+- Voices: `POST /v1/audio/voices` (multipart: `audio_sample`, `consent`, `name`, `ref_text`, `speaker_description`)
+  keeps a clip of at most 30 s under a name in `<cache>/voices` (`--voices-dir`), `GET /v1/audio/voices` lists them,
+  `DELETE /v1/audio/voices/{name}` drops one; a request's `voice` then clones it, its clip encoded once.
+- `run <dir> --prompt "..." --out hello.wav [--voice-audio clip.wav --voice-text "..."]` writes one clip; `bench`
+  times the prompt, a frame (the backbone and the code predictor) and the codec, streamed. Decision
+  [0044](docs/decisions/0044-text-to-speech.md) has the details.
+
 ### Decisions: the System One API
 
 A decision model answers typed questions about a state instead of writing text: a yes / no (`noul`), a `choice`
@@ -636,6 +672,7 @@ Every layer is tested against a reference:
 | Robot policy (π0.5, SmolVLA) | LeRobot's whole pipeline in fp32 (its processors too): actions and prompt token ids, all cameras, one, cameras resized | `tests/unit/model/policy_parity.cpp` |
 | Decision models | the checkpoint's own Python code in fp32: prompt token ids and every option's probability | `tests/unit/model/decision_parity.cpp` |
 | Embedding models | sentence-transformers in fp32: token ids, hidden states and embeddings | `tests/unit/model/embedding_parity.cpp` |
+| Text to speech (Fish Audio S2 Pro) | fish-speech in fp32: prompt ids, the backbone's and the code predictor's logits teacher-forced over an utterance, greedy frames (text alone and cloning), the codec's audio and a clip's codes | `tests/unit/model/speech_parity.cpp` |
 | Text to image (Qwen-Image 2.1) | diffusers' pipeline in fp32: prompt ids, text rows, the first step's velocity, the decoder's image, latents and RGBA bytes end to end | `tests/unit/model/image_parity.cpp` |
 | GGUF block formats | ggml's own dequantization, bit for bit | `tests/unit/quant/test_block_decode.cpp` |
 | System One API | the API's schema and error bodies; 25 decisions with accepted answers through a running server | `tests/unit/server/test_systemone_http.cpp`, `tests/e2e/` |

@@ -144,6 +144,7 @@ Selection select_gguf(const RepoListing& l, const HubSpec& spec, FileRole role) 
     };
     if (quant.empty()) {
         pick(role == FileRole::Drafter ? "Q8_0" : "Q4_K_M");
+        if (match.empty() && role == FileRole::Model) pick("Q8_0");  // a repository without Q4_K_M: its Q8_0
         if (match.empty() && models(cs) == 1) match = cs;
         if (match.empty()) {
             fail(l.repo, " has several ", what, "GGUF files; name one by its quantization (", spec.repo,
@@ -218,7 +219,11 @@ Selection select_files(const RepoListing& l, const HubSpec& spec, FileRole role)
         const std::string base = basename(f.path);
         const std::string top = top_folder(f.path);
         if (base == ".gitattributes" || base == ".gitignore") continue;
-        if (kOtherWeights.count(extension(f.path)) != 0 || kMedia.count(extension(f.path)) != 0) continue;
+        // Fish Audio's codec (codec.pth), which the model reads itself, is the one PyTorch file kept.
+        const bool read_natively = f.path == "codec.pth";
+        if (!read_natively && (kOtherWeights.count(extension(f.path)) != 0 || kMedia.count(extension(f.path)) != 0)) {
+            continue;
+        }
         if (kSkippedFolders.count(top) != 0 || variants.count(top) != 0) continue;
         s.paths.push_back(f.path);
     }

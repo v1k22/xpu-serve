@@ -248,4 +248,37 @@ std::vector<uint8_t> encode_wav(const Audio& audio, WavSample sample) {
     return out;
 }
 
+void append_pcm16(std::span<const float> samples, std::vector<uint8_t>& out) {
+    const size_t start = out.size();
+    out.resize(start + samples.size() * 2);
+    uint8_t* p = out.data() + start;
+    constexpr float kTop = 1.0f - 0x1p-24f;
+    for (const float x : samples) {
+        const float clipped = std::isnan(x) ? 0.0f : std::min(std::max(x, -1.0f), kTop);
+        const auto v32 = static_cast<int32_t>(std::nearbyint(clipped * 2147483648.0f));
+        const auto v = static_cast<uint16_t>(static_cast<uint32_t>(v32) >> 16);
+        p[0] = static_cast<uint8_t>(v);
+        p[1] = static_cast<uint8_t>(v >> 8);
+        p += 2;
+    }
+}
+
+std::vector<uint8_t> pcm16_wav_header(int sample_rate, std::optional<uint32_t> data_bytes) {
+    std::vector<uint8_t> out;
+    put_id(out, "RIFF");
+    put32(out, data_bytes ? 36 + *data_bytes : 0xFFFFFFFFu);
+    put_id(out, "WAVE");
+    put_id(out, "fmt ");
+    put32(out, 16);
+    put16(out, kFormatPcm);
+    put16(out, 1);
+    put32(out, static_cast<uint32_t>(sample_rate));
+    put32(out, static_cast<uint32_t>(sample_rate * 2));
+    put16(out, 2);
+    put16(out, 16);
+    put_id(out, "data");
+    put32(out, data_bytes ? *data_bytes : 0xFFFFFFFFu);
+    return out;
+}
+
 }  // namespace xs::audio

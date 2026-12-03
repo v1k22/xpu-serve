@@ -196,17 +196,18 @@ std::vector<int32_t> interleaved_mrope_axes(std::span<const int32_t> section, in
 AttentionOut attention(Graph& g, const AttentionSpec& s, const AttentionParts& p, Value x, Value pos, Value inv_freq,
                        const std::pair<Value, Value>* shared_kv) {
     const int64_t hd = s.head_dim;
-    const auto heads = [&](Value v, int64_t n) { return g.reshape(v, {kT, n, hd}); };
+    const int64_t t = g.type(x).shape[0];  // kT, or a static length (an encoder's over a fixed input)
+    const auto heads = [&](Value v, int64_t n) { return g.reshape(v, {t, n, hd}); };
     const auto position = [&](Value v) {
-        return inv_freq.valid() ? g.rope(v, pos, inv_freq, s.rotary_dim, s.rope_axes) : v;
+        return inv_freq.valid() ? g.rope(v, pos, inv_freq, s.rotary_dim, s.rope_axes, s.rope_interleaved) : v;
     };
 
     Value q = p.q(x);
     Value gate;
     if (s.output_gate) {
-        const Value both = g.reshape(q, {kT, s.heads, 2 * hd});
+        const Value both = g.reshape(q, {t, s.heads, 2 * hd});
         q = g.slice(both, 2, 0, hd);
-        gate = g.reshape(g.slice(both, 2, hd, 2 * hd), {kT, s.heads * hd});
+        gate = g.reshape(g.slice(both, 2, hd, 2 * hd), {t, s.heads * hd});
     } else {
         q = heads(q, s.heads);
     }
@@ -240,8 +241,8 @@ AttentionOut attention(Graph& g, const AttentionSpec& s, const AttentionParts& p
     } else {
         o = g.attention(q, r.kv.first, r.kv.second, s.attrs);
     }
-    if (p.head_gate) o = g.mul(o, g.reshape(g.sigmoid(p.head_gate(x)), {kT, s.heads, 1}));
-    o = g.reshape(o, {kT, s.heads * hd});
+    if (p.head_gate) o = g.mul(o, g.reshape(g.sigmoid(p.head_gate(x)), {t, s.heads, 1}));
+    o = g.reshape(o, {t, s.heads * hd});
     if (gate.valid()) o = g.mul(o, g.sigmoid(gate));
     r.out = p.o(o);
     return r;

@@ -8,6 +8,7 @@
 #include "engine/service.h"
 #include "imagegen/service.h"
 #include "policy/service.h"
+#include "speech/service.h"
 
 namespace xs::server {
 
@@ -23,7 +24,9 @@ struct ServerOptions {
 // (server/policy_handlers.h): GET /v1/policy/info, POST /v1/policy/act, GET /ready; a decision model the System One
 // API (server/decision_handlers.h): POST /v1/systemone, GET /v1/models; an embedding model the embeddings API
 // (server/embedding_handlers.h): POST /v1/embeddings, GET /v1/models; a text-to-image model the images API
-// (server/image_handlers.h): POST /v1/images/generations, GET /v1/models, GET /ready. All: GET /health.
+// (server/image_handlers.h): POST /v1/images/generations, GET /v1/models, GET /ready; a text-to-speech model the
+// speech API (server/speech_handlers.h): POST /v1/audio/speech, GET, POST and DELETE /v1/audio/voices, GET
+// /v1/models, GET /ready. All: GET /health.
 class Server {
 public:
     Server(InferenceService& service, ServerOptions options);
@@ -31,6 +34,7 @@ public:
     Server(DecisionService& decisions, ServerOptions options);
     Server(EmbeddingService& embeddings, ServerOptions options);
     Server(ImageService& images, ServerOptions options);
+    Server(SpeechService& speech, ServerOptions options);
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;

@@ -241,8 +241,9 @@ ImportPlan Architecture::plan_with_mtp(const gguf::File&, const gguf::File&) con
 namespace {
 
 const std::vector<const Architecture*>& all_architectures() {
-    static const std::vector<const Architecture*> all{&qwen35(), &qwen35moe(),   &gemma4(),   &gemma4_assistant(),
-                                                      &clef(),   &modern_bert(), &inkling2(), &inkling2_loop()};
+    static const std::vector<const Architecture*> all{&qwen35(),   &qwen35moe(),   &gemma4(),
+                                                      &gemma4_assistant(), &clef(), &modern_bert(),
+                                                      &inkling2(), &inkling2_loop(), &fish_s2()};
     return all;
 }
 
@@ -325,6 +326,11 @@ ImportReport import_gguf(const ImportOptions& o) {
     const Architecture& arch = find_architecture(architecture);
     ImportPlan plan = mtp ? arch.plan_with_mtp(file, *mtp) : arch.plan(file);
     std::optional<gguf::File> mmproj;
+    if (o.mmproj.empty() && arch.needs_projector()) {
+        fail("'", o.source.filename().string(), "' (", architecture, ") is a model whose code predictor and codec ",
+             "are in a file of their own: import it with that file (`convert <file.gguf> <out-dir> --mmproj ",
+             "<mmproj.gguf>`; -hf fetches it from the model's repository)");
+    }
     if (!o.mmproj.empty()) {
         mmproj.emplace(o.mmproj);
         check_general(*mmproj, "mmproj");
