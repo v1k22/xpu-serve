@@ -15,9 +15,15 @@ Writes into --out (raw little-endian files and manifest.json):
   a greedy utterance (top-k 1): the first frames an implementation that picks the argmax must give;
   the codec: the sampled frames decoded to 44.1 kHz audio, and that audio (its first seconds, at 44.1 kHz and
     resampled to 24 kHz as torchaudio resamples it) encoded back to codes;
-  a voice-cloning prompt over those codes, and its greedy frames.
+  a voice-cloning prompt over those codes, and its greedy frames;
+  a voice per speaker: two references (speaker 0 those codes, speaker 1 the greedy utterance's frames) and one for
+    speaker 1 alone, each transcript tagged with its speaker and the transcripts joined by newlines, the clips' frames
+    one after another (fish-speech's multi-reference prompt, generate_long; vLLM-Omni's clone prompt holds one), with
+    the ids fish-speech's own Conversation gives beside them (the same, but for the <|audio_start|> and <|audio_end|>
+    vLLM-Omni puts around the frames), and the two-voice prompt's greedy frames.
 
     python fish_s2_reference.py --model <snapshot of fishaudio/s2-pro> --fish-speech <fish-speech checkout> --out DIR
+    python fish_s2_reference.py ... --out DIR --only voices    # just the voice-per-speaker part, into DIR's manifest
 """
 
 import argparse
@@ -67,15 +73,21 @@ def special(tok, token):
     return [int(i)]
 
 
+def tagged(text, speaker):
+    """A reference's transcript with its speaker's tag, unless it has one (fish-speech's and vLLM-Omni's rule)."""
+    return text if "<|speaker:" in text else f"<|speaker:{speaker}|>{text}"
+
+
 def prompt_ids(tok, text, ref_text=None, semantic_ids=None):
+    """vLLM-Omni's prompt; ref_text a transcript (speaker 0's) or [(speaker, transcript)] in speaker order."""
     def prefix(role):
         return special(tok, "<|im_start|>") + encode_text(tok, f"{role}\n")
 
     if ref_text is None:
         system = encode_text(tok, "convert the provided text to speech")
     else:
-        if "<|speaker:" not in ref_text:
-            ref_text = "<|speaker:0|>" + ref_text
+        refs = [(0, ref_text)] if isinstance(ref_text, str) else ref_text
+        ref_text = "\n".join(tagged(t, s) for s, t in refs)
         system = (encode_text(tok, "convert the provided text to speech reference to the following:\n\nText:\n"
                               + ref_text + "\n\nSpeech:\n")
                   + special(tok, "<|audio_start|>") + list(semantic_ids) + special(tok, "<|audio_end|>"))
@@ -91,6 +103,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--bf16-rope", action="store_true")
     ap.add_argument("--threads", type=int, default=32)
+    ap.add_argument("--only", choices=["voices"], help="just this part, added to --out's manifest.json")
     args = ap.parse_args()
     sys.path.insert(0, args.fish_speech)
     torch.set_num_threads(args.threads)
@@ -129,6 +142,15 @@ def main():
         for m in codec.modules():
             if hasattr(m, "freqs_cis") and isinstance(m.freqs_cis, torch.Tensor):
                 set_freqs(m, "freqs_cis", m.config.rope_base, m.config.head_dim)
+
+    if args.only == "voices":
+        with open(os.path.join(args.out, "manifest.json")) as f:
+            manifest = json.load(f)
+        voices(args, tok, model, n_cb, sem_begin, manifest)
+        with open(os.path.join(args.out, "manifest.json"), "w") as f:
+            json.dump(manifest, f, indent=1, ensure_ascii=False)
+        print("updated", args.out)
+        return
 
     manifest = {"model": os.path.abspath(args.model), "bf16_rope": args.bf16_rope, "text": TEXT,
                 "semantic_begin": sem_begin, "semantic_end": sem_end, "im_end": im_end, "num_codebooks": n_cb,
@@ -252,9 +274,74 @@ def main():
                          "frames": write(args.out, "clone.frames.i32", clone.T.numpy(), np.int32)}
     print(f"clone: {len(cids)} prompt rows, {clone.shape[1]} greedy frames in {time.time() - t0:.0f} s", flush=True)
 
+    voices(args, tok, model, n_cb, sem_begin, manifest)
     with open(os.path.join(args.out, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=1, ensure_ascii=False)
     print("wrote", args.out)
+
+
+def codes_of(out, name, n_cb):
+    """A fixture's frames [frames, codebooks] (its file name, or what write returned) as [codebooks, frames]."""
+    name = name["file"] if isinstance(name, dict) else name
+    return torch.from_numpy(np.fromfile(os.path.join(out, name), dtype=np.int32).reshape(-1, n_cb).T.copy()).long()
+
+
+def voices(args, tok, model, n_cb, sem_begin, manifest):
+    """A voice per speaker: fish-speech's multi-reference prompt, checked against its own Conversation."""
+    from fish_speech.content_sequence import TextPart, VQPart
+    from fish_speech.conversation import Conversation, Message
+    from fish_speech.models.text2semantic.inference import decode_one_token_ar, generate
+
+    def fish_ids(text, refs):
+        """generate_long's conversation (its system parts as it builds them), encoded by fish-speech."""
+        conv = Conversation()
+        parts = [TextPart(text="convert the provided text to speech reference to the following:\n\nText:\n",
+                          cal_loss=False),
+                 TextPart(text="\n".join(tagged(t, s) for s, t, _ in refs), cal_loss=False),
+                 TextPart(text="\n\nSpeech:\n", cal_loss=False),
+                 VQPart(codes=torch.cat([c for _, _, c in refs], dim=1), cal_loss=False)]
+        conv.append(Message(role="system", parts=parts, cal_loss=False, add_im_start=True, add_im_end=True))
+        conv.append(Message(role="user", parts=[TextPart(text=text, cal_loss=False)], cal_loss=False,
+                            add_im_start=True, add_im_end=True))
+        conv.append(Message(role="assistant", parts=[], cal_loss=False, modality="voice", add_im_start=True,
+                            add_im_end=False))
+        values, _, _ = conv.encode_for_inference(model.tokenizer, num_codebooks=n_cb)
+        return values
+
+    clip0 = codes_of(args.out, manifest["encode"]["enc44"]["codes"], n_cb)
+    greedy = codes_of(args.out, manifest["greedy"]["frames"], n_cb + 1)[1:]  # the frames' codes, not their ids
+    write(args.out, "voice1.codes.i32", greedy.T.numpy(), np.int32)
+    text = "<|speaker:0|>Did you bring the map?\n<|speaker:1|>It is in my bag, next to the bread."
+    cases = [("two voices", [(0, manifest["clone"]["ref_text"], clip0, "enc44.codes.i32"),
+                             (1, "Hello! This is Fish Audio S2 Pro, speaking", greedy, "voice1.codes.i32")]),
+             ("speaker 1 only", [(1, "Hello! This is Fish Audio S2 Pro, speaking", greedy, "voice1.codes.i32")])]
+    manifest["voices"] = []
+    for name, refs in cases:
+        codes = torch.cat([c for _, _, c, _ in refs], dim=1)
+        ids = prompt_ids(tok, text, [(s, t) for s, t, _, _ in refs], (codes[0] + sem_begin).tolist())
+        fish = fish_ids(text, [(s, t, c) for s, t, c, _ in refs])
+        entry = {"name": name, "text": text, "voices": [{"speaker": s, "text": t, "codes": f} for s, t, _, f in refs],
+                 "prompt_ids": ids, "fish_speech_ids": fish[0].tolist()}
+        at = ids.index(tok.convert_tokens_to_ids("<|audio_start|>")) + 1
+        rows = torch.zeros((1 + n_cb, len(ids)), dtype=torch.long)
+        rows[0] = torch.tensor(ids)
+        rows[1:, at:at + codes.shape[1]] = codes
+        if len(fish[0]) == len(ids):
+            entry["fish_speech_rows_equal"] = bool(torch.equal(fish, rows))
+        if name == "two voices":
+            model.setup_caches(max_batch_size=1, max_seq_len=2048, dtype=torch.float32)
+            t0 = time.time()
+            with torch.no_grad():
+                seq = generate(model=model, prompt=rows, max_new_tokens=CLONE_FRAMES, audio_masks=None,
+                               audio_parts=None, decode_one_token=decode_one_token_ar, temperature=1e-5, top_p=1.0,
+                               top_k=1)
+            frames = seq[:, rows.shape[1]:]
+            entry["frames"] = write(args.out, "voices.frames.i32", frames.T.numpy(), np.int32)
+            print(f"two voices: {len(ids)} prompt rows, {frames.shape[1]} greedy frames in {time.time() - t0:.0f} s",
+                  flush=True)
+        print(f"{name}: vLLM-Omni-style ids {len(ids)}, fish-speech's {len(fish[0])}, equal "
+              f"{ids == fish[0].tolist()}, rows equal {entry.get('fish_speech_rows_equal')}", flush=True)
+        manifest["voices"].append(entry)
 
 
 if __name__ == "__main__":

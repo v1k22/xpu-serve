@@ -181,15 +181,25 @@ SpeechResult SpeechRunner::generate(const SpeechRequest& req, const AudioSink& s
     Timer total;
     SpeechResult res;
     const int64_t n_cb = spec_.codebooks;
-    std::vector<int32_t> ref_codes;
-    const std::string* ref_text = nullptr;
-    if (req.reference != nullptr) {
-        ref_text = &req.reference->text;
-        ref_codes = !req.reference->codes.empty() ? req.reference->codes
-                                                  : encode_reference(req.reference->samples, req.reference->sample_rate,
-                                                                     &res.timing.reference_ms);
+    const size_t most = static_cast<size_t>(std::max(1, spec_.max_speakers));
+    if (req.references.size() > most) {
+        throw SpeechRefused(str_cat(req.references.size(), " voice references; ", spec_.id, " takes at most ", most));
     }
-    SpeechRows rows = model_->prompt(*tokenizer_, req.text, ref_text, ref_codes);
+    std::vector<std::vector<int32_t>> encoded(req.references.size());
+    std::vector<SpeechVoice> voices;
+    for (size_t i = 0; i < req.references.size(); ++i) {
+        const SpeechReference& ref = req.references[i];
+        if (ref.speaker < 0 || ref.speaker >= static_cast<int>(most) ||
+            (i > 0 && ref.speaker <= req.references[i - 1].speaker)) {
+            throw SpeechRefused(str_cat("voice references for speakers 0 to ", most - 1, ", each once, in order; got ",
+                                        "speaker ", ref.speaker));
+        }
+        double ms = 0;
+        if (ref.codes.empty()) encoded[i] = encode_reference(ref.samples, ref.sample_rate, &ms);
+        res.timing.reference_ms += ms;
+        voices.push_back({ref.speaker, ref.text, ref.codes.empty() ? encoded[i] : ref.codes});
+    }
+    SpeechRows rows = model_->prompt(*tokenizer_, req.text, voices);
     res.text_tokens = rows.text_tokens();
     res.reference_frames = rows.frames();
     const int64_t max_frames = req.max_frames > 0 ? req.max_frames : spec_.default_max_frames;

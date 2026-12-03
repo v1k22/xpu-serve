@@ -37,17 +37,21 @@ struct SpeechRunnerOptions {
     int64_t chunk_frames = 16;
 };
 
-// A voice to clone: its transcript and either a clip (samples at any rate, mono) or its frames already encoded.
+// A voice to clone for speaker `speaker` (<|speaker:N|> in the text): its transcript and either a clip (samples at any
+// rate, mono) or its frames already encoded.
 struct SpeechReference {
+    int speaker = 0;
     std::string text;
     std::vector<float> samples;
     int sample_rate = 0;
     std::vector<int32_t> codes;  // [frames, codebooks]; used when not empty
+    // What SpeechService keeps the clip's frames under (an uploaded voice's); empty: the clip's content.
+    std::string cache_key;
 };
 
 struct SpeechRequest {
     std::string text;
-    const SpeechReference* reference = nullptr;
+    std::span<const SpeechReference> references;  // speakers distinct, in increasing order
     SpeechSampling sampling;
     int64_t max_frames = 0;  // 0: the model's default
 };

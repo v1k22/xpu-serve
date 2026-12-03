@@ -25,6 +25,13 @@ the reference.
   delivery from tags in the text), timestamps; FLAC, MP3 and Opus are libsndfile's, as vLLM-Omni's are (soundfile),
   loaded at run time and refused by name where missing. Opus takes no 44.1 kHz: without a `sample_rate` it comes at
   48 kHz (vLLM-Omni's call fails there).
+- **A voice per speaker, beyond vLLM-Omni.** Speaker tags alone rarely change the voice (a second voice for 1 to 2
+  seeds in 13), so `voice`, `ref_audio` and `ref_text` also take arrays, entry i speaker i's, as fish-speech's own
+  API takes several references (vLLM-Omni's S2 Pro takes one; its protocol types `ref_audio` as a string or a list,
+  and a list here is per speaker). Strings keep vLLM-Omni's rules (ref_audio over voice); with arrays a speaker with
+  both is refused. The prompt is fish-speech's multi-reference system turn in vLLM-Omni's clone prompt (one
+  reference gives vLLM-Omni's ids as before). A reference is a speaker, a transcript and a clip or its frames; an
+  uploaded voice is a clip with a cache key, so the service resolves every reference the same way.
 - **A model kind of its own** (`models/speech_model.h`, `src/speech/`, `server/speech_handlers`): a dual-
   autoregressive model's programs (backbone, the predictor's first and next steps, the codec in two, the reference
   encoder in stages) and the frame loop on the host with the engine's `Sampler`. The frame loop is not the engine's:
@@ -56,7 +63,10 @@ the reference.
 Against fish-speech in float32 (its rotary tables in float32, as vLLM-Omni's and llama.cpp's; it rounds them to
 bfloat16): prompt ids equal; teacher-forced over a 155-frame utterance the backbone's logits within 2.9e-5 and the
 predictor's within 2.3e-5 (every argmax equal) at f32, 7e-3 and 8e-3 at f16; 48 greedy frames and 24 cloned ones
-equal; the codec's audio at SNR 115 dB, a clip's codes all equal (at 44.1 kHz and resampled from 24 kHz). The BF16
+equal; the codec's audio at SNR 115 dB, a clip's codes all equal (at 44.1 kHz and resampled from 24 kHz). Two
+voices: prompt ids equal (fish-speech's Conversation gives them without vLLM-Omni's audio markers) and 24 greedy
+frames equal at f32 and f16; with two voices the model made as references, 15 of 16 turns sound like their own
+speaker's reference (ECAPA), and swapped references swap them. The BF16
 GGUF pack's 950 tensors are the release's within bfloat16 rounding; its codec (some weights in float16) gives 59 dB.
 Every reply of the API test (five formats, two streams, a speed change, cloning both ways) was transcribed back by
 Qwen3-ASR-1.7B served by xpu-serve. B60, f16: a frame (46 ms of audio) takes 36.9 ms from the Q8_0 file (backbone

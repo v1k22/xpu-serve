@@ -8,6 +8,9 @@
 //     "ref_text", "max_new_tokens"? (frames), "seed"? (the model's default when absent: the same text gives the same
 //     audio), "temperature"?, "repetition_penalty"?, "extra_params"? ({"temperature", "top_p", "top_k",
 //     "repetition_penalty"}), "cache_salt"?, "watermarking"?}
+//   A voice per speaker (beyond vLLM-Omni, whose S2 Pro takes one reference; fish-speech's own API takes several):
+//     "voice", "ref_audio" and "ref_text" as arrays, entry i speaker i's (<|speaker:i|>): "default" or an uploaded
+//     voice; a clip; its transcript (null or "" for none). A speaker takes a clip or an uploaded voice, not both.
 //   -> the audio (Content-Type audio/wav, audio/pcm, audio/flac, audio/mpeg or audio/ogg) with x-audio-sample-rate,
 //      x-audio-channels, x-audio-duration-seconds, x-audio-truncated, the x-vllm-omni-*-tokens usage and a
 //      Server-Timing header; streamed raw (stream_format "audio": a WAV header with unknown sizes, then 16-bit PCM)
@@ -32,9 +35,8 @@
 namespace xs::server {
 
 struct SpeechApiRequest {
-    SpeechRequest speech;                      // its reference pointer is set from `reference` when a call runs
-    std::optional<SpeechReference> reference;  // an inline clip (ref_audio, ref_text)
-    std::optional<Voice> voice;                // an uploaded voice to clone
+    SpeechRequest speech;                     // its references are set from `references` when a call runs
+    std::vector<SpeechReference> references;  // a speaker's clip or uploaded voice each, speakers in increasing order
     std::string format = "wav";
     int sample_rate = 0;  // 0: the model's (opus: 48000)
     double speed = 1.0;

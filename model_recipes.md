@@ -2467,7 +2467,8 @@ A text-to-speech model served behind OpenAI's speech API as vLLM-Omni serves it 
 backbone that picks a frame's semantic code (or the end of the speech) over the text, a 4-layer code predictor (0.4B)
 that picks the frame's nine residual codes, and Fish's DAC codec (10 codebooks, 21.5 frames a second, 2048 samples
 each at 44.1 kHz). Speaker tags (`<|speaker:0|>`, `<|speaker:1|>`) and free-form delivery tags (`[laughing]`,
-`[whisper]`, `[pause]`) go in the text. Voice cloning reads a clip of at most 30 s and its transcript.
+`[whisper]`, `[pause]`) go in the text. Voice cloning reads a clip of at most 30 s and its transcript, one for each
+speaker if wanted.
 
 ```bash
 xpu-serve serve -hf ggml-org/s2-pro-GGUF --device GPU.0           # its Q8_0 and mmproj-s2-pro-BF16 (6.3 GB)
@@ -2484,6 +2485,10 @@ curl -s http://127.0.0.1:8080/v1/audio/voices -F audio_sample=@me.wav -F consent
   -F ref_text="What I said."
 curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' \
   -d '{"input": "Cloned by name.", "voice": "me"}' -o me.wav
+# a voice per speaker: entry i is <|speaker:i|>'s (an uploaded voice, or a clip with its transcript; null for none)
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' -d '{
+  "input": "<|speaker:0|>Did you bring the map?\n<|speaker:1|>It is in my bag.",
+  "voice": ["me", "default"], "ref_audio": [null, "data:audio/wav;base64,..."], "ref_text": [null, "Her words."]}'
 ```
 
 - **Both forms, the same model.** The release is read in place: the backbone and the predictor from its safetensors,
@@ -2509,12 +2514,18 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json
   run, about 0.65 s from Q8_0) before the one before it has played: a player that starts 100 ms after the first
   piece never waits (`bench` reports those waits). With pieces of 54 frames after a first one of 8, the second piece
   took 2 s to make while the first played 0.37 s: one audible gap near the start.
-- **Speakers come from the text only.** `<|speaker:0|>` and `<|speaker:1|>` ask for another voice, but without a
-  reference the model picks the voices itself: in a four-turn dialogue a second voice came out for 1 of 13 seeds as
-  typed and 2 of 13 with each turn on its own line (fish-speech's own layout: its `generate_long` joins turns with
-  newlines), the default seed 42 one voice both ways (ECAPA speaker embeddings, same-speaker turns against
-  cross-speaker ones). fish-speech's own pipeline does the same (one voice at its seed 7). vLLM-Omni takes one
-  reference clip for this model; a clip per speaker is not in its API.
+- **A voice per speaker.** `<|speaker:0|>` and `<|speaker:1|>` ask for another voice, but without a reference the
+  model picks the voices itself and mostly keeps one: in a four-turn dialogue a second voice came out for 1 of 13
+  seeds as typed and 2 of 13 with each turn on its own line, the default seed 42 one voice both ways (ECAPA speaker
+  embeddings, same-speaker turns against cross-speaker ones); fish-speech's own pipeline does the same. So `voice`,
+  `ref_audio` and `ref_text` also take arrays, entry i speaker i's (beyond vLLM-Omni, whose S2 Pro takes one
+  reference; fish-speech's own API takes several): the prompt is fish-speech's multi-reference one (each transcript
+  tagged with its speaker, the transcripts joined by newlines, the clips' frames one after another) in vLLM-Omni's
+  clone prompt, the same ids as fish-speech's own `Conversation` gives but the `<|audio_start|>` and `<|audio_end|>`
+  vLLM-Omni adds (it has neither for one reference either). With two voices the model made (ECAPA cosine 0.16) as
+  speakers 0 and 1, 15 of 16 turns (4 seeds, turns on their own lines) sound like their own speaker's reference,
+  and swapping the references swaps them; as typed, a window every 0.5 s follows the turns A, B, A, B. A speaker
+  takes an uploaded voice or a clip, not both; at most 16 speakers.
 
 Checked against fish-speech in float32 (`tests/parity/tts/fish_s2_reference.py`; its rotary tables in float32, as
 vLLM-Omni's and llama.cpp's are, where fish-speech rounds them to bfloat16), B60:
@@ -2527,6 +2538,7 @@ vLLM-Omni's and llama.cpp's are, where fish-speech rounds them to bfloat16), B60
 | codec: 154 frames to audio | SNR 115 dB | 115 dB | 59 dB | 59 dB |
 | codec: a clip to frames (44.1 kHz, from 24 kHz) | 870/870 codes | 870/870 | 870/870 | 870/870 |
 | greedy frames, text / clone | 48/48, 24/24 | 48/48, 24/24 | 48/48, 24/24 | (quantized) |
+| a voice per speaker: prompt ids, greedy frames | equal, 24/24 | equal, 24/24 | | |
 
 (max |logit difference|; the codec always runs at f32; the GGUF's codec holds some weights in float16, which the
 59 dB is.) Every reply of the API test, all five formats, both streams, a speed change and both kinds of cloning, was

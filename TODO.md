@@ -725,8 +725,9 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       back by Qwen3-ASR; xs-chat's Speech tab
 - [x] Streaming without gaps: pieces of 16 frames, each made before the one before it has played (Q8_0; BF16 and the
       release are slower than real time)
-- [ ] A voice per speaker: speaker tags alone give a second voice for 1 to 2 seeds in 13 (model_recipes.md); a
-      reference clip per speaker, as fish-speech's own API takes them (not in vLLM-Omni's), waits on a decision
+- [x] A voice per speaker: `voice`, `ref_audio` and `ref_text` as arrays (entry i speaker i's), fish-speech's
+      multi-reference prompt; speaker tags alone give a second voice for 1 to 2 seeds in 13 (model_recipes.md);
+      xs-chat's Speech tab picks a voice for each speaker in the text
 - [ ] Speed: the code predictor's nine steps as one program, its sampling on the device (nine host round trips a
       frame now); a q8 code predictor (opt-in: the publishers keep it BF16); the codec's 1-D convolutions on a kernel
       of their own (the im2col path today: about 0.1 s a second of audio); reference-encoder buckets (it runs over 30 s

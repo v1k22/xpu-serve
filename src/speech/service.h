@@ -42,9 +42,10 @@ public:
     bool ready() const;
     VoiceStore& voices() { return *voices_; }
 
-    // Blocks until the audio is made; `sink` takes it in pieces on the service's thread as it comes. `voice`: an
-    // uploaded voice the request clones (its frames encoded on first use), or null. Throws what generation threw.
-    SpeechCall generate(const SpeechRequest& request, const AudioSink& sink = {}, const Voice* voice = nullptr);
+    // Blocks until the audio is made; `sink` takes it in pieces on the service's thread as it comes. A reference's
+    // clip is encoded once: its frames are kept by its cache_key (an uploaded voice's) or by its content. Throws what
+    // generation threw.
+    SpeechCall generate(const SpeechRequest& request, const AudioSink& sink = {});
 
 private:
     struct Job;

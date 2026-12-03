@@ -357,7 +357,7 @@ SpeechRequest speech_request(const Args& a, const SpeechModelSpec& spec, SpeechR
         reference.samples = std::move(clip.samples);
         reference.sample_rate = clip.sample_rate;
         reference.text = a.get("voice-text");
-        r.reference = &reference;
+        r.references = std::span<const SpeechReference>(&reference, 1);
     }
     return r;
 }

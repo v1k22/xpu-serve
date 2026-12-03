@@ -50,6 +50,8 @@ struct SpeechModelSpec {
     std::vector<std::string> voices;  // the model's own voices; "default" first
     // Voice cloning: the longest reference clip (seconds at sample_rate) the reference encoder takes; 0: no cloning.
     double max_reference_seconds = 0;
+    // A voice per speaker: references for speakers 0 .. max_speakers - 1 in one prompt (0: one reference at most).
+    int max_speakers = 0;
     int64_t latent_width = 0;  // the codec's rows between its two programs
     // The codec's audio program (codec_audio(rows)) runs over a window of latent rows a run; a row's samples are right
     // when the window holds at least `codec_halo` rows before it (or the utterance's first row): every layer is causal.
@@ -57,6 +59,13 @@ struct SpeechModelSpec {
     int64_t reference_frames = 0;   // the reference encoder's most frames (its clip zero-padded to them)
     int64_t reference_context = 0;  // the most rows a stage of it runs over through its KV slots
     std::string tokenizer_dir;      // the tokenizer's folder, relative to the model's
+};
+
+// A voice reference in a prompt: speaker `speaker`'s transcript and the frames of its clip ([frames, codebooks]).
+struct SpeechVoice {
+    int speaker = 0;
+    std::string_view text;
+    std::span<const int32_t> codes;
 };
 
 // A request the model cannot take as it is (an unsupported control token in the text): the client's error, a 400.
@@ -101,10 +110,10 @@ public:
     // i32. Static stages run over the longest clip zero-padded, the others over the clip's own rows.
     virtual std::vector<graph::Graph> reference_encoder() const = 0;
 
-    // The prompt of `text`, with a reference's transcript and frames ([frames, codebooks]) when cloning. Throws
-    // SpeechRefused naming what the text cannot hold.
-    virtual SpeechRows prompt(const tok::Tokenizer& tokenizer, std::string_view text, const std::string* ref_text,
-                              std::span<const int32_t> ref_codes) const = 0;
+    // The prompt of `text`, with voice references when cloning (speakers distinct, in increasing order; one at most
+    // unless spec().max_speakers allows more). Throws SpeechRefused naming what the text cannot hold.
+    virtual SpeechRows prompt(const tok::Tokenizer& tokenizer, std::string_view text,
+                              std::span<const SpeechVoice> voices) const = 0;
     // The row of a generated frame (its codes, codebook 0's first).
     virtual void append_frame(SpeechRows& rows, std::span<const int32_t> codes) const = 0;
     // The backbone's inputs for rows [begin, end) of `rows` at positions begin, begin + 1, ...

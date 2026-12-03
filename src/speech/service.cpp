@@ -18,7 +18,6 @@ constexpr size_t kEncodedVoices = 64;  // voices whose frames stay in memory
 struct SpeechService::Job {
     const SpeechRequest& request;
     const AudioSink& sink;
-    const Voice* voice;
     std::chrono::steady_clock::time_point submitted;
     std::promise<SpeechCall> done;
 };
@@ -64,8 +63,8 @@ bool SpeechService::ready() const {
     return ready_;
 }
 
-SpeechCall SpeechService::generate(const SpeechRequest& request, const AudioSink& sink, const Voice* voice) {
-    Job job{request, sink, voice, std::chrono::steady_clock::now(), {}};
+SpeechCall SpeechService::generate(const SpeechRequest& request, const AudioSink& sink) {
+    Job job{request, sink, std::chrono::steady_clock::now(), {}};
     std::future<SpeechCall> done = job.done.get_future();
     {
         std::lock_guard lock(mutex_);
@@ -112,26 +111,28 @@ void SpeechService::loop() {
         call.queue_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->submitted).count();
         try {
-            const SpeechReference* given = job->request.reference;
-            if (job->voice != nullptr || (given != nullptr && given->codes.empty() && !given->samples.empty())) {
-                // The clip's frames from the cache, else encoded now (and timed as the request's).
+            const std::span<const SpeechReference> given = job->request.references;
+            if (!given.empty()) {
+                // Each clip's frames from the cache, else encoded now (and timed as the request's).
                 const auto start = std::chrono::steady_clock::now();
-                SpeechReference ref;
-                if (job->voice != nullptr) {
-                    const Voice& v = *job->voice;
-                    ref.text = given != nullptr ? given->text : v.ref_text;
-                    ref.codes = frames_of(str_cat("voice:", v.name, "@", v.created_at), v.clip.samples,
-                                          v.clip.sample_rate);
-                } else {
-                    ref.text = given->text;
-                    const audio::Audio clip{given->sample_rate, given->samples};
-                    ref.codes = frames_of(str_cat("clip:", audio::content_hash(clip)), given->samples,
-                                          given->sample_rate);
+                std::vector<SpeechReference> refs;
+                for (const SpeechReference& g : given) {
+                    SpeechReference& ref = refs.emplace_back();
+                    ref.speaker = g.speaker;
+                    ref.text = g.text;
+                    if (!g.codes.empty()) {
+                        ref.codes = g.codes;
+                    } else {
+                        const std::string key = !g.cache_key.empty()
+                                                    ? g.cache_key
+                                                    : str_cat("clip:", audio::content_hash({g.sample_rate, g.samples}));
+                        ref.codes = frames_of(key, g.samples, g.sample_rate);
+                    }
                 }
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 SpeechRequest r = job->request;
-                r.reference = &ref;
+                r.references = refs;
                 call.result = generate_(r, job->sink);
                 call.result.timing.reference_ms = ms;
                 call.result.timing.total_ms += ms;

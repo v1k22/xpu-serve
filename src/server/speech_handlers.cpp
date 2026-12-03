@@ -164,12 +164,129 @@ std::string server_timing(const SpeechCall& call, double total_ms) {
 // A call's request with its reference in place.
 SpeechCall run(SpeechService& service, const SpeechApiRequest& r, const AudioSink& sink) {
     SpeechRequest q = r.speech;
-    if (r.reference) q.reference = &*r.reference;
+    q.references = r.references;
     try {
-        return service.generate(q, sink, r.voice ? &*r.voice : nullptr);
+        return service.generate(q, sink);
     } catch (const SpeechRefused& e) {
         throw InvalidRequest(e.what(), "input");
     }
+}
+
+// A per-speaker field: a string (speaker 0's), or an array of speaker i's entries at i (null or "" for none).
+struct SpeakerField {
+    bool given = false;
+    bool list = false;
+    std::vector<std::string> entries;
+    std::string at(size_t i) const { return i < entries.size() ? entries[i] : std::string(); }
+};
+
+SpeakerField speaker_field(const RequestJson& body, const char* name, size_t most, bool voice) {
+    SpeakerField f;
+    const Json* v = find_field(body, name);
+    if (v == nullptr || v->is_null()) return f;
+    f.given = true;
+    const auto entry = [&](const Json& e) -> std::string {
+        if (e.is_string()) return e.get<std::string>();
+        if (voice && e.is_object() && e.contains("id") && e.at("id").is_string()) return e.at("id").get<std::string>();
+        if (e.is_null() && f.list) return {};
+        reject(name, voice ? str_cat("'", name, "' must be a voice's name or {\"id\": name}, or an array of them, ",
+                                     "one a speaker")
+                           : str_cat("'", name, "' must be a string, or an array of them (null for none), one a ",
+                                     "speaker"));
+    };
+    if (v->is_array()) {
+        f.list = true;
+        if (v->size() > most) {
+            reject(name, str_cat("'", name, "' holds ", v->size(), " entries, one a speaker; the model takes at most ",
+                                 most, " speakers' voices"));
+        }
+        for (const Json& e : *v)
+            f.entries.push_back(entry(e));
+    } else {
+        f.entries.push_back(entry(*v));
+    }
+    return f;
+}
+
+bool blank(const std::string& s) {
+    return s.find_first_not_of(" \t\r\n") == std::string::npos;
+}
+
+// The voice references of a request: speaker i's from voice[i] ("default", the model's own, or an uploaded voice),
+// ref_audio[i] (a clip) and ref_text[i] (its transcript). Plain strings are speaker 0's, with vLLM-Omni's rule that
+// ref_audio wins over voice; with an array a speaker taking both is refused.
+std::vector<SpeechReference> speaker_references(const RequestJson& body, const SpeechModelSpec& spec,
+                                                const VoiceStore& voices) {
+    const size_t most = static_cast<size_t>(std::max(1, spec.max_speakers));
+    SpeakerField voice = speaker_field(body, "voice", most, true);
+    if (!voice.given) voice = speaker_field(body, "speaker", most, true);
+    const SpeakerField audio = speaker_field(body, "ref_audio", most, false);
+    const SpeakerField text = speaker_field(body, "ref_text", most, false);
+    const bool lists = voice.list || audio.list || text.list;
+    const size_t speakers = std::max({voice.entries.size(), audio.entries.size(), text.entries.size()});
+    const auto who = [&](size_t i) { return lists ? str_cat(" (speaker ", i, ")") : std::string(); };
+
+    std::vector<SpeechReference> refs;
+    for (size_t i = 0; i < speakers; ++i) {
+        const std::string name = voice.at(i);
+        std::string lowered = name;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        const bool own =
+            name.empty() || std::find(spec.voices.begin(), spec.voices.end(), lowered) != spec.voices.end();
+        const std::string clip = audio.at(i);
+        const std::string transcript = text.at(i);
+        if (clip.empty() && own) {
+            if (!lists && text.given) {
+                reject("ref_text",
+                       "'ref_text' is the transcript of 'ref_audio' or of an uploaded voice; neither is "
+                       "given");
+            }
+            if (!transcript.empty()) {
+                reject("ref_text", str_cat("'ref_text' entry ", i, " is the transcript of speaker ", i, "'s clip or ",
+                                           "uploaded voice; that speaker has neither"));
+            }
+            continue;
+        }
+        if (spec.max_reference_seconds <= 0) reject("ref_audio", str_cat(spec.id, " has no voice cloning"));
+        if (lists && !clip.empty() && !own) {
+            reject("ref_audio", str_cat("speaker ", i, " has both an uploaded voice ('", name, "') and a clip in ",
+                                        "'ref_audio'; give one"));
+        }
+        SpeechReference& ref = refs.emplace_back();
+        ref.speaker = static_cast<int>(i);
+        if (!clip.empty()) {
+            if (blank(transcript)) {
+                reject("ref_text",
+                       str_cat("Voice cloning requires 'ref_text' (transcript of the reference audio)", who(i)));
+            }
+            audio::Audio a = reference_clip(clip);
+            const double seconds = static_cast<double>(a.samples.size()) / a.sample_rate;
+            if (seconds > spec.max_reference_seconds) {
+                reject("ref_audio", str_cat("'ref_audio'", lists ? str_cat(" entry ", i) : std::string(), " is ",
+                                            seconds, " s long; at most ", spec.max_reference_seconds, " s is read"));
+            }
+            ref.text = transcript;
+            ref.samples = std::move(a.samples);
+            ref.sample_rate = a.sample_rate;
+            continue;
+        }
+        std::optional<Voice> v = voices.get(name);
+        if (!v) {
+            reject("voice", str_cat("Unknown voice '", name, "'", who(i), ". ", spec.id, " has no built-in speakers ",
+                                    "but '", spec.voices.front(), "'. Upload a voice first via POST /v1/audio/voices, ",
+                                    "or use ref_audio + ref_text."));
+        }
+        ref.text = !transcript.empty() ? transcript : v->ref_text;
+        if (ref.text.empty()) {
+            reject("ref_text", str_cat("Voice cloning requires 'ref_text' (transcript of the reference audio): the ",
+                                       "voice '", name, "' was uploaded without one", who(i)));
+        }
+        ref.samples = std::move(v->clip.samples);
+        ref.sample_rate = v->clip.sample_rate;
+        ref.cache_key = str_cat("voice:", v->name, "@", v->created_at);
+    }
+    return refs;
 }
 
 }  // namespace
@@ -188,63 +305,7 @@ SpeechApiRequest parse_speech_request(const RequestJson& body, const SpeechModel
     if (s.text.find_first_not_of(" \t\r\n") == std::string::npos) reject("input", "Input text cannot be empty");
     string_field(body, "model");
 
-    // The voice: the model's own ("default"), or an uploaded one to clone (unless ref_audio names a clip).
-    std::string voice;
-    for (const char* name : {"voice", "speaker"}) {
-        const Json* v = find_field(body, name);
-        if (v == nullptr) continue;
-        if (v->is_object() && v->contains("id") && v->at("id").is_string()) {
-            voice = v->at("id").get<std::string>();
-        } else if (v->is_string()) {
-            voice = v->get<std::string>();
-        } else {
-            reject(name, str_cat("'", name, "' must be a voice's name or {\"id\": name}"));
-        }
-    }
-    std::string lowered = voice;
-    std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char c) { return std::tolower(c); });
-    const bool own = voice.empty() || std::find(spec.voices.begin(), spec.voices.end(), lowered) != spec.voices.end();
-
-    const std::string ref_audio = string_field(body, "ref_audio");
-    const Json* ref_text = find_field(body, "ref_text");
-    if (ref_text != nullptr && !ref_text->is_string()) reject("ref_text", "'ref_text' must be a string");
-    const std::string ref = ref_text != nullptr ? ref_text->get<std::string>() : std::string();
-    if (!ref_audio.empty() || !own) {
-        if (spec.max_reference_seconds <= 0) reject("ref_audio", str_cat(spec.id, " has no voice cloning"));
-    }
-    if (!ref_audio.empty()) {
-        if (ref.find_first_not_of(" \t\r\n") == std::string::npos) {
-            reject("ref_text", "Voice cloning requires 'ref_text' (transcript of the reference audio)");
-        }
-        audio::Audio clip = reference_clip(ref_audio);
-        SpeechReference reference;
-        reference.text = ref;
-        reference.samples = std::move(clip.samples);
-        reference.sample_rate = clip.sample_rate;
-        if (static_cast<double>(reference.samples.size()) / reference.sample_rate > spec.max_reference_seconds) {
-            reject("ref_audio",
-                   str_cat("'ref_audio' is ", static_cast<double>(reference.samples.size()) / reference.sample_rate,
-                           " s long; at most ", spec.max_reference_seconds, " s is read"));
-        }
-        r.reference = std::move(reference);
-    } else if (!own) {
-        r.voice = voices.get(voice);
-        if (!r.voice) {
-            reject("voice", str_cat("Unknown voice '", voice, "'. ", spec.id, " has no built-in speakers but '",
-                                    spec.voices.front(), "'. Upload a voice first via POST /v1/audio/voices, or use ",
-                                    "ref_audio + ref_text."));
-        }
-        if (!ref.empty()) {
-            SpeechReference text_only;
-            text_only.text = ref;
-            r.reference = std::move(text_only);  // the uploaded clip with this transcript (the service reads it)
-        } else if (r.voice->ref_text.empty()) {
-            reject("ref_text", str_cat("Voice cloning requires 'ref_text' (transcript of the reference audio): the ",
-                                       "voice '", voice, "' was uploaded without one"));
-        }
-    } else if (ref_text != nullptr) {
-        reject("ref_text", "'ref_text' is the transcript of 'ref_audio' or of an uploaded voice; neither is given");
-    }
+    r.references = speaker_references(body, spec, voices);
 
     // What the model does not read.
     if (!string_field(body, "instructions").empty()) {

@@ -110,8 +110,8 @@ public:
     graph::Graph codec_audio(int64_t rows) const override;
     std::vector<graph::Graph> reference_encoder() const override;
 
-    SpeechRows prompt(const tok::Tokenizer& tokenizer, std::string_view text, const std::string* ref_text,
-                      std::span<const int32_t> ref_codes) const override;
+    SpeechRows prompt(const tok::Tokenizer& tokenizer, std::string_view text,
+                      std::span<const SpeechVoice> voices) const override;
     void append_frame(SpeechRows& rows, std::span<const int32_t> codes) const override;
     void backbone_inputs(const SpeechRows& rows, int64_t begin, int64_t end, TensorMap& inputs) const override;
     void predictor_first_inputs(const HostTensor& hidden, int32_t code0, TensorMap& inputs) const override;

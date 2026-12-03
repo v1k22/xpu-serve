@@ -44,6 +44,7 @@ xs::SpeechModelSpec fake_spec() {
     s.sampling = {0.8f, 0.9f, 30, 1.0f, 42};
     s.voices = {"default"};
     s.max_reference_seconds = 30;
+    s.max_speakers = 4;
     return s;
 }
 
@@ -52,6 +53,15 @@ std::vector<int32_t> fake_encode(std::span<const float> samples, int rate) {
     const auto frames = std::max<int64_t>(1, static_cast<int64_t>(samples.size()) * 2 / rate);
     return std::vector<int32_t>(static_cast<size_t>(2 * frames), 3);
 }
+
+// The voice references of the last request the fake served: speaker, transcript, frames.
+struct SeenVoice {
+    int speaker;
+    std::string text;
+    int64_t frames;
+    bool operator==(const SeenVoice&) const = default;
+};
+std::vector<SeenVoice> g_seen;
 
 // One frame a word of the text (at most max_frames: then truncated), a tone whose pitch is the seed's and whose
 // loudness says whether a voice was cloned. "BOOM" breaks the device after a frame.
@@ -64,13 +74,15 @@ xs::SpeechResult fake_generate(const xs::SpeechRequest& r, const xs::AudioSink& 
     out.frames = std::min(words, limit);
     out.truncated = words > limit;
     out.text_tokens = words;
-    if (r.reference != nullptr) {
-        const xs::SpeechReference& ref = *r.reference;
-        out.reference_frames = static_cast<int64_t>(ref.codes.empty() ? fake_encode(ref.samples, ref.sample_rate).size()
-                                                                      : ref.codes.size()) /
-                               2;
+    g_seen.clear();
+    for (const xs::SpeechReference& ref : r.references) {
+        const auto frames = static_cast<int64_t>(ref.codes.empty() ? fake_encode(ref.samples, ref.sample_rate).size()
+                                                                   : ref.codes.size()) /
+                            2;
+        out.reference_frames += frames;
+        g_seen.push_back({ref.speaker, ref.text, frames});
     }
-    const float level = r.reference != nullptr ? 0.25f : 0.5f;
+    const float level = r.references.empty() ? 0.5f : 0.25f;
     for (int64_t f = 0; f < out.frames; ++f) {
         std::vector<float> piece;
         for (int64_t i = 0; i < kFrame; ++i) {
@@ -164,7 +176,7 @@ TEST_SUITE("speech http") {
         CHECK(r.speech.sampling.top_p == doctest::Approx(0.9));
         CHECK(r.speech.sampling.top_k == 30);
         CHECK(r.speech.sampling.seed == 42);
-        CHECK(!r.reference);
+        CHECK(r.references.empty());
         r = parse(R"({"input": "x", "temperature": 0.005, "repetition_penalty": 1.2, "seed": -1, "max_new_tokens": 9,
                       "extra_params": {"temperature": 1.5, "top_p": 0.5, "top_k": -1, "repetition_penalty": 1.1}})",
                   v);
@@ -216,6 +228,59 @@ TEST_SUITE("speech http") {
         refused(Json{{"input", "x"}, {"ref_audio", data_url(wav_clip(31))}, {"ref_text", "a"}}.dump(), v, "ref_audio",
                 "at most 30 s");
         refused(R"({"input": "x", "colour": "blue"})", v, "colour", "not a field of the speech API");
+    }
+
+    TEST_CASE("a voice per speaker: arrays, entry i speaker i's; strings as before") {
+        Fixture fx;
+        const xs::VoiceStore& v = fx.service->voices();
+        const std::string one = data_url(wav_clip(1)), two = data_url(wav_clip(2));
+        // Speakers 0 and 2 cloned, 1 left to the model; null and "" both mean none.
+        xs::server::SpeechApiRequest r = parse(Json{{"input", "<|speaker:0|>a\n<|speaker:1|>b\n<|speaker:2|>c"},
+                                                    {"ref_audio", {one, nullptr, two}},
+                                                    {"ref_text", {"first", "", "third"}},
+                                                    {"voice", {"default", "Default"}}}
+                                                   .dump(),
+                                               v);
+        REQUIRE(r.references.size() == 2);
+        CHECK(r.references[0].speaker == 0);
+        CHECK(r.references[0].text == "first");
+        CHECK(r.references[0].samples.size() == 16000);
+        CHECK(r.references[1].speaker == 2);
+        CHECK(r.references[1].text == "third");
+        CHECK(r.references[1].samples.size() == 32000);
+        CHECK(r.references[1].cache_key.empty());  // a clip is kept by its content
+        // Speaker 1 alone; a one-entry array is speaker 0's like a string.
+        r = parse(Json{{"input", "x"}, {"ref_audio", {"", one}}, {"ref_text", {nullptr, "second"}}}.dump(), v);
+        REQUIRE(r.references.size() == 1);
+        CHECK(r.references[0].speaker == 1);
+        r = parse(Json{{"input", "x"}, {"ref_audio", {one}}, {"ref_text", "only"}}.dump(), v);
+        REQUIRE(r.references.size() == 1);
+        CHECK(r.references[0].speaker == 0);
+        CHECK(parse(R"({"input": "x", "voice": ["default", null], "ref_audio": [null]})", v).references.empty());
+
+        refused(Json{{"input", "x"}, {"ref_audio", {nullptr, one}}}.dump(), v, "ref_text",
+                "requires 'ref_text' (transcript of the reference audio) (speaker 1)");
+        refused(R"({"input": "x", "ref_text": ["", "words"]})", v, "ref_text", "speaker 1's clip or uploaded voice");
+        refused(R"({"input": "x", "voice": ["default", "bob"]})", v, "voice", "Unknown voice 'bob' (speaker 1)");
+        refused(R"({"input": "x", "ref_audio": [1]})", v, "ref_audio", "must be a string, or an array");
+        refused(R"({"input": "x", "voice": [["a"]]})", v, "voice", "or an array of them");
+        refused(R"({"input": "x", "voice": null, "ref_audio": "abc", "ref_text": ["t"]})", v, "ref_audio",
+                "base64 data: URL");
+        refused(R"({"input": "x", "ref_text": [null, null, null, null, null]})", v, "ref_text",
+                "holds 5 entries, one a speaker; the model takes at most 4");
+        refused(Json{{"input", "x"}, {"ref_audio", {nullptr, data_url(wav_clip(31))}}, {"ref_text", {"", "a"}}}.dump(),
+                v, "ref_audio", "'ref_audio' entry 1 is 31 s long");
+        // A model without a voice per speaker takes one entry.
+        xs::SpeechModelSpec single = fake_spec();
+        single.max_speakers = 0;
+        try {
+            xs::server::parse_speech_request(Json{{"input", "x"}, {"ref_audio", {one, one}}, {"ref_text", {"a", "b"}}},
+                                             single, v);
+            FAIL("accepted");
+        } catch (const xs::server::InvalidRequest& e) {
+            CHECK(e.param() == "ref_audio");
+            CHECK(std::string(e.what()).find("at most 1 speakers") != std::string::npos);
+        }
     }
 
     TEST_CASE("the audio in every format, its headers and usage; the same request gives the same bytes") {
@@ -359,6 +424,26 @@ TEST_SUITE("speech http") {
         REQUIRE(inline_clip->status == 200);
         CHECK(inline_clip->get_header_value("x-vllm-omni-input-audio-tokens") == "4");
         CHECK(inline_clip->body == cloned->body);
+        // A voice per speaker: the uploaded voice for speaker 0, a clip for speaker 2, frames added up; a speaker
+        // with both is refused.
+        auto both = c.Post("/v1/audio/speech",
+                           Json{{"input", "<|speaker:0|>a <|speaker:2|>b"},
+                                {"voice", {"myvoice"}},
+                                {"ref_audio", {nullptr, nullptr, data_url(wav_clip(3))}},
+                                {"ref_text", {nullptr, nullptr, "a clip"}}}
+                               .dump(),
+                           "application/json");
+        REQUIRE(both->status == 200);
+        CHECK(both->get_header_value("x-vllm-omni-input-audio-tokens") == "10");
+        CHECK(g_seen == std::vector<SeenVoice>{{0, "the words", 4}, {2, "a clip", 6}});
+        auto clash = c.Post(
+            "/v1/audio/speech",
+            Json{{"input", "a"}, {"voice", {"myvoice"}}, {"ref_audio", {data_url(clip)}}, {"ref_text", {"t"}}}.dump(),
+            "application/json");
+        CHECK(clash->status == 400);
+        CHECK(Json::parse(clash->body)["error"]["param"] == "ref_audio");
+        CHECK(Json::parse(clash->body)["error"]["message"].get<std::string>().find("speaker 0 has both") !=
+              std::string::npos);
         // Refused uploads: a reserved name, no audio, a field the API does not have.
         httplib::UploadFormDataItems reserved{
             {"audio_sample", clip, "me.wav", "audio/wav"}, {"consent", "yes", "", ""}, {"name", "Default", "", ""}};

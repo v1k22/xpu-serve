@@ -575,8 +575,10 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json
   2048 samples, 2048 by default), `seed` (42 when absent, as vLLM-Omni's deployment pins it: the same text gives the
   same audio), `temperature`, `repetition_penalty`, `extra_params` (`top_p`, `top_k`). Anything else is refused with
   a 400 naming the field (Qwen3-TTS's `task_type`, `language` and `instructions` among them: S2 Pro reads delivery
-  from tags in the text, `[whisper]`, `[laughing]`, and speakers from `<|speaker:0|>`). Without a reference the model
-  picks the voices itself, and a second speaker tag gives a second voice only for some seeds (model_recipes.md).
+  from tags in the text, `[whisper]`, `[laughing]`, and speakers from `<|speaker:0|>`).
+- A voice per speaker (beyond vLLM-Omni, as fish-speech's own API): `voice`, `ref_audio` and `ref_text` as arrays,
+  entry i the voice of `<|speaker:i|>` (`"default"` or an uploaded voice; a clip and its transcript; null for none).
+  Without references the model picks the voices itself and mostly keeps one for every speaker (model_recipes.md).
 - The reply carries `x-audio-sample-rate`, `x-audio-channels`, `x-audio-duration-seconds`, `x-audio-truncated` (the
   speech stopped at `max_new_tokens`) and vLLM-Omni's `x-vllm-omni-*-tokens` usage. Opus takes no 44.1 kHz audio: it
   comes at 48 kHz unless `sample_rate` names another rate Opus takes.

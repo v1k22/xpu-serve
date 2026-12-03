@@ -95,14 +95,38 @@ TEST_SUITE("speech parity" * doctest::skip(!enabled())) {
         for (const auto& p : m["prompts"]) {
             const std::string text = p["text"];
             CAPTURE(text);
-            CHECK(model->prompt(*tok, text, nullptr, {}).ids == p["ids"].get<std::vector<int32_t>>());
+            CHECK(model->prompt(*tok, text, {}).ids == p["ids"].get<std::vector<int32_t>>());
         }
         const auto& c = m["clone"];
         const std::string ref_text = c["ref_text"];
         const std::vector<int32_t> ref = read_i32(fixtures() / c["ref_codes"].get<std::string>());
-        CHECK(model->prompt(*tok, c["text"].get<std::string>(), &ref_text, ref).ids ==
+        const xs::SpeechVoice voice{0, ref_text, ref};
+        CHECK(model->prompt(*tok, c["text"].get<std::string>(), {&voice, 1}).ids ==
               c["prompt_ids"].get<std::vector<int32_t>>());
-        CHECK_THROWS_AS(model->prompt(*tok, "hi <|im_end|>", nullptr, {}), xs::SpeechRefused);
+        CHECK_THROWS_AS(model->prompt(*tok, "hi <|im_end|>", {}), xs::SpeechRefused);
+        // A voice per speaker: fish-speech's multi-reference layout, in vLLM-Omni's clone prompt: fish-speech's own
+        // Conversation gives the same ids but the <|audio_start|> and <|audio_end|> around the frames (it has neither
+        // for one reference either).
+        const int32_t audio_start = *tok->token_id("<|audio_start|>"), audio_end = *tok->token_id("<|audio_end|>");
+        for (const auto& v : m.value("voices", nlohmann::json::array())) {
+            CAPTURE(v["name"].get<std::string>());
+            std::vector<std::string> texts;
+            std::vector<std::vector<int32_t>> codes;
+            for (const auto& r : v["voices"]) {
+                texts.push_back(r["text"]);
+                codes.push_back(read_i32(fixtures() / r["codes"].get<std::string>()));
+            }
+            std::vector<xs::SpeechVoice> voices;
+            for (size_t i = 0; i < texts.size(); ++i)
+                voices.push_back({v["voices"][i]["speaker"].get<int>(), texts[i], codes[i]});
+            const std::vector<int32_t> ids = model->prompt(*tok, v["text"].get<std::string>(), voices).ids;
+            CHECK(ids == v["prompt_ids"].get<std::vector<int32_t>>());
+            std::vector<int32_t> unmarked;
+            std::copy_if(ids.begin(), ids.end(), std::back_inserter(unmarked),
+                         [&](int32_t id) { return id != audio_start && id != audio_end; });
+            CHECK(unmarked == v["fish_speech_ids"].get<std::vector<int32_t>>());
+            MESSAGE(v["name"].get<std::string>(), ": ", ids.size(), " prompt rows");
+        }
     }
 
     TEST_CASE("backbone and code predictor teacher-forced over a sampled utterance") {
@@ -126,7 +150,7 @@ TEST_SUITE("speech parity" * doctest::skip(!enabled())) {
         o.max_context = 2048;
         auto session = backend->compile(lm, model->weights(), o);
 
-        xs::SpeechRows rows = model->prompt(*tok, m["text"].get<std::string>(), nullptr, {});
+        xs::SpeechRows rows = model->prompt(*tok, m["text"].get<std::string>(), {});
         REQUIRE(rows.ids == u["prompt_ids"].get<std::vector<int32_t>>());
         xs::TensorMap in, out;
         model->backbone_inputs(rows, 0, rows.size(), in);
@@ -258,12 +282,33 @@ TEST_SUITE("speech parity" * doctest::skip(!enabled())) {
             ref.codes = read_i32(fixtures() / c["ref_codes"].get<std::string>());
             xs::SpeechRequest r;
             r.text = c["text"];
-            r.reference = &ref;
+            r.references = {&ref, 1};
             r.sampling = greedy;
             r.max_frames = n;
             const xs::SpeechResult res = runner->generate(r);
             const int64_t same = leading(res.codes, codes_of(frames, n_cb, n), std::min(n, res.frames));
             MESSAGE("clone greedy: ", same, " of ", n, " frames equal from the start");
+            if (!quantized) CHECK(same >= (f32() ? n / 2 : 4));
+        }
+        for (const auto& v : m.value("voices", nlohmann::json::array())) {
+            if (!v.contains("frames")) continue;
+            const std::vector<int32_t> frames = read_i32(fixtures() / v["frames"]["file"].get<std::string>());
+            const int64_t n = static_cast<int64_t>(frames.size()) / (1 + n_cb);
+            std::vector<xs::SpeechReference> refs;
+            for (const auto& r : v["voices"]) {
+                xs::SpeechReference& ref = refs.emplace_back();
+                ref.speaker = r["speaker"];
+                ref.text = r["text"];
+                ref.codes = read_i32(fixtures() / r["codes"].get<std::string>());
+            }
+            xs::SpeechRequest r;
+            r.text = v["text"];
+            r.references = refs;
+            r.sampling = greedy;
+            r.max_frames = n;
+            const xs::SpeechResult res = runner->generate(r);
+            const int64_t same = leading(res.codes, codes_of(frames, n_cb, n), std::min(n, res.frames));
+            MESSAGE(v["name"].get<std::string>(), " greedy: ", same, " of ", n, " frames equal from the start");
             if (!quantized) CHECK(same >= (f32() ? n / 2 : 4));
         }
     }

@@ -21,14 +21,16 @@ namespace {
 constexpr int64_t kDefaultFrames = 2048;
 constexpr int64_t kMaxContext = 16384;
 constexpr double kMaxReferenceSeconds = 30.0;
+constexpr int kMaxSpeakers = 16;  // speaker voices a prompt holds: fish-speech's speaker ids 0 to 15
 
 const char* const kTextOnlySystem = "convert the provided text to speech";
 const char* const kCloneSystemHead = "convert the provided text to speech reference to the following:\n\nText:\n";
 const char* const kCloneSystemTail = "\n\nSpeech:\n";
 
 // vLLM-Omni's normalize_fish_speech_text: <speaker:N> becomes <|speaker:N|>; a control token other than a speaker
-// tag or a phoneme marker is refused.
-std::string normalize_text(std::string_view text, bool default_speaker) {
+// tag or a phoneme marker is refused. A reference's transcript without a speaker tag gets `default_speaker`'s (when
+// not negative): vLLM-Omni's <|speaker:0|> for its one reference, fish-speech's own speaker number for several.
+std::string normalize_text(std::string_view text, int default_speaker) {
     static const std::regex legacy(R"(<speaker:(\d+)>)");
     static const std::regex control(R"(<\|[^>]+\|>)");
     static const std::regex speaker(R"(<\|speaker:\d+\|>)");
@@ -45,7 +47,7 @@ std::string normalize_text(std::string_view text, bool default_speaker) {
             list += (list.empty() ? "" : ", ") + t;
         throw SpeechRefused("Fish Speech input contains unsupported control token(s): " + list);
     }
-    if (default_speaker && !std::regex_search(s, speaker)) s = "<|speaker:0|>" + s;
+    if (default_speaker >= 0 && !std::regex_search(s, speaker)) s = str_cat("<|speaker:", default_speaker, "|>", s);
     return s;
 }
 
@@ -86,6 +88,7 @@ Model::Model(Config config, std::unique_ptr<WeightStore> weights, std::string id
     spec_.sampling = {0.8f, 0.9f, 30, 1.0f, 42};
     spec_.voices = {"default"};
     spec_.max_reference_seconds = kMaxReferenceSeconds;
+    spec_.max_speakers = kMaxSpeakers;
     spec_.latent_width = k.latent_dim;
     spec_.codec_halo = codec_receptive_rows(k);
     spec_.reference_frames = static_cast<int64_t>(
@@ -178,8 +181,11 @@ Graph Model::predictor(bool first) const {
     return g;
 }
 
-SpeechRows Model::prompt(const tok::Tokenizer& tokenizer, std::string_view text, const std::string* ref_text,
-                         std::span<const int32_t> ref_codes) const {
+// vLLM-Omni's prompt (prompt_utils.py); with several references, fish-speech's multi-reference system turn
+// (generate_long): the transcripts, each tagged with its speaker, joined by newlines and their frames one after
+// another, in vLLM-Omni's clone prompt otherwise unchanged.
+SpeechRows Model::prompt(const tok::Tokenizer& tokenizer, std::string_view text,
+                         std::span<const SpeechVoice> voices) const {
     const int64_t n_cb = cfg_.predictor.num_codebooks;
     SpeechRows rows;
     const auto add = [&](const std::vector<int32_t>& ids) {
@@ -195,18 +201,28 @@ SpeechRows Model::prompt(const tok::Tokenizer& tokenizer, std::string_view text,
         special("<|im_start|>");
         encode(std::string(role) + "\n");
     };
-    const std::string body = normalize_text(text, false);
+    const std::string body = normalize_text(text, -1);
     if (body.find_first_not_of(" \t\r\n") == std::string::npos) throw SpeechRefused("Input text cannot be empty");
+    const int speakers = std::max(1, spec_.max_speakers);
+    XS_CHECK(voices.size() <= static_cast<size_t>(speakers), "fish_s2: ", voices.size(), " voice references");
     open("system");
-    if (ref_text == nullptr) {
+    if (voices.empty()) {
         encode(kTextOnlySystem);
     } else {
-        XS_CHECK(!ref_codes.empty() && ref_codes.size() % static_cast<size_t>(n_cb) == 0, "fish_s2: ", ref_codes.size(),
-                 " reference codes are not whole frames of ", n_cb);
-        encode(std::string(kCloneSystemHead) + normalize_text(*ref_text, true) + kCloneSystemTail);
+        std::string transcripts;
+        for (size_t i = 0; i < voices.size(); ++i) {
+            const SpeechVoice& v = voices[i];
+            XS_CHECK(v.speaker >= 0 && v.speaker < speakers && (i == 0 || v.speaker > voices[i - 1].speaker),
+                     "fish_s2: voice references for speakers out of order (", v.speaker, ")");
+            XS_CHECK(!v.codes.empty() && v.codes.size() % static_cast<size_t>(n_cb) == 0, "fish_s2: ", v.codes.size(),
+                     " reference codes are not whole frames of ", n_cb);
+            transcripts += (i == 0 ? "" : "\n") + normalize_text(v.text, v.speaker);
+        }
+        encode(std::string(kCloneSystemHead) + transcripts + kCloneSystemTail);
         special("<|audio_start|>");
-        for (size_t f = 0; f < ref_codes.size() / static_cast<size_t>(n_cb); ++f) {
-            append_frame(rows, ref_codes.subspan(f * static_cast<size_t>(n_cb), static_cast<size_t>(n_cb)));
+        for (const SpeechVoice& v : voices) {
+            for (size_t f = 0; f < v.codes.size() / static_cast<size_t>(n_cb); ++f)
+                append_frame(rows, v.codes.subspan(f * static_cast<size_t>(n_cb), static_cast<size_t>(n_cb)));
         }
         special("<|audio_end|>");
     }
