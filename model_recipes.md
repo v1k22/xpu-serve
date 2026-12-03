@@ -2525,7 +2525,10 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json
   vLLM-Omni adds (it has neither for one reference either). With two voices the model made (ECAPA cosine 0.16) as
   speakers 0 and 1, 15 of 16 turns (4 seeds, turns on their own lines) sound like their own speaker's reference,
   and swapping the references swaps them; as typed, a window every 0.5 s follows the turns A, B, A, B. A speaker
-  takes an uploaded voice or a clip, not both; at most 16 speakers.
+  takes an uploaded voice or a clip, not both; at most 16 speakers (entries that name nothing may run past them: a
+  client sends arrays up to the text's largest tag); an error's `param` names the entry (`ref_text[1]`). xs-chat's
+  Speech tab has a row per speaker in the text (a voice, a clip, or the model's pick); the audio it played for a
+  dialogue followed the turns (ECAPA windows A, B, A, B against the two references).
 
 Checked against fish-speech in float32 (`tests/parity/tts/fish_s2_reference.py`; its rotary tables in float32, as
 vLLM-Omni's and llama.cpp's are, where fish-speech rounds them to bfloat16), B60:

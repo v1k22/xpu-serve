@@ -256,20 +256,36 @@ TEST_SUITE("speech http") {
         r = parse(Json{{"input", "x"}, {"ref_audio", {one}}, {"ref_text", "only"}}.dump(), v);
         REQUIRE(r.references.size() == 1);
         CHECK(r.references[0].speaker == 0);
-        CHECK(parse(R"({"input": "x", "voice": ["default", null], "ref_audio": [null]})", v).references.empty());
+        CHECK(parse(R"({"input": "x", "voice": ["default", null, ""], "ref_audio": [null]})", v).references.empty());
+        // Entries that name nothing may run past the model's speakers (arrays up to the text's largest tag).
+        r = parse(Json{{"input", "x"},
+                       {"voice", {"default", nullptr, "", "default", "DEFAULT", nullptr, "default"}},
+                       {"ref_audio", {one, nullptr, nullptr, nullptr, "", nullptr}},
+                       {"ref_text", {"first", "", nullptr, nullptr, nullptr, ""}}}
+                      .dump(),
+                  v);
+        CHECK(r.references.size() == 1);
 
-        refused(Json{{"input", "x"}, {"ref_audio", {nullptr, one}}}.dump(), v, "ref_text",
+        // Errors name the entry.
+        refused(Json{{"input", "x"}, {"ref_audio", {nullptr, one}}}.dump(), v, "ref_text[1]",
                 "requires 'ref_text' (transcript of the reference audio) (speaker 1)");
-        refused(R"({"input": "x", "ref_text": ["", "words"]})", v, "ref_text", "speaker 1's clip or uploaded voice");
-        refused(R"({"input": "x", "voice": ["default", "bob"]})", v, "voice", "Unknown voice 'bob' (speaker 1)");
-        refused(R"({"input": "x", "ref_audio": [1]})", v, "ref_audio", "must be a string, or an array");
-        refused(R"({"input": "x", "voice": [["a"]]})", v, "voice", "or an array of them");
-        refused(R"({"input": "x", "voice": null, "ref_audio": "abc", "ref_text": ["t"]})", v, "ref_audio",
-                "base64 data: URL");
-        refused(R"({"input": "x", "ref_text": [null, null, null, null, null]})", v, "ref_text",
-                "holds 5 entries, one a speaker; the model takes at most 4");
+        refused(R"({"input": "x", "ref_text": ["", "words"]})", v, "ref_text[1]", "speaker 1's clip or uploaded voice");
+        refused(R"({"input": "x", "voice": ["default", "bob"]})", v, "voice[1]", "Unknown voice 'bob' (speaker 1)");
+        refused(R"({"input": "x", "ref_audio": [null, 1]})", v, "ref_audio[1]", "must be a string, or an array");
+        refused(R"({"input": "x", "voice": [["a"]]})", v, "voice[0]", "or an array of them");
+        refused(R"({"input": "x", "voice": null, "ref_audio": "abc", "ref_text": ["t"]})", v, "ref_audio[0]",
+                "base64 data: URL");  // a string beside an array: speaker 0's entry
+        refused(Json{{"input", "x"}, {"ref_audio", {nullptr, "abc"}}, {"ref_text", {nullptr, "t"}}}.dump(), v,
+                "ref_audio[1]", "base64 data: URL");
+        refused(Json{{"input", "x"},
+                     {"ref_audio", {nullptr, nullptr, nullptr, nullptr, one}},
+                     {"ref_text", {nullptr, nullptr, nullptr, nullptr, "t"}}}
+                    .dump(),
+                v, "ref_audio[4]", "takes a voice for speakers 0 to 3; speaker 4 has one");
+        refused(R"({"input": "x", "voice": [null, null, null, null, "bob"]})", v, "voice[4]",
+                "speakers 0 to 3; speaker 4");
         refused(Json{{"input", "x"}, {"ref_audio", {nullptr, data_url(wav_clip(31))}}, {"ref_text", {"", "a"}}}.dump(),
-                v, "ref_audio", "'ref_audio' entry 1 is 31 s long");
+                v, "ref_audio[1]", "'ref_audio' entry 1 is 31 s long");
         // A model without a voice per speaker takes one entry.
         xs::SpeechModelSpec single = fake_spec();
         single.max_speakers = 0;
@@ -278,8 +294,8 @@ TEST_SUITE("speech http") {
                                              single, v);
             FAIL("accepted");
         } catch (const xs::server::InvalidRequest& e) {
-            CHECK(e.param() == "ref_audio");
-            CHECK(std::string(e.what()).find("at most 1 speakers") != std::string::npos);
+            CHECK(e.param() == "ref_audio[1]");
+            CHECK(std::string(e.what()).find("takes a voice for speaker 0 only") != std::string::npos);
         }
     }
 
@@ -441,7 +457,7 @@ TEST_SUITE("speech http") {
             Json{{"input", "a"}, {"voice", {"myvoice"}}, {"ref_audio", {data_url(clip)}}, {"ref_text", {"t"}}}.dump(),
             "application/json");
         CHECK(clash->status == 400);
-        CHECK(Json::parse(clash->body)["error"]["param"] == "ref_audio");
+        CHECK(Json::parse(clash->body)["error"]["param"] == "ref_audio[0]");
         CHECK(Json::parse(clash->body)["error"]["message"].get<std::string>().find("speaker 0 has both") !=
               std::string::npos);
         // Refused uploads: a reserved name, no audio, a field the API does not have.

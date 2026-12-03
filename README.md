@@ -578,6 +578,7 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json
   from tags in the text, `[whisper]`, `[laughing]`, and speakers from `<|speaker:0|>`).
 - A voice per speaker (beyond vLLM-Omni, as fish-speech's own API): `voice`, `ref_audio` and `ref_text` as arrays,
   entry i the voice of `<|speaker:i|>` (`"default"` or an uploaded voice; a clip and its transcript; null for none).
+  Errors name the entry (`param` `voice[1]`); entries that name nothing may run past the 16 speakers.
   Without references the model picks the voices itself and mostly keeps one for every speaker (model_recipes.md).
 - The reply carries `x-audio-sample-rate`, `x-audio-channels`, `x-audio-duration-seconds`, `x-audio-truncated` (the
   speech stopped at `max_new_tokens`) and vLLM-Omni's `x-vllm-omni-*-tokens` usage. Opus takes no 44.1 kHz audio: it

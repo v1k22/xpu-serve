@@ -10,7 +10,8 @@
 //     "repetition_penalty"}), "cache_salt"?, "watermarking"?}
 //   A voice per speaker (beyond vLLM-Omni, whose S2 Pro takes one reference; fish-speech's own API takes several):
 //     "voice", "ref_audio" and "ref_text" as arrays, entry i speaker i's (<|speaker:i|>): "default" or an uploaded
-//     voice; a clip; its transcript (null or "" for none). A speaker takes a clip or an uploaded voice, not both.
+//     voice; a clip; its transcript (null or "" for none). A speaker takes a clip or an uploaded voice, not both;
+//     errors name the entry ("voice[1]"); entries that name nothing may run past the model's speakers.
 //   -> the audio (Content-Type audio/wav, audio/pcm, audio/flac, audio/mpeg or audio/ogg) with x-audio-sample-rate,
 //      x-audio-channels, x-audio-duration-seconds, x-audio-truncated, the x-vllm-omni-*-tokens usage and a
 //      Server-Timing header; streamed raw (stream_format "audio": a WAV header with unknown sizes, then 16-bit PCM)
