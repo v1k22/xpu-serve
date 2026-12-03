@@ -417,7 +417,17 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       already so at e57c4bc): the attention path's scratch is not in the reservation's bill
 - [ ] Prefix reuse past one snapshot a sequence for models that keep a window alone (a system prompt shared between
       conversations, raw completions): a second snapshot, or a paged cache (decision 0037, option C)
-- [ ] Gemma 4 12B: video (frames of merged patches, timestamps), E2B's and E4B's audio (a conformer tower)
+- [ ] Gemma 4 12B: video (frames of merged patches, timestamps), E2B's and E4B's audio (a conformer tower; MedGemma 2
+      E4B's medical audio too, whose feature extractor pads a clip on the left: `padding_side` "left")
+- [x] MedGemma 2 E4B and 26B-A4B (Gemma 4 checkpoints, gated): no engine change; an image is 1,120 soft tokens (about
+      10,000 patches), so the image parity test's tower session takes the engine's encoder bound. Checked against
+      transformers 5.19 fp32 (E4B text and images at f32 and f16 on the B60, 26B-A4B's original at f32 on cpu-ref, its
+      q4 pack on the B60); the Gemma 4 E4B and 26B-A4B assistants draft for them (2.05 and 2.31 tokens a round)
+- [ ] An image's token budget per request and per server, as vLLM's `mm_processor_kwargs` `max_soft_tokens` (70, 140,
+      280, 560 or 1,120) for Gemma 4 and MedGemma 2: the model card asks 70 or 140 a slice for CT and MRI series. The
+      tower's pooling input is sized by the budget now, one program per budget or a budget-sized input
+- [ ] The vision tower's attention at about 10,000 patches (a 1,120-token image): 1.7 s on MedGemma 2 E4B and 3.5 to
+      4 s on 26B-A4B on the B60, against 0.27 s for a 280-token image; a flash-style attention for the tower
 - [x] GGUF: a Gemma 4 vision tower from llama.cpp's mmproj file (`gemma4v`: E2B's clipped linears, 26B-A4B's
       standardization; an audio tower in the same file left out)
 - [x] GGUF: expert banks in block formats (a GEMV per expert or per pair up to 64 pairs; past them on the matrix

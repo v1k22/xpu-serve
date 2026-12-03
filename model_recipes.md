@@ -18,6 +18,8 @@ APIs look; the numbers live here.
   - [Gemma 4 26B-A4B](#gemma-4-26b-a4b)
   - [Gemma 4 31B](#gemma-4-31b)
   - [Gemma 4 12B](#gemma-4-12b)
+  - [MedGemma 2 E4B](#medgemma-2-e4b)
+  - [MedGemma 2 26B-A4B](#medgemma-2-26b-a4b)
   - [Qwen3.5-4B](#qwen35-4b)
   - [Qwen3.5-9B](#qwen35-9b)
   - [SenseNova-Loop-9B](#sensenova-loop-9b)
@@ -525,6 +527,94 @@ The audio clips are tones, noise and chirps the model answers with little confid
 more than they move images (llama.cpp's Q8_0 file: 0.970 to 0.9997). On a tiny checkpoint of its layout, images and
 audio at cosine 1 on cpu-ref and the GPU; with Gemma 4's rule for an image's tokens (the sliding layers alone, within
 the window) instead of this model's, 0.82 to 0.98.
+
+### MedGemma 2 E4B
+
+`google/medgemma-2-E4B-it` (`gemma4`): Gemma 4 E4B's architecture unchanged, trained further on medical text and
+images. Gated: accept the Health AI Developer Foundations terms on its Hugging Face page, then set `HF_TOKEN`. Text and
+images; its medical audio needs the E2B / E4B audio tower, which xpu-serve does not read for Gemma 4 either. No
+drafter of its own: Gemma 4 E4B's assistant drafts for it.
+
+Reference:
+
+```bash
+xpu-serve serve -hf google/medgemma-2-E4B-it --device GPU
+```
+
+Optimized:
+
+```bash
+xpu-serve convert -hf google/medgemma-2-E4B-it --out ~/models/medgemma-2-E4B-it-q4 --quant q4
+xpu-serve serve ~/models/medgemma-2-E4B-it-q4 --device GPU --kv-dtype i8 \
+    --spec mtp --spec-k 2 -hfd google/gemma-4-E4B-it-assistant
+```
+
+- An image is 1,120 soft tokens (its processor_config.json; Gemma 4's is 280), the budget MedGemma 2 was trained and
+  evaluated at: about 10,000 patches through the tower, 1.7 s an image on the B60. The model card's smaller budgets
+  (70 or 140 a slice for CT and MRI series) cannot be chosen yet.
+- Thinking is off unless asked for (`"chat_template_kwargs": {"enable_thinking": true}`); the reasoning comes back as
+  `reasoning`. The sampling defaults are its generation_config.json's (temperature 1.0, top-p 0.95, top-k 64), which
+  the model card recommends. The model card also asks for images before the text of a message.
+- The notes of [Gemma 4 E4B](#gemma-4-e4b) apply: the same model code.
+
+Measured on the Arc Pro B60, six chat prompts of up to 256 new tokens (six medical questions in parentheses):
+
+| | f16 | q4 | q4 with Gemma 4 E4B's assistant (k = 2) |
+|---|---|---|---|
+| Decode | 37.6 tok/s | 76.3 (76.7) tok/s | 111.3 (109.0) tok/s, 2.05 tokens a round |
+
+At q4 after a 4,096-token prompt: prefill 3,300 tok/s, decode 60.2 tok/s. The q4 pack is 7.2 GB (GPTQ, 8 minutes).
+
+Against Hugging Face fp32 on the CPU (transformers 5.19), on the B60: six text prompts at f32 with the largest logit
+difference 5.6e-4 and every greedy token equal (132 of 132), and the same greedy output at f16. Five images at the
+1,120 budget (four drawn ones and the model card's chest X-ray, an RGBA PNG whose pixels come out exactly as
+transformers' do): the soft tokens at cosine 1 (f32) and 0.99998 or better (f16), the prompts' logits at cosine
+0.999998 or better, the greedy answers all equal at both precisions.
+
+### MedGemma 2 26B-A4B
+
+`google/medgemma-2-26B-A4B-it` (`gemma4`, a mixture of experts): Gemma 4 26B-A4B's architecture unchanged, trained
+further on medical text and images. Gated, as [MedGemma 2 E4B](#medgemma-2-e4b). Text and images. No drafter of its
+own: Gemma 4 26B-A4B's assistant drafts for it.
+
+Reference (its f16 weights do not fit a 24 GB card; there the q4 pack below is the way to run it):
+
+```bash
+xpu-serve serve -hf google/medgemma-2-26B-A4B-it --device GPU
+```
+
+Optimized:
+
+```bash
+xpu-serve convert -hf google/medgemma-2-26B-A4B-it --out ~/models/medgemma-2-26B-A4B-it-q4 --quant q4
+xpu-serve serve ~/models/medgemma-2-26B-A4B-it-q4 --device GPU --kv-dtype i8 \
+    --spec mtp --spec-k 2 -hfd google/gemma-4-26B-A4B-it-assistant
+```
+
+- An image is 1,120 soft tokens, more than the sliding window (1,024): in the sliding layers its tokens see each other
+  both ways only within the window, as transformers masks them ([Gemma 4 26B-A4B](#gemma-4-26b-a4b)). 3.5 to 4 s an
+  image on the B60 at q4.
+- The notes of [MedGemma 2 E4B](#medgemma-2-e4b) on thinking, sampling and image order apply.
+
+Measured on the Arc Pro B60, q4 pack (16.9 GB; GPTQ, 13 minutes), the same prompts as E4B's:
+
+| | q4 | q4 with Gemma 4 26B-A4B's assistant (k = 2) |
+|---|---|---|
+| Decode | 81.2 (81.8) tok/s | 93.1 (94.0) tok/s, 2.31 (2.37) tokens a round |
+
+After a 4,096-token prompt: prefill 1,864 tok/s, decode 71.6 tok/s.
+
+Against Hugging Face fp32 on the CPU (transformers 5.19):
+
+- The original at f32 on cpu-ref: six text prompts, every greedy token equal (132 of 132), the logits within 3.4e-5
+  but on the 1,693-token prompt (0.25, cosine 0.999992). There three of its 50,790 expert choices have their eighth
+  and ninth experts within 1e-6 of each other in transformers, so rounding can pick the other expert.
+- The q4 pack at f16 on the B60: text at cosine 0.979 to 0.9998 (Gemma 4 26B-A4B's pack: 0.954 to 0.9997), greedy
+  equal on three of six; five images at 0.996 to 0.9987 (Gemma 4's: 0.985 to 0.996), greedy equal on three of five,
+  the X-ray's included.
+- Images longer than the window, on a tiny checkpoint of its layout (a 16-token window, images of 1,075 to 1,111
+  tokens), cpu-ref and the GPU at f32: the logits at cosine 1 and the greedy answers equal, but for one step where
+  transformers' two best tokens are 1.9e-4 apart.
 
 ### Qwen3.5-4B
 
@@ -1581,6 +1671,8 @@ without → with that technique, and the `--spec-k` (drafts per round) that gave
 | Gemma 4 E2B | q4, Arc Pro B60 | 140 → 174, k = 1 | – | – | – |
 | Gemma 4 E4B | q4, Arc Pro B60 | 84 → 126, k = 2 | – | – | – |
 | Gemma 4 26B-A4B | q4, Arc Pro B60 | 67 → 91, k = 2 | – | – | – |
+| MedGemma 2 E4B | q4, Arc Pro B60 | 76 → 111, k = 2 (Gemma 4 E4B's assistant) | – | – | – |
+| MedGemma 2 26B-A4B | q4, Arc Pro B60 | 81 → 93, k = 2 (Gemma 4 26B-A4B's assistant) | – | – | – |
 | Qwen3.5 4B | q4, Arc Pro B60 | 104 → 149, k = 2 | – | – | – |
 | Qwen3.5 9B | q4, Arc Pro B60 | 62 → 108, k = 4 | – | – | – |
 | SenseNova-Loop-9B | q4, Arc Pro B60 | 34 → 56, k = 2 | – | – | – |
@@ -1664,6 +1756,8 @@ its own model, from its checkpoint as it is, or from the `MTP/mtp-*.gguf` file o
 An assistant drafts from the last token and the target's state before it, reading the target's KV: an image in the
 prompt reaches it that way, and the photos draft as well as text does (2.5 tokens a round at k = 2 for 26B-A4B,
 31B and 12B). Its sliding layers read the target's last sliding_window + 1 keys, as transformers masks them.
+The E4B and 26B-A4B assistants also draft for MedGemma 2 E4B and 26B-A4B, Gemma 4 models trained further: 2.05
+and 2.31 tokens a round at k = 2 ([MedGemma 2 E4B](#medgemma-2-e4b)).
 
 ```bash
 xpu-serve run -hf google/gemma-4-E2B-it --device GPU --spec mtp --spec-k 1 -hfd google/gemma-4-E2B-it-assistant

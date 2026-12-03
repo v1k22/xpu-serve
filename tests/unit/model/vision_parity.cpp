@@ -36,6 +36,13 @@ std::filesystem::path fixtures() {
 
 bool enabled() { return xs::test::model_dir().has_value() && std::filesystem::exists(fixtures() / "manifest.json"); }
 
+// The tower is stateless: its bound is one run's rows, as the engine's encoder sessions have it (an image at
+// MedGemma 2's 1,120-token budget is about 10,000 patches).
+xs::SessionOptions tower_options(xs::SessionOptions options) {
+    options.max_context = int64_t{1} << 20;
+    return options;
+}
+
 // The fixtures hold a Gemma 4 assistant's rounds (hf_vision_reference.py --assistant); XS_TEST_DRAFTER_DIR names it.
 bool assistant_enabled() {
     if (!enabled() || env_or("XS_TEST_DRAFTER_DIR", "").empty()) return false;
@@ -70,7 +77,7 @@ TEST_CASE("image input matches Hugging Face preprocessing, tower, logits and gre
     options.max_context = 4096;
     options.window_kv = xs::test::parity_window_kv();
     const auto backend = xs::make_backend(backend_name);
-    auto vision_session = backend->compile(vision.programs(), model->weights(), options);
+    auto vision_session = backend->compile(vision.programs(), model->weights(), tower_options(options));
     const int64_t hidden = model->info().hidden_size;
 
     // Preprocessing and the tower, image by image.
@@ -262,7 +269,7 @@ TEST_CASE("a Gemma 4 assistant after an image prompt matches Hugging Face: logit
     const xs::VisionEncoder& vision = *model->vision();
     const auto backend = xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"));
     xs::SessionOptions options = xs::test::parity_options();
-    auto vision_session = backend->compile(vision.programs(), model->weights(), options);
+    auto vision_session = backend->compile(vision.programs(), model->weights(), tower_options(options));
     options.rewind_tokens = 4;
     const xs::graph::Graph* programs[] = {&model->graph(), &spec->prefill_graph(), &spec->verify_graph(),
                                           &spec->draft_graph()};

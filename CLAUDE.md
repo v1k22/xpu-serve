@@ -24,7 +24,8 @@ How that works:
   GGUF file (its tensors in GGUF's block formats, byte for byte). There is no exported IR.
 - **A backend compiles the step graph** for a device and runs it. Backends know nothing about models.
 
-Status (see TODO.md): Gemma 4 E2B/E4B (text and images), Gemma 4 26B-A4B (text), the Qwen3.5 family (Qwen3.5,
+Status (see TODO.md): Gemma 4 E2B/E4B (text and images), Gemma 4 26B-A4B (text), MedGemma 2 E4B and 26B-A4B
+(Gemma 4 checkpoints: text and images at 1,120 soft tokens an image), the Qwen3.5 family (Qwen3.5,
 Qwen3.6, Qwen3.8; text and images through Qwen3-VL's vision tower, docs/decisions/0032; a hybrid of Gated DeltaNet
 linear attention and full attention, dense or mixture of experts;
 and SenseNova Loop, a Qwen3.5 decoder that runs its middle layers twice inside hyper-connections: docs/decisions/0022)
