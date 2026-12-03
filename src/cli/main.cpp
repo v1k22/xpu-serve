@@ -1282,11 +1282,32 @@ int bench_speech(const Args& a, const std::string& dir) {
     }
     const int runs = a.get_int("runs"), warmup = a.get_int("warmup");
     XS_CHECK(runs >= 1 && warmup >= 0, "--runs must be at least 1, --warmup at least 0");
-    const AudioSink stream = [](std::span<const float>) { return true; };
+    // A player that starts 100 ms after the first piece arrives: the time it would wait for audio after that.
+    const int rate = runner->spec().sample_rate;
+    Timer clock;
+    double play_end = 0, stalls = 0;
+    int stall_count = 0;
+    const AudioSink stream = [&](std::span<const float> piece) {
+        const double now = clock.elapsed_ms();
+        if (play_end == 0) play_end = now + 100;
+        if (now > play_end) {
+            stalls += now - play_end;
+            ++stall_count;
+            play_end = now;
+        }
+        play_end += 1000.0 * static_cast<double>(piece.size()) / rate;
+        return true;
+    };
     for (int i = 0; i < warmup; ++i) runner->generate(r, stream);
-    std::vector<double> total, first, per_frame, rtf, prefill, codec, seconds, backbone, predictor;
+    std::vector<double> total, first, per_frame, rtf, prefill, codec, seconds, backbone, predictor, stall_ms, stall_n;
     for (int run = 0; run < runs; ++run) {
+        clock.reset();
+        play_end = 0;
+        stalls = 0;
+        stall_count = 0;
         const SpeechResult res = runner->generate(r, stream);
+        stall_ms.push_back(stalls);
+        stall_n.push_back(stall_count);
         const SpeechTiming& t = res.timing;
         const double s = static_cast<double>(res.audio.size()) / runner->spec().sample_rate;
         total.push_back(t.total_ms);
@@ -1299,8 +1320,9 @@ int bench_speech(const Args& a, const std::string& dir) {
         backbone.push_back(t.backbone_ms / std::max<int64_t>(res.frames, 1));
         predictor.push_back(t.predictor_ms / std::max<int64_t>(res.frames, 1));
         if (a.has("verbose")) {
-            std::printf("run %d: %.2f s of audio (%lld frames) in %.0f ms, first audio %.0f ms\n", run, s,
-                        static_cast<long long>(res.frames), t.total_ms, t.first_audio_ms);
+            std::printf("run %d: %.2f s of audio (%lld frames) in %.0f ms, first audio %.0f ms, a player waits %d "
+                        "times, %.0f ms\n",
+                        run, s, static_cast<long long>(res.frames), t.total_ms, t.first_audio_ms, stall_count, stalls);
         }
     }
     const ServiceOptions so = service_options(a);
@@ -1313,6 +1335,8 @@ int bench_speech(const Args& a, const std::string& dir) {
                 runs, warmup, percentile(seconds, 0.5), percentile(total, 0.5), percentile(rtf, 0.5),
                 percentile(first, 0.5), percentile(prefill, 0.5), percentile(per_frame, 0.5),
                 percentile(backbone, 0.5), percentile(predictor, 0.5), percentile(codec, 0.5));
+    std::printf("a player starting 100 ms after the first piece waits %.0f times for audio, %.0f ms in all (p50)\n",
+                percentile(stall_n, 0.5), percentile(stall_ms, 0.5));
     return 0;
 }
 

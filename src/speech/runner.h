@@ -31,8 +31,10 @@ struct SpeechRunnerOptions {
         DType::F32;           // the reference encoder's (its nearest codebook entries move with rounding)
     std::string model_id;     // what /v1/models calls it; empty: the model directory's name
     int64_t max_context = 0;  // backbone rows a request may take (prompt and frames); 0: the model's limit
-    // Frames a streamed response's first piece holds (later pieces hold what one codec window gives).
-    int64_t first_chunk_frames = 8;
+    // Frames the codec turns into audio a run (its window: these and the receptive field before them), so the frames
+    // each piece of a streamed reply holds. A piece must be made before the one before it has played: n frames cost n
+    // backbone and predictor steps plus a codec run, and the first piece's audio covers the second's making.
+    int64_t chunk_frames = 16;
 };
 
 // A voice to clone: its transcript and either a clip (samples at any rate, mono) or its frames already encoded.
@@ -107,6 +109,7 @@ private:
     std::unique_ptr<Session> lm_;         // backbone, predictor's first and next steps
     std::unique_ptr<Session> codec_;      // codec latent, codec audio
     std::unique_ptr<Session> reference_;  // the reference encoder's stages, compiled on first use
+    int64_t codec_window_ = 0;            // rows of the codec's audio runs
     size_t reference_stages_ = 0;
 };
 

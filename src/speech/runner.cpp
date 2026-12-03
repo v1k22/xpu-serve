@@ -41,16 +41,19 @@ const float* row(const TensorMap& out, const char* name, int64_t expect) {
 }  // namespace
 
 // The codec over one utterance's frames as they come: latent rows through its first program (KV slots), audio through
-// its second over windows that reach back `halo` rows.
+// its second over windows of `rows` that reach back `halo` rows. Whole and streamed replies use the same windows, so
+// their samples are the same.
 struct SpeechRunner::Codec {
     SpeechRunner& r;
     const SpeechModelSpec& s;
+    const int64_t rows;         // of a window
     std::vector<float> latent;  // [rows, latent_width], one a frame so far
     int64_t latent_rows = 0;
     int64_t emitted = 0;  // frames whose samples went out
     double ms = 0;
 
-    explicit Codec(SpeechRunner& runner) : r(runner), s(runner.spec_) { r.codec_->reset(); }
+    explicit Codec(SpeechRunner& runner) : r(runner), s(runner.spec_), rows(runner.codec_window_) { r.codec_->reset(); }
+    int64_t piece() const { return rows - s.codec_halo; }  // the frames one window gives past the halo
 
     // The samples of frames [emitted, end) for the frames `codes` holds ([frames, codebooks]), at most what one window
     // gives; appends them to `out`. Returns the frames emitted.
@@ -70,14 +73,14 @@ struct SpeechRunner::Codec {
             latent_rows = to;
         }
         const int64_t start = std::max<int64_t>(0, emitted - s.codec_halo);
-        const int64_t stop = std::min(end, start + s.codec_window);
-        HostTensor window(DType::F32, {s.codec_window, s.latent_width});
-        const int64_t have = std::min(latent_rows, start + s.codec_window) - start;
+        const int64_t stop = std::min(end, start + rows);
+        HostTensor window(DType::F32, {rows, s.latent_width});
+        const int64_t have = std::min(latent_rows, start + rows) - start;
         std::copy_n(latent.data() + start * s.latent_width, have * s.latent_width, window.data<float>());
         TensorMap in, o;
         r.model_->codec_audio_inputs(window, in);
         r.codec_->run(kCodecAudio, in, o, std::vector<std::string>{"audio"});
-        const float* audio = row(o, "audio", s.codec_window * s.samples_per_frame);
+        const float* audio = row(o, "audio", rows * s.samples_per_frame);
         out.insert(out.end(), audio + (emitted - start) * s.samples_per_frame,
                    audio + (stop - start) * s.samples_per_frame);
         const int64_t n = stop - emitted;
@@ -97,7 +100,7 @@ std::unique_ptr<SpeechRunner> SpeechRunner::create(const std::filesystem::path& 
     r->tokenizer_ = tok::Tokenizer::load(dir / r->spec_.tokenizer_dir);
     r->backend_ = make_backend(o.backend);
     const std::vector<graph::Graph> programs = r->model_->programs();
-    XS_CHECK(programs.size() == 5, "speech: a model of ", programs.size(), " programs");
+    XS_CHECK(programs.size() == 4, "speech: a model of ", programs.size(), " programs");
     Timer t;
     SessionOptions lm = o.session;
     lm.max_context = r->spec_.max_context;
@@ -109,7 +112,10 @@ std::unique_ptr<SpeechRunner> SpeechRunner::create(const std::filesystem::path& 
     codec.precision = o.codec_precision;
     codec.max_context = r->spec_.max_context;
     codec.max_step_tokens = {kLatentChunk, 0};
-    const graph::Graph* codec_programs[] = {&programs[SpeechModel::kCodecLatent], &programs[SpeechModel::kCodecAudio]};
+    XS_CHECK(o.chunk_frames > 0, "speech: pieces of ", o.chunk_frames, " frames");
+    r->codec_window_ = r->spec_.codec_halo + o.chunk_frames;
+    const graph::Graph audio = r->model_->codec_audio(r->codec_window_);
+    const graph::Graph* codec_programs[] = {&programs[SpeechModel::kCodecLatent], &audio};
     r->codec_ = r->backend_->compile(codec_programs, r->model_->weights(), codec);
     log::info("speech model ", r->spec_.id, ": compiled in ", static_cast<int64_t>(t.elapsed_ms()), " ms");
     return r;
@@ -217,7 +223,7 @@ SpeechResult SpeechRunner::generate(const SpeechRequest& req, const AudioSink& s
     std::vector<float> piece;
     bool stopped = false;
     const auto send = [&](bool final) {
-        const int64_t target = codec.emitted == 0 ? options_.first_chunk_frames : spec_.codec_window - spec_.codec_halo;
+        const int64_t target = codec.piece();
         while (!stopped && codec.emitted < res.frames && (final || res.frames - codec.emitted >= target)) {
             piece.clear();
             codec.step(res.codes, res.frames, piece);
@@ -293,7 +299,7 @@ double SpeechRunner::warm_up() {
     SpeechRequest r;
     r.text = "Hello.";
     r.sampling = spec_.sampling;
-    r.max_frames = spec_.codec_window;
+    r.max_frames = codec_window_;
     generate(r);
     if (spec_.max_reference_seconds > 0) {
         const std::vector<float> clip(static_cast<size_t>(spec_.sample_rate), 0.0f);

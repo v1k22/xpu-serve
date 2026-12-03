@@ -2503,9 +2503,18 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json
   the text as the user turn, then `<|voice|>`. A control token other than a speaker tag or a phoneme marker is
   refused by name.
 - **Streaming is exact.** The codec's first part (its tables and an 8-layer transformer, causal within 128 frames)
-  runs over the new frames through KV slots; its convolutions over windows of 64 latent rows that reach 10 rows back,
-  past their receptive field (9.15 rows): audio made in pieces is the audio made at once. A streamed reply's first
-  piece holds 8 frames.
+  runs over the new frames through KV slots; its convolutions over windows of 26 latent rows, 16 new ones and 10
+  before them, past their receptive field (9.15 rows): audio made in pieces is the audio made at once, and a streamed
+  reply's bytes are the whole reply's. Each piece holds 16 frames (0.74 s), so it is made (16 frames and a codec
+  run, about 0.65 s from Q8_0) before the one before it has played: a player that starts 100 ms after the first
+  piece never waits (`bench` reports those waits). With pieces of 54 frames after a first one of 8, the second piece
+  took 2 s to make while the first played 0.37 s: one audible gap near the start.
+- **Speakers come from the text only.** `<|speaker:0|>` and `<|speaker:1|>` ask for another voice, but without a
+  reference the model picks the voices itself: in a four-turn dialogue a second voice came out for 1 of 13 seeds as
+  typed and 2 of 13 with each turn on its own line (fish-speech's own layout: its `generate_long` joins turns with
+  newlines), the default seed 42 one voice both ways (ECAPA speaker embeddings, same-speaker turns against
+  cross-speaker ones). fish-speech's own pipeline does the same (one voice at its seed 7). vLLM-Omni takes one
+  reference clip for this model; a clip per speaker is not in its API.
 
 Checked against fish-speech in float32 (`tests/parity/tts/fish_s2_reference.py`; its rotary tables in float32, as
 vLLM-Omni's and llama.cpp's are, where fish-speech rounds them to bfloat16), B60:
@@ -2523,15 +2532,18 @@ vLLM-Omni's and llama.cpp's are, where fish-speech rounds them to bfloat16), B60
 59 dB is.) Every reply of the API test, all five formats, both streams, a speed change and both kinds of cloning, was
 transcribed back by Qwen3-ASR-1.7B served by xpu-serve: the text each time.
 
-Measured, B60 (b60-dgpu, one card), f16, a 15-word sentence (about 7 s of audio), streamed, p50 of 3:
+Measured, B60 (b60-dgpu, one card), f16, a 98-word paragraph with delivery tags (about 35 s of audio), streamed,
+p50 of 3:
 
-| | a frame (46 ms of audio) | backbone | code predictor | real-time factor | first audio |
-|---|---|---|---|---|---|
-| GGUF Q8_0 | 36.9 ms | 12.7 ms | 24.1 ms | 0.89 | 473 ms |
-| GGUF BF16 | 45.1 ms | 20.9 ms | 24.2 ms | 1.08 | 537 ms |
-| release | 44.8 ms | 20.9 ms | 23.9 ms | 1.07 | 533 ms |
+| | a frame (46 ms of audio) | backbone | code predictor | real-time factor | first audio | a player waits |
+|---|---|---|---|---|---|---|
+| GGUF Q8_0 | 36.4 ms | 13.8 ms | 22.6 ms | 0.89 | 687 ms | never |
+| GGUF BF16 | 44.7 ms | 22.1 ms | 22.7 ms | 1.07 | 792 ms | 44 times, 2.2 s |
+| release | 47.2 ms | 22.5 ms | 24.7 ms | 1.13 | 831 ms | 47 times, 4.3 s |
 
-(2026-12-03, the xs container, oneAPI 2026.2, driver 25.44.) The codec takes about 0.1 s a second of audio. Cloning
+(2026-12-03, the xs container, oneAPI 2026.2, driver 25.44; the player starts 100 ms after the first piece.) Only
+Q8_0 is faster than real time, so only it streams without gaps; a reply that is not streamed plays whole either way.
+The codec takes about 0.1 s a second of audio. Cloning
 adds the reference's encoding once per clip (cached by voice, or by the clip's content): 1.1 s, the encoder's
 convolutions running over the longest clip (30 s). The code predictor is two thirds of a frame: nine steps, each
 reading its 0.8 GB of bfloat16 weights (the publishers keep it in BF16 in both forms). Next: the nine steps as one

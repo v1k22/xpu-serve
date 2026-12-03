@@ -38,10 +38,15 @@ the reference.
   encoder's taps-major convolutions) are put back. `-hf ggml-org/s2-pro-GGUF` takes Q8_0 when a repository has no
   Q4_K_M, as llama.cpp's `-hf` does (for every GGUF repository), and the mmproj is needed (`needs_projector`).
 - **Exact streaming.** The codec is causal throughout: its transformer runs over each new chunk of frames through KV
-  slots, its convolutions over windows of 64 latent rows that start 10 rows back (its receptive field is 9.15 rows):
-  a piece's samples are the ones a whole decode gives. The reference encoder's convolutions run over the longest clip
-  (30 s, zero-padded: causal, so a shorter clip's frames are unchanged), its transformers over the clip's rows (KV
-  slots need a symbolic length, so a static stage hands its rows to the next through the host).
+  slots, its convolutions over windows of 26 latent rows that start 10 rows back (its receptive field is 9.15 rows):
+  a piece's samples are the ones a whole decode gives. Whole and streamed replies use the same windows (two window
+  sizes gave samples one 16-bit step apart), and a piece is one window, 16 frames: small enough that it is made
+  before the one before it has played. The first version streamed a first piece of 8 frames, then windows of 64
+  rows: the second piece's 54 frames took 2 s to make while 0.37 s played, a gap a listener heard. The smaller
+  windows cost under 1 % of a reply's time; the first audio comes 0.2 s later (0.69 s). The reference encoder's
+  convolutions run over the longest clip (30 s, zero-padded: causal, so a shorter clip's frames are unchanged), its
+  transformers over the clip's rows (KV slots need a symbolic length, so a static stage hands its rows to the next
+  through the host).
 - **Snake** is a graph op (DAC's activation per channel), the transposed convolutions are a Conv2d of two taps into
   stride x channels and a transpose; RoPE over adjacent channels is the Rope op's interleaved form, new in
   `blocks::AttentionSpec` and `qwen3::Config`.
@@ -55,5 +60,5 @@ equal; the codec's audio at SNR 115 dB, a clip's codes all equal (at 44.1 kHz an
 GGUF pack's 950 tensors are the release's within bfloat16 rounding; its codec (some weights in float16) gives 59 dB.
 Every reply of the API test (five formats, two streams, a speed change, cloning both ways) was transcribed back by
 Qwen3-ASR-1.7B served by xpu-serve. B60, f16: a frame (46 ms of audio) takes 36.9 ms from the Q8_0 file (backbone
-12.7, code predictor 24.1), 45 ms from BF16 weights; first streamed audio 0.47 s; the codec about 0.1 s a second of
-audio.
+12.7, code predictor 24.1), 45 ms from BF16 weights; first streamed audio 0.69 s, and a player that starts 100 ms
+after it never waits (Q8_0, a 35 s paragraph); the codec about 0.1 s a second of audio.

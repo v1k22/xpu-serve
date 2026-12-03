@@ -51,9 +51,8 @@ struct SpeechModelSpec {
     // Voice cloning: the longest reference clip (seconds at sample_rate) the reference encoder takes; 0: no cloning.
     double max_reference_seconds = 0;
     int64_t latent_width = 0;  // the codec's rows between its two programs
-    // The codec's audio program runs over `codec_window` latent rows a run; a row's samples are right when the window
-    // holds at least `codec_halo` rows before it (or the utterance's first row), since every layer is causal.
-    int64_t codec_window = 0;
+    // The codec's audio program (codec_audio(rows)) runs over a window of latent rows a run; a row's samples are right
+    // when the window holds at least `codec_halo` rows before it (or the utterance's first row): every layer is causal.
     int64_t codec_halo = 0;
     int64_t reference_frames = 0;   // the reference encoder's most frames (its clip zero-padded to them)
     int64_t reference_context = 0;  // the most rows a stage of it runs over through its KV slots
@@ -88,14 +87,15 @@ public:
     //    "logits" [1, codebook_sizes[1]] (the predictor's KV slots, cut back to none before each frame);
     //  kPredictorNext: the next step, the code just picked (codebook j - 1's), output "logits" [1, codebook_sizes[j]];
     //  kCodecLatent: frames [kT] through the codec's first part (KV slots, positions from the utterance's first frame),
-    //    output "latent" [T, latent_width];
-    //  kCodecAudio: codec_window latent rows to their samples, output "audio" [codec_window * samples_per_frame].
+    //    output "latent" [T, latent_width].
     static constexpr size_t kBackbone = 0;
     static constexpr size_t kPredictorFirst = 1;
     static constexpr size_t kPredictorNext = 2;
     static constexpr size_t kCodecLatent = 3;
-    static constexpr size_t kCodecAudio = 4;
     virtual std::vector<graph::Graph> programs() const = 0;
+    // The codec's audio part over a window of `rows` latent rows (more than codec_halo): input "latent" [rows,
+    // latent_width], output "audio" [rows * samples_per_frame].
+    virtual graph::Graph codec_audio(int64_t rows) const = 0;
     // The reference encoder (voice cloning only) as stages run one after another from an empty state, each fed by
     // reference_inputs (the clip, or the stage before's output "out"); the last outputs "codes" [frames, codebooks]
     // i32. Static stages run over the longest clip zero-padded, the others over the clip's own rows.
@@ -115,7 +115,7 @@ public:
     // The codec's first part over frames [begin, end) of `codes` (codebooks a frame), at positions begin, ...
     virtual void codec_latent_inputs(std::span<const int32_t> codes, int64_t begin, int64_t end,
                                      TensorMap& inputs) const = 0;
-    // The audio program over `latent` [codec_window, latent_width].
+    // An audio program over `latent` [rows, latent_width].
     virtual void codec_audio_inputs(const HostTensor& latent, TensorMap& inputs) const = 0;
     // Stage `stage`'s inputs for a clip at sample_rate of `frames` frames (at most reference_frames): the clip for the
     // first, the stage before's "out" for the others.

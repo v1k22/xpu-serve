@@ -107,6 +107,7 @@ public:
     const Config& config() const { return cfg_; }
 
     std::vector<graph::Graph> programs() const override;
+    graph::Graph codec_audio(int64_t rows) const override;
     std::vector<graph::Graph> reference_encoder() const override;
 
     SpeechRows prompt(const tok::Tokenizer& tokenizer, std::string_view text, const std::string* ref_text,
@@ -125,7 +126,6 @@ private:
     graph::Graph backbone() const;
     graph::Graph predictor(bool first) const;
     graph::Graph codec_latent() const;
-    graph::Graph codec_audio() const;
 
     Config cfg_;
     std::unique_ptr<WeightStore> weights_;

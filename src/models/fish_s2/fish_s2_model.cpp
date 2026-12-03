@@ -21,7 +21,6 @@ namespace {
 constexpr int64_t kDefaultFrames = 2048;
 constexpr int64_t kMaxContext = 16384;
 constexpr double kMaxReferenceSeconds = 30.0;
-constexpr int64_t kCodecWindow = 64;
 
 const char* const kTextOnlySystem = "convert the provided text to speech";
 const char* const kCloneSystemHead = "convert the provided text to speech reference to the following:\n\nText:\n";
@@ -89,9 +88,6 @@ Model::Model(Config config, std::unique_ptr<WeightStore> weights, std::string id
     spec_.max_reference_seconds = kMaxReferenceSeconds;
     spec_.latent_width = k.latent_dim;
     spec_.codec_halo = codec_receptive_rows(k);
-    spec_.codec_window = kCodecWindow;
-    XS_CHECK(spec_.codec_window > 2 * spec_.codec_halo, "fish_s2: a codec window of ", spec_.codec_window,
-             " rows for a receptive field of ", spec_.codec_halo);
     spec_.reference_frames = static_cast<int64_t>(
         std::ceil(kMaxReferenceSeconds * k.sample_rate / static_cast<double>(spec_.samples_per_frame)));
     spec_.reference_context = spec_.reference_frames * (spec_.samples_per_frame / k.hop());
@@ -104,7 +100,6 @@ std::vector<Graph> Model::programs() const {
     out.push_back(predictor(true));
     out.push_back(predictor(false));
     out.push_back(codec_latent());
-    out.push_back(codec_audio());
     return out;
 }
 

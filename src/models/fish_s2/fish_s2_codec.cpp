@@ -176,12 +176,14 @@ Graph Model::codec_latent() const {
     return g;
 }
 
-Graph Model::codec_audio() const {
+Graph Model::codec_audio(int64_t rows) const {
+    XS_CHECK(rows > spec_.codec_halo, "fish_s2: a codec window of ", rows, " rows for a receptive field of ",
+             spec_.codec_halo);
     const CodecConfig& k = cfg_.codec;
     const int64_t c = k.latent_dim;
     Graph g;
     Builder b(g, *weights_, cfg_);
-    Value x = g.input("latent", DType::F32, {spec_.codec_window, c});
+    Value x = g.input("latent", DType::F32, {rows, c});
     for (size_t i = 0; i < k.quantizer_rates.size(); ++i) {
         const std::string up = "up." + std::to_string(i);
         Graph::Scope s(g, up);
@@ -207,7 +209,7 @@ Graph Model::codec_audio() const {
         }
         x = g.tanh(b.conv(b.snake(x, "dac.post_snake"), "dac.post_conv", 1, 7));
     }
-    g.output("audio", g.reshape(x, {spec_.codec_window * spec_.samples_per_frame}));
+    g.output("audio", g.reshape(x, {rows * spec_.samples_per_frame}));
     return g;
 }
 
@@ -321,8 +323,8 @@ void Model::codec_latent_inputs(std::span<const int32_t> codes, int64_t begin, i
 }
 
 void Model::codec_audio_inputs(const HostTensor& latent, TensorMap& inputs) const {
-    XS_CHECK(latent.shape() == (Dims{spec_.codec_window, spec_.latent_width}), "fish_s2: a codec window of ",
-             dims_to_string(latent.shape()));
+    XS_CHECK(latent.rank() == 2 && latent.dim(0) > spec_.codec_halo && latent.dim(1) == spec_.latent_width,
+             "fish_s2: a codec window of ", dims_to_string(latent.shape()));
     inputs["latent"] = latent;
 }
 
