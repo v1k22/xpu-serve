@@ -967,7 +967,7 @@ test split, 8 windows of 512 tokens (2,040 positions):
 |---|---|---|---|---|---|---|
 | q8, two cards (`--devices`) | 33.6 GiB | 6.93 | 0.023 | 93.1 % | 48 tok/s | |
 | q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.089 | 86.7 % | 62 tok/s | 965 / 1,360 tok/s |
-| q4 (GPTQ, the default) | 21.1 GB | 6.93 | 0.097 | 86.9 % | 64 tok/s | 950 / 1,360 tok/s |
+| q4 (GPTQ, the default) | 21.1 GB | 6.92 | 0.097 | 86.6 % | 64 tok/s | 950 / 1,510 tok/s |
 | q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % | 64 tok/s | |
 
 - The model is more sensitive to rounding than its predecessors: q8 moves it 40 times as far as Qwen3-8B (KL 0.024
@@ -981,7 +981,8 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
 
 | `--kv-dtype` | `--ctx` | Prompt | Prefill | Decode after it | Needles found |
 |---|---|---|---|---|---|
-| f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 950 / 1,360 tok/s | 64 tok/s | |
+| f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 950 / 1,510 tok/s | 64 tok/s | |
+| f16 (auto) | 16,384 | 16,000 | 1,445 tok/s | 52 tok/s | |
 | f16 (auto) | 8,192 | 8,000 | 1,030 tok/s | 46 tok/s | |
 | f16 (auto) | 32,768 | 32,000 | 1,260 tok/s | 48 tok/s | |
 | f16 (auto) | 49,152 | 49,000 | 1,283 tok/s | 45 tok/s | 3 of 3 (49,092-token prompt) |

@@ -74,6 +74,8 @@ std::string_view op_name(OpKind kind) {
         case OpKind::Snake: return "Snake";
         case OpKind::Sample: return "Sample";
         case OpKind::SparseAttention: return "SparseAttention";
+        case OpKind::GatedStreamRead: return "GatedStreamRead";
+        case OpKind::GatedStreamWrite: return "GatedStreamWrite";
     }
     return "?";
 }
@@ -552,8 +554,10 @@ Value Graph::rms_norm(Value x, float eps) {
 Value Graph::rms_norm(Value x, Value weight, float eps) {
     const Dims& xs = type(x).shape;
     const Dims& ws = type(weight).shape;
-    XS_CHECK(!xs.empty() && ws.size() == 1 && ws[0] == xs.back(), "rms_norm weight ", shape_to_string(ws),
-             " does not match the last dim of ", shape_to_string(xs), " (", where(weight), ")");
+    const bool trailing =
+        !ws.empty() && ws.size() <= xs.size() && std::equal(ws.begin(), ws.end(), xs.end() - ws.size());
+    XS_CHECK(trailing && !is_symbol(ws.front()), "rms_norm weight ", shape_to_string(ws),
+             " does not match the trailing dims of ", shape_to_string(xs), " (", where(weight), ")");
     return add_node(OpKind::RmsNorm, {x, weight}, NormAttrs{eps}, {TensorType{DType::F32, xs}}, "rms_norm");
 }
 
@@ -739,6 +743,32 @@ Dims stream_mix_shape(const Graph& g, Value m, Value x) {
 }
 
 }  // namespace
+
+Value Graph::gated_stream_read(Value u, Value x, float scale) {
+    const Dims& xs = type(x).shape;
+    XS_CHECK(xs.size() >= 2 && type(u).shape == xs && is_float(type(u).dtype) && is_float(type(x).dtype),
+             "gated_stream_read u and x must be floats of one shape [..., S, D], got ", shape_to_string(type(u).shape),
+             " and ", shape_to_string(xs), " at ", where(x));
+    Dims out(xs.begin(), xs.end() - 2);
+    out.push_back(xs.back());
+    return add_node(OpKind::GatedStreamRead, {u, x}, GatedStreamAttrs{scale, 1.0f},
+                    {TensorType{DType::F32, std::move(out)}}, "gated_stream_read");
+}
+
+Value Graph::gated_stream_write(Value r, Value v, Value y, float scale, float gain) {
+    const Dims& rs = type(r).shape;
+    XS_CHECK(rs.size() >= 2, "gated_stream_write r must be [..., S, D], got ", shape_to_string(rs), " at ", where(r));
+    const Dims v_shape(rs.begin(), rs.end() - 1);
+    Dims y_shape(rs.begin(), rs.end() - 2);
+    y_shape.push_back(rs.back());
+    XS_CHECK(is_float(type(r).dtype) && is_float(type(v).dtype) && type(v).shape == v_shape &&
+                 is_float(type(y).dtype) && type(y).shape == y_shape,
+             "gated_stream_write v must be ", shape_to_string(v_shape), " and y ", shape_to_string(y_shape),
+             " floats, got ", shape_to_string(type(v).shape), " and ", shape_to_string(type(y).shape), " at ",
+             where(r));
+    return add_node(OpKind::GatedStreamWrite, {r, v, y}, GatedStreamAttrs{scale, gain}, {TensorType{DType::F32, rs}},
+                    "gated_stream_write");
+}
 
 Value Graph::stream_mix(Value m, Value x) {
     Dims out = stream_mix_shape(*this, m, x);
@@ -1267,6 +1297,8 @@ std::string attrs_to_string(const Attrs& a) {
                 os << "cap=" << v.cap;
             } else if constexpr (std::is_same_v<T, ClampAttrs>) {
                 os << "lo=" << v.lo << " hi=" << v.hi;
+            } else if constexpr (std::is_same_v<T, GatedStreamAttrs>) {
+                os << "scale=" << v.scale << " gain=" << v.gain;
             } else if constexpr (std::is_same_v<T, SparseAttentionAttrs>) {
                 os << "scale=" << v.scale << " budget=" << v.budget << " group=" << v.group << " eps=" << v.eps
                    << " rotary_dim=" << v.rotary_dim;

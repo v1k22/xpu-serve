@@ -46,7 +46,7 @@ Value Decoder::norm_streams(Graph& g, Value r, const std::string& name) const {
     HostTensor scale(DType::F32, {streams, hidden});
     for (int64_t i = 0; i < w.numel(); ++i)
         scale.data<float>()[i] = 1.0f + w.data<float>()[i];
-    return g.mul(g.rms_norm(r, eps()), g.constant(std::move(scale)));
+    return g.rms_norm(r, g.constant(std::move(scale)), eps());
 }
 
 // Qwen4MoeTextGatedResidual's read: the weights sigmoid(up(silu(down(normed) / streams))) [T, streams * hidden], and
@@ -57,21 +57,20 @@ Decoder::ResidualRead Decoder::residual_read(Graph& g, const std::string& P, Val
     ResidualRead out;
     out.normed = norm_streams(g, r, P + "hc_norm.weight");
     out.flat = g.reshape(out.normed, {kT, streams * hidden});
-    Value w = g.silu(g.scale(g.matmul(out.flat, weight(g, P + "input_mix_weight_down.weight")), inv));
-    w = g.sigmoid(g.matmul(w, weight(g, P + "input_mix_weight_up.weight")));
-    out.x = g.scale(g.reduce_sum(g.mul(g.reshape(w, {kT, streams, hidden}), out.normed), 1), inv);
+    const Value w = g.silu(g.scale(g.matmul(out.flat, weight(g, P + "input_mix_weight_down.weight")), inv));
+    const Value u = g.matmul(w, weight(g, P + "input_mix_weight_up.weight"));
+    out.x = g.gated_stream_read(g.reshape(u, {kT, streams, hidden}), out.normed, inv);
     return out;
 }
 
 template <typename Branch>
 Value Decoder::residual_branch(Graph& g, const std::string& P, Value r, Branch branch) const {
-    const int64_t streams = cfg_.residual.streams, hidden = cfg_.hidden_size;
+    const int64_t streams = cfg_.residual.streams;
     const float inv = 1.0f / static_cast<float>(streams);
     const ResidualRead read = residual_read(g, P, r);
-    const Value inject =
-        g.scale(g.sigmoid(g.scale(g.matmul(read.flat, weight(g, P + "block_inject_weight.weight")), inv)), 2.0f);
+    const Value inject = g.matmul(read.flat, weight(g, P + "block_inject_weight.weight"));
     const Value y = branch(read.x);
-    return g.add(r, g.mul(g.reshape(inject, {kT, streams, 1}), g.reshape(y, {kT, 1, hidden})));
+    return g.gated_stream_write(r, inject, y, inv, 2.0f);
 }
 
 Value Decoder::sparse_attend(Graph& g, const std::string& L, const std::string& label, Value x, Value pos,

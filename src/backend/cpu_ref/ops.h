@@ -88,5 +88,9 @@ HostTensor conv2d(ThreadPool& pool, const HostTensor& x, const HostTensor& w, co
 // m [..., P, S] @ x [..., S, D] per leading index, plus a [..., P] (outer) y [..., D] when given.
 HostTensor stream_mix(const HostTensor& m, const HostTensor& x, const HostTensor* a = nullptr,
                       const HostTensor* y = nullptr);
+// graph.h's GatedStreamRead and GatedStreamWrite, in f64.
+HostTensor gated_stream_read(const HostTensor& u, const HostTensor& x, const graph::GatedStreamAttrs& a);
+HostTensor gated_stream_write(const HostTensor& r, const HostTensor& v, const HostTensor& y,
+                              const graph::GatedStreamAttrs& a);
 
 }  // namespace xs::cpu_ref

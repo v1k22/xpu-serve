@@ -77,6 +77,12 @@ void mhc_route(sycl::queue& q, const float* z, const float* bias, float* pre, fl
 // not null.
 void stream_mix(sycl::queue& q, const float* m, const float* x, const float* a, const float* y, float* out,
                 int64_t lead, int64_t p, int64_t s, int64_t d);
+// GatedStreamRead (graph.h): out [lead, d] = scale * sum_s sigmoid(u) x over u, x [lead, s, d].
+void gated_stream_read(sycl::queue& q, const float* u, const float* x, float* out, int64_t lead, int64_t s,
+                       int64_t d, float scale);
+// GatedStreamWrite (graph.h): out [lead, s, d] = r + gain * sigmoid(scale * v [lead, s]) * y [lead, d].
+void gated_stream_write(sycl::queue& q, const float* r, const float* v, const float* y, float* out, int64_t lead,
+                        int64_t s, int64_t d, float scale, float gain);
 // y [outer, inner] = the sum over the middle axis of x [outer, dim, inner].
 void reduce_sum(sycl::queue& q, const float* x, float* y, int64_t outer, int64_t dim, int64_t inner);
 // out [T, S, N] = x[t] (per_slot: x[t, s]) @ w[idx[t, s]]^T, w [E, N, K]; expert ids outside [0, E) read expert 0.
@@ -84,10 +90,11 @@ template <typename W, typename I>
 void expert_matmul(sycl::queue& q, const float* x, bool per_slot, const W* w, const I* idx, float* out, int64_t tokens,
                    int64_t slots, int64_t experts, int64_t n, int64_t k);
 
-// Rows of `width`: x / rms(x) [* w] [+ bias]; w and bias may be null.
+// Rows of `width`: x / rms(x) [* w] [+ bias]; w and bias may be null. w holds w_rows rows of `width`: row r of x
+// reads row r % w_rows.
 template <typename Y>
 void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias, Y* y, int64_t rows, int64_t width,
-              float eps);
+              float eps, int64_t w_rows = 1);
 // graph.h's buffers: rows along an axis between a buffer [outer, dim, inner] (B float or half) and a value
 // [outer, n, inner] f32, the rows from device i32s. read: out = the buffer's n rows from at[0]; write: x's rows
 // [place[0], place[0] + place[1]) to the buffer's rows from place[2]. Rows past either end are left alone (read: 0).

@@ -402,7 +402,9 @@ sequence, or, when it allows segments, for several. Model code builds it once at
   (manifold-constrained hyper-connections: a router's read and write weights and its Sinkhorn stream mix; residual
   streams mixed and read), SparseAttention (Qwen4's: an indexer picks a query's best groups of 4 tokens, attention over
   them and the query's own unfinished group; on the GPU over an f16 or i8 cache at Qwen4-35B-A3B's shapes),
-  SignedSqrt (sign(x) sqrt(|x| + eps): Qwen4's n-gram gate), Snake (DAC's activation, x + beta sin^2(alpha x) per
+  SignedSqrt (sign(x) sqrt(|x| + eps): Qwen4's n-gram gate), GatedStreamRead and GatedStreamWrite (Qwen4's gated
+  residual: its streams' mean weighted by a sigmoid gate a channel, and a branch's output added into each stream by
+  that stream's gate; one pass each in place of five ops), Snake (DAC's activation, x + beta sin^2(alpha x) per
   channel), Conv2d (strided, padded per side, dilated, grouped, optionally over its input's nearest upsampling; 1-D
   as height 1: audio front ends, codecs), BufferWrite and BufferRead (rows of a tensor the session
   keeps on its device between runs, by label: a program hands a value to another without a trip through the host; an

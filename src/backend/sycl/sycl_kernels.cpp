@@ -1702,6 +1702,37 @@ void stream_mix(sycl::queue& q, const float* m, const float* x, const float* a, 
     });
 }
 
+// Four channels a work-item where d allows it (the arena's and a weight's memory align 16 bytes), one otherwise.
+void gated_stream_read(sycl::queue& q, const float* u, const float* x, float* out, int64_t lead, int64_t s,
+                       int64_t d, float scale) {
+    const int64_t vec = d % 4 == 0 ? 4 : 1, lanes = d / vec;
+    syclex::parallel_for(q, sycl::range<1>(static_cast<size_t>(lead * lanes)), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t t = i / lanes, c = i % lanes * vec;
+        for (int64_t k = 0; k < vec; ++k) {
+            float acc = 0.0f;
+            for (int64_t j = 0; j < s; ++j) {
+                const int64_t at = (t * s + j) * d + c + k;
+                acc += x[at] / (1.0f + sycl::exp(-u[at]));
+            }
+            out[t * d + c + k] = acc * scale;
+        }
+    });
+}
+
+void gated_stream_write(sycl::queue& q, const float* r, const float* v, const float* y, float* out, int64_t lead,
+                        int64_t s, int64_t d, float scale, float gain) {
+    const int64_t vec = d % 4 == 0 ? 4 : 1, lanes = d / vec;
+    syclex::parallel_for(q, sycl::range<1>(static_cast<size_t>(lead * s * lanes)), [=](sycl::id<1> id) {
+        const auto i = static_cast<int64_t>(id[0]);
+        const int64_t row = i / lanes, c = i % lanes * vec;  // row = t * s + j
+        const float gate = gain / (1.0f + sycl::exp(-scale * v[row]));
+        const float* yr = y + row / s * d + c;
+        for (int64_t k = 0; k < vec; ++k)
+            out[row * d + c + k] = r[row * d + c + k] + gate * yr[k];
+    });
+}
+
 void reduce_sum(sycl::queue& q, const float* x, float* y, int64_t outer, int64_t dim, int64_t inner) {
     // A long axis (a row's width): a work-group per output, each lane summing a stride of the axis.
     constexpr int64_t kLongAxis = 256;
@@ -1799,7 +1830,7 @@ template void expert_matmul<float, int64_t>(sycl::queue&, const float*, bool, co
 
 template <typename Y>
 void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias, Y* y, int64_t rows, int64_t width,
-              float eps) {
+              float eps, int64_t w_rows) {
     // Rows a load divides, on memory that aligns one (the arena's, a weight's): a lane reads its elements in one
     // load and keeps them from the sum to the scaling, where a lane striding the row reads each twice, one after
     // another. A work-group is a row.
@@ -1819,7 +1850,10 @@ void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias,
             const float sum = sycl::reduce_over_group(it.get_group(), s2[0] + s2[1], sycl::plus<float>());
             const float inv = 1.0f / sycl::sqrt(sum / static_cast<float>(width) + eps);
             Load out = v * inv;
-            if (w != nullptr) out *= *reinterpret_cast<const Load*>(w + in_row);
+            if (w != nullptr) {
+                const int64_t w_at = static_cast<int64_t>(it.get_group(0)) % w_rows * width + in_row;
+                out *= *reinterpret_cast<const Load*>(w + w_at);
+            }
             if (bias != nullptr) out += *reinterpret_cast<const Load*>(bias + in_row);
             *reinterpret_cast<sycl::vec<Y, kLoad>*>(y + at) = out.template convert<Y>();
         });
@@ -1829,6 +1863,7 @@ void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias,
     syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(rows) * wg, wg), [=](sycl::nd_item<1> it) {
         const int64_t r = static_cast<int64_t>(it.get_group(0));
         const float* xr = x + r * width;
+        const float* wr = w != nullptr ? w + r % w_rows * width : nullptr;
         Y* yr = y + r * width;
         float sum = 0.0f;
         for (int64_t i = static_cast<int64_t>(it.get_local_id(0)); i < width; i += static_cast<int64_t>(wg))
@@ -1836,7 +1871,8 @@ void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias,
         sum = sycl::reduce_over_group(it.get_group(), sum, sycl::plus<float>());
         const float inv = 1.0f / sycl::sqrt(sum / static_cast<float>(width) + eps);
         for (int64_t i = static_cast<int64_t>(it.get_local_id(0)); i < width; i += static_cast<int64_t>(wg))
-            yr[i] = static_cast<Y>((w != nullptr ? xr[i] * inv * w[i] : xr[i] * inv) + (bias != nullptr ? bias[i] : 0.0f));
+            yr[i] = static_cast<Y>((wr != nullptr ? xr[i] * inv * wr[i] : xr[i] * inv) +
+                                   (bias != nullptr ? bias[i] : 0.0f));
     });
 }
 
@@ -1930,7 +1966,8 @@ void rms_norm_strided(sycl::queue& q, const float* x, const float* w, Y* y, int6
     template void binary_same<Y>(sycl::queue&, BinaryOp, const float*, const float*, Y*, int64_t);                   \
     template void binary_period<Y>(sycl::queue&, BinaryOp, const float*, const float*, Y*, int64_t, int64_t);        \
     template void binary_block<Y>(sycl::queue&, BinaryOp, const float*, const float*, Y*, int64_t, int64_t);         \
-    template void rms_norm<Y>(sycl::queue&, const float*, const float*, const float*, Y*, int64_t, int64_t, float);   \
+    template void rms_norm<Y>(sycl::queue&, const float*, const float*, const float*, Y*, int64_t, int64_t, float,    \
+                              int64_t);                                                                            \
     template void rms_norm_strided<Y>(sycl::queue&, const float*, const float*, Y*, int64_t, int64_t, int64_t, float); \
     template void layer_norm<Y>(sycl::queue&, const float*, const float*, const float*, const float*, Y*, int64_t, \
                                 int64_t, float);

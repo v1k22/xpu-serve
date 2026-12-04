@@ -58,7 +58,8 @@ enum class OpKind : uint8_t {
     Softplus,   // log(1 + exp(x))
     Clamp,      // min(max(x, lo), hi); either bound may be infinite
     SignedSqrt, // sign(x) sqrt(max(|x|, eps)) (NormAttrs::eps): Qwen4's n-gram gate
-    RmsNorm,    // (x [..., D] [, w [D]]) -> x * (mean(x^2) + eps)^-1/2 [* w], computed in f32. No "+1" offset.
+    RmsNorm,    // (x [..., D] [, w [D] or [..., D]]) -> x * (mean(x^2) + eps)^-1/2 [* w], computed in f32. No "+1"
+                // offset. A weight of more dims is x's trailing dims (each of R rows of x's its own, repeating).
                 // Over NormAttrs::axis when it is not the last: each vector along that axis (a map's channels).
     LayerNorm,  // (x [..., D], w [D], b [D]) -> (x - mean(x)) * (var(x) + eps)^-1/2 * w + b, over the last dim, f32
     Reshape,    // same element count; target may use kT / kL
@@ -104,6 +105,10 @@ enum class OpKind : uint8_t {
                  // draws it, on the device (a decoding loop unrolled in one program); see below
     SparseAttention,  // (q [T, Hq, D], k [L, Hkv, D], v [L, Hkv, D], iq [T, Hi, Di], ik [L, 1, Di/2], iv [L, 1, Di/2],
                       //  key_norm [Di], inv_freq [R/2]) -> [T, Hq, D]: Qwen Sparse Attention (Qwen4); see below
+    GatedStreamRead,  // (u [..., S, D], x [..., S, D]) -> [..., D]: A.scale * sum_s sigmoid(u[..., s, :]) x[..., s, :]
+                      // (A = GatedStreamAttrs), f32: Qwen4's gated residual reading its streams
+    GatedStreamWrite, // (r [..., S, D], v [..., S], y [..., D]) -> [..., S, D]: r[..., s, :] + A.gain
+                      // sigmoid(A.scale v[..., s]) y[..., :], f32: a branch's output added into each stream by its gate
 };
 
 // SparseAttention (A = SparseAttentionAttrs): the step's T queries are the last T of the L keys, query t at position
@@ -238,6 +243,10 @@ struct SparseAttentionAttrs {  // SparseAttention
     float eps = 1e-6f;      // of the group keys' RMSNorm
     int64_t rotary_dim = 0; // R: the group keys' rotated dims
 };
+struct GatedStreamAttrs {  // GatedStreamRead, GatedStreamWrite
+    float scale = 1.0f;
+    float gain = 1.0f;  // GatedStreamWrite only
+};
 struct L2ClipAttrs {
     float threshold = 0.0f;
     float eps = 1e-6f;
@@ -308,7 +317,7 @@ struct AttentionAttrs {
 using Attrs = std::variant<std::monostate, InputAttrs, WeightAttrs, ConstantAttrs, ScaleAttrs, SoftcapAttrs,
                            ClampAttrs, NormAttrs, ReshapeAttrs, SliceAttrs, TransposeAttrs, KvCacheAttrs,
                            RopeAttrs, StateAttrs, AttentionAttrs, TopKAttrs, AxisAttrs, MhcRouteAttrs, Conv2dAttrs,
-                           L2ClipAttrs, BufferAttrs, SparseAttentionAttrs>;
+                           L2ClipAttrs, BufferAttrs, SparseAttentionAttrs, GatedStreamAttrs>;
 
 struct TensorType {
     DType dtype = DType::F32;
@@ -436,6 +445,8 @@ public:
     // Qwen Sparse Attention over a KV slot's keys and values and the indexer keys of another slot (see above).
     Value sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value ik, Value iv, Value key_norm,
                            Value inv_freq, const SparseAttentionAttrs& attrs);
+    Value gated_stream_read(Value u, Value x, float scale);
+    Value gated_stream_write(Value r, Value v, Value y, float scale, float gain);
     Value stream_mix(Value m, Value x);
     // m @ x plus the outer product of a and y: out[..., p, :] += a[..., p] y[..., :].
     Value stream_mix(Value m, Value x, Value a, Value y);

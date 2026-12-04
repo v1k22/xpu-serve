@@ -23,4 +23,8 @@ TEST_SUITE("cpu-ref hyper-connection ops") {
         xs::test::hc::stream_mix(cpu_env(), 1);
         xs::test::hc::stream_mix(cpu_env(), 5);
     }
+    TEST_CASE("gated streams: read by sigmoid gates, write by a stream's gate, a norm weight per stream") {
+        xs::test::hc::gated_streams(cpu_env(), 1);
+        xs::test::hc::gated_streams(cpu_env(), 6);
+    }
 }

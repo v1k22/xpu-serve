@@ -1546,6 +1546,8 @@ private:
                     break;
                 }
                 case OpKind::StreamMix:
+                case OpKind::GatedStreamRead:
+                case OpKind::GatedStreamWrite:
                     for (size_t k = 0; k < n.inputs.size(); ++k)
                         need(k, is_f32(k), "f32");
                     break;
@@ -1694,6 +1696,7 @@ private:
                 const Dims& os = graph_.type(other).shape;
                 if (readers[u] != 1 || fused_[u] != Fused::No || graph_.type(x).shape != out ||
                     nodes[u].kind != OpKind::RmsNorm || std::get<graph::NormAttrs>(nodes[u].attrs).axis >= 0 ||
+                    (nodes[u].inputs.size() == 2 && graph_.type(nodes[u].inputs[1]).shape.size() != 1) ||
                     os.size() != 1 || out.empty() || os[0] != out.back())
                     continue;
                 fused_[u] = Fused::Skip;
@@ -3472,9 +3475,10 @@ private:
                     return;
                 }
                 const int64_t width = out_shape.back();
+                const int64_t w_rows = w != nullptr ? numel(in_shape(1)) / width : 1;
                 with_out([&](auto* y) {
                     sycl_be::rms_norm(q_, in_f32(0), w, static_cast<const float*>(nullptr), y, out_n / width, width,
-                                      a.eps);
+                                      a.eps, w_rows);
                 });
                 return;
             }
@@ -3746,6 +3750,20 @@ private:
                 const bool outer = n.inputs.size() == 4;
                 sycl_be::stream_mix(q_, in_f32(0), in_f32(1), outer ? in_f32(2) : nullptr, outer ? in_f32(3) : nullptr,
                                     out, out_n / (p * d), p, s, d);
+                return;
+            }
+            case OpKind::GatedStreamRead: {
+                const Dims& xs = in_shape(1);
+                const int64_t s = xs[xs.size() - 2], d = xs.back();
+                sycl_be::gated_stream_read(q_, in_f32(0), in_f32(1), out, out_n / d, s, d,
+                                           std::get<graph::GatedStreamAttrs>(n.attrs).scale);
+                return;
+            }
+            case OpKind::GatedStreamWrite: {
+                const auto& a = std::get<graph::GatedStreamAttrs>(n.attrs);
+                const int64_t s = out_shape[out_shape.size() - 2], d = out_shape.back();
+                sycl_be::gated_stream_write(q_, in_f32(0), in_f32(1), in_f32(2), out, out_n / (s * d), s, d, a.scale,
+                                            a.gain);
                 return;
             }
             case OpKind::TopK: {

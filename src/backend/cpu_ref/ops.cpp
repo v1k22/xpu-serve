@@ -276,8 +276,10 @@ HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps, in
         inner *= x.dim(d);
     if (weight != nullptr) {
         check_f32(*weight, "rms_norm weight");
-        XS_CHECK(weight->numel() == width, "rms_norm weight has ", weight->numel(), " elements for rows of ", width);
+        XS_CHECK(weight->numel() == width || (inner == 1 && weight->numel() % width == 0), "rms_norm weight has ",
+                 weight->numel(), " elements for rows of ", width);
     }
+    const int64_t weight_rows = weight != nullptr ? weight->numel() / width : 1;  // row r reads row r % weight_rows
     HostTensor out(DType::F32, x.shape());
     for (int64_t row = 0; row < x.numel() / width; ++row) {  // (outer, inner) pairs: a vector of `width` at `inner`
         const int64_t base = row / inner * width * inner + row % inner;
@@ -287,8 +289,9 @@ HostTensor rms_norm(const HostTensor& x, const HostTensor* weight, float eps, in
         for (int64_t i = 0; i < width; ++i)
             sum_sq += static_cast<double>(in[i * inner]) * in[i * inner];
         const double inv_rms = 1.0 / std::sqrt(sum_sq / static_cast<double>(width) + eps);
+        const float* wr = weight != nullptr ? weight->data<float>() + row % weight_rows * width : nullptr;
         for (int64_t i = 0; i < width; ++i) {
-            const double w = weight != nullptr ? weight->data<float>()[i] : 1.0;
+            const double w = wr != nullptr ? wr[i] : 1.0;
             o[i * inner] = static_cast<float>(in[i * inner] * inv_rms * w);
         }
     }
@@ -1045,6 +1048,48 @@ HostTensor conv2d(ThreadPool& pool, const HostTensor& x, const HostTensor& w, co
             }
         }
     });
+    return out;
+}
+
+HostTensor gated_stream_read(const HostTensor& u, const HostTensor& x, const graph::GatedStreamAttrs& a) {
+    check_f32(u, "gated_stream_read u");
+    check_f32(x, "gated_stream_read x");
+    XS_CHECK(x.rank() >= 2 && u.shape() == x.shape(), "gated_stream_read: u ", dims_to_string(u.shape()), " and x ",
+             dims_to_string(x.shape()));
+    const int64_t streams = x.dim(x.rank() - 2), width = x.dim(x.rank() - 1), rows = x.numel() / (streams * width);
+    Dims out_shape(x.shape().begin(), x.shape().end() - 2);
+    out_shape.push_back(width);
+    HostTensor out(DType::F32, out_shape);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t d = 0; d < width; ++d) {
+            double sum = 0;
+            for (int64_t s = 0; s < streams; ++s) {
+                const int64_t at = (r * streams + s) * width + d;
+                sum += x.data<float>()[at] / (1.0 + std::exp(-static_cast<double>(u.data<float>()[at])));
+            }
+            out.data<float>()[r * width + d] = static_cast<float>(sum * a.scale);
+        }
+    }
+    return out;
+}
+
+HostTensor gated_stream_write(const HostTensor& r, const HostTensor& v, const HostTensor& y,
+                              const graph::GatedStreamAttrs& a) {
+    for (const HostTensor* t : {&r, &v, &y}) check_f32(*t, "gated_stream_write");
+    const int64_t streams = r.dim(r.rank() - 2), width = r.dim(r.rank() - 1), rows = r.numel() / (streams * width);
+    XS_CHECK(v.numel() == rows * streams && y.numel() == rows * width, "gated_stream_write: r ",
+             dims_to_string(r.shape()), ", v ", dims_to_string(v.shape()), ", y ", dims_to_string(y.shape()));
+    HostTensor out(DType::F32, r.shape());
+    for (int64_t t = 0; t < rows; ++t) {
+        for (int64_t s = 0; s < streams; ++s) {
+            const double z = static_cast<double>(a.scale) * v.data<float>()[t * streams + s];
+            const double gate = a.gain / (1.0 + std::exp(-z));
+            for (int64_t d = 0; d < width; ++d) {
+                const int64_t at = (t * streams + s) * width + d;
+                out.data<float>()[at] = static_cast<float>(r.data<float>()[at] + gate * y.data<float>()[t * width + d]);
+            }
+        }
+    }
     return out;
 }
 

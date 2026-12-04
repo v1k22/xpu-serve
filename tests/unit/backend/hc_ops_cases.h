@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <cmath>
 #include <functional>
 #include <memory>
 
@@ -105,6 +106,56 @@ inline void stream_mix(const Env& env, int64_t tokens) {
         // planted: the mix transposed
         CHECK_FALSE(all_close(out.at("mix"), ref::stream_mix(ref::transpose(to_f64(mix), {0, 2, 1}), to_f64(x)),
                               env.atol, env.rtol));
+    }
+}
+
+// Qwen4's gated residual: GatedStreamRead (the streams' mean weighted by sigmoid gates per channel), GatedStreamWrite
+// (a branch's output into each stream by its gate) and RmsNorm with a weight per stream; widths of a vector of four
+// and not, logits as large as a trained model's.
+inline void gated_streams(const Env& env, int64_t tokens) {
+    constexpr int64_t s = 4;
+    for (const int64_t d : {int64_t{102}, int64_t{2048}}) {
+        CAPTURE(d);
+        TensorRng rng(static_cast<uint32_t>(71 + d + tokens));
+        const HostTensor u = rng.uniform(DType::F32, {tokens, s, d}, 6.0f);
+        const HostTensor x = rng.uniform(DType::F32, {tokens, s, d}, 3.0f);
+        const HostTensor v = rng.uniform(DType::F32, {tokens, s}, 8.0f);
+        const HostTensor y = rng.uniform(DType::F32, {tokens, d}, 3.0f);
+        const HostTensor w = rng.uniform(DType::F32, {s, d}, 2.0f);
+        Graph g;
+        const Value vx = g.input("x", DType::F32, {kT, s, d});
+        g.output("read", g.gated_stream_read(g.input("u", DType::F32, {kT, s, d}), vx, 0.25f));
+        g.output("write", g.gated_stream_write(vx, g.input("v", DType::F32, {kT, s}), g.input("y", DType::F32, {kT, d}),
+                                               0.25f, 2.0f));
+        g.output("norm", g.rms_norm(vx, g.input("w", DType::F32, {s, d}), 1e-6f));
+        const TensorMap out = run(env, g, {{"u", u}, {"x", x}, {"v", v}, {"y", y}, {"w", w}});
+        Tensor64 read{{tokens, d}, std::vector<double>(static_cast<size_t>(tokens * d))};
+        Tensor64 swapped = read;  // planted: the gates read from the next stream
+        Tensor64 write{{tokens, s, d}, std::vector<double>(static_cast<size_t>(tokens * s * d))};
+        Tensor64 norm = write;
+        const auto at = [&](const HostTensor& t, int64_t i) { return static_cast<double>(t.data<float>()[i]); };
+        const auto sigmoid = [](double z) { return 1.0 / (1.0 + std::exp(-z)); };
+        for (int64_t t = 0; t < tokens; ++t) {
+            for (int64_t j = 0; j < s; ++j) {
+                double ms = 0;
+                for (int64_t c = 0; c < d; ++c)
+                    ms += at(x, (t * s + j) * d + c) * at(x, (t * s + j) * d + c);
+                const double inv = 1.0 / std::sqrt(ms / static_cast<double>(d) + 1e-6);
+                const double gate = 2.0 * sigmoid(0.25 * at(v, t * s + j));
+                for (int64_t c = 0; c < d; ++c) {
+                    const int64_t i = (t * s + j) * d + c;
+                    read.data[static_cast<size_t>(t * d + c)] += 0.25 * sigmoid(at(u, i)) * at(x, i);
+                    swapped.data[static_cast<size_t>(t * d + c)] +=
+                        0.25 * sigmoid(at(u, (t * s + (j + 1) % s) * d + c)) * at(x, i);
+                    write.data[static_cast<size_t>(i)] = at(x, i) + gate * at(y, t * d + c);
+                    norm.data[static_cast<size_t>(i)] = at(x, i) * inv * at(w, j * d + c);
+                }
+            }
+        }
+        CHECK(all_close(out.at("read"), read, env.atol, env.rtol));
+        CHECK(all_close(out.at("write"), write, env.atol, env.rtol));
+        CHECK(all_close(out.at("norm"), norm, env.atol, env.rtol));
+        CHECK_FALSE(all_close(out.at("read"), swapped, env.atol, env.rtol));
     }
 }
 

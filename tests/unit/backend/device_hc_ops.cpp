@@ -28,4 +28,8 @@ TEST_SUITE("device hyper-connection ops" * doctest::skip(!dev::enabled())) {
         xs::test::hc::stream_mix(device_env(), 1);
         xs::test::hc::stream_mix(device_env(), 5);
     }
+    TEST_CASE("gated streams: read by sigmoid gates, write by a stream's gate, a norm weight per stream") {
+        xs::test::hc::gated_streams(device_env(), 1);
+        xs::test::hc::gated_streams(device_env(), 6);
+    }
 }

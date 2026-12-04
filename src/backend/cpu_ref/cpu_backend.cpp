@@ -663,6 +663,11 @@ class CpuProgram {
                     return {cpu_ref::stream_mix(f32(0), f32(1), &a, &y)};
                 }
                 return {cpu_ref::stream_mix(f32(0), f32(1))};
+            case OpKind::GatedStreamRead:
+                return {cpu_ref::gated_stream_read(f32(0), f32(1), std::get<graph::GatedStreamAttrs>(n.attrs))};
+            case OpKind::GatedStreamWrite:
+                return {
+                    cpu_ref::gated_stream_write(f32(0), f32(1), f32(2), std::get<graph::GatedStreamAttrs>(n.attrs))};
         }
         fail("cpu-ref: unhandled op ", graph::op_name(n.kind));
     }

@@ -437,6 +437,8 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [ ] `serve -hf <release>` for a release whose weights do not fit the device(s) (Qwen4-35B-A3B's 73 GB, MedGemma 2
       26B-A4B, Qwen3.6-35B-A3B, Gemma 4 31B): convert once into the cache as `convert` would (q4), then serve from
       there, as a GGUF file is imported; the rule in CLAUDE.md section 9. Today such a release does not load
+- [x] Qwen4's gated residual fused: GatedStreamRead, GatedStreamWrite, RmsNorm with a weight a stream (a 1,024-token
+      prompt step 758 to 622 ms on the B60, decode at 16k 46 to 52 tok/s, KL from fp32 unchanged)
 - [ ] Qwen4 decode past 2,051 tokens: 46 tok/s against 64 with plain attention; the sparse attention is 2.0 ms of a
       13.9 ms device step at 16k (keep the group keys in a slot instead of recomputing every one each step) and the
       step waits about 8 ms on the host
