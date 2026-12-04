@@ -38,8 +38,9 @@ optimized one) and what was measured**; this page says what is supported and how
   tools, thinking, streamed events)
 - ✅ **Language models**: Gemma 4 (E2B, E4B, 26B-A4B), MedGemma 2 (E4B, 26B-A4B), Qwen3.5 / Qwen3.6 / Qwen3.8
   (dense and mixture of experts), Qwen4-35B-A3B (a gated residual of 4 streams, an n-gram embedding from a host
-  table, sparse attention; 90k tokens of context on one B60), Ornith-1.5-35B-A3B, SenseNova-Loop-9B (layers run in a
-  loop inside hyper-connections), LFM3, Inkling 2 Mini (a looped mixture of experts without rotary positions)
+  table, sparse attention; 90k tokens of context on one B60, 262k with its q8 pack on two), Ornith-1.5-35B-A3B,
+  SenseNova-Loop-9B (layers run in a loop inside hyper-connections), LFM3, Inkling 2 Mini (a looped mixture of
+  experts without rotary positions)
 - ✅ **Image input** (Gemma 4 E2B / E4B / 12B / 26B-A4B / 31B, MedGemma 2 E4B / 26B-A4B, Qwen3.5 / Qwen3.6 /
   Qwen3.8, Qwen3-Omni, Inkling 2 Mini), as base64 `data:` URLs; from a GGUF file with its vision tower's file
   (`mmproj-*.gguf`) too

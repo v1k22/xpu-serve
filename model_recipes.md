@@ -935,6 +935,13 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 49152              
 xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 90112 --kv-dtype i8    # the longest context
 ```
 
+Most accurate (a q8 pack, 33.6 GiB of device weights, split across two 24 GB cards):
+
+```bash
+xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q8 --quant q8
+xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
+```
+
 - **The n-gram table stays in host memory**: 21.8 GB at q8 in a pack (the release's is 41 GB of BF16), 16 rows of 128
   read a token, as llama.cpp keeps it. Give the host that much free memory beside the pack's files.
 - **Context**: sparse attention lets a token attend to the 2,048 tokens its indexer picks (512 groups of 4) and its
@@ -957,7 +964,7 @@ test split, 8 windows of 512 tokens (2,040 positions):
 
 | Pack | Device weights | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token | Decode | Prefill (512 / 1,900 tokens) |
 |---|---|---|---|---|---|---|
-| q8 | 38 GB (two cards) | 6.92 | 0.024 | 93.6 % | | |
+| q8, two cards (`--devices`) | 33.6 GiB | 6.93 | 0.023 | 93.1 % | 48 tok/s | |
 | q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.089 | 86.7 % | 62 tok/s | 965 / 1,360 tok/s |
 | q4 (GPTQ, the default) | 21.1 GB | 6.93 | 0.097 | 86.9 % | 64 tok/s | 950 / 1,360 tok/s |
 | q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % | 64 tok/s | |
@@ -979,7 +986,13 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
 | f16 (auto) | 49,152 | 49,000 | 1,283 tok/s | 45 tok/s | 3 of 3 (49,092-token prompt) |
 | i8 | 90,112 | 90,000 | 1,306 tok/s | 43 tok/s | 3 of 3 (88,692-token prompt) |
 
-- **Best accuracy: an f16 cache, up to 49,152 tokens. Best balance: an i8 cache, up to 90,112 tokens**: at 4,096-token
+| q8 on two B60s, f16 (auto) | 32,768 | 32,000 | 1,175 tok/s | 39 tok/s | |
+| q8 on two B60s, i8 | 131,072 | 130,000 | 1,174 tok/s | 33 tok/s | |
+| q8 on two B60s, f16 (auto) | 262,144 | 260,492 | 1,040 tok/s | | 3 of 3 (2.6 GiB left on each card) |
+
+- **Best accuracy: the q8 pack on two B60s with an f16 cache, 262,144 tokens tested** (KL from fp32 0.018 at
+  4,096-token windows, the same top token 94.4 %; each card holds 16.8 GiB of weights and 11,520 bytes a token).
+- **On one B60: an f16 cache up to 49,152 tokens, or (the best balance) an i8 cache up to 90,112**: at 4,096-token
   windows (sparse attention past 2,051) the i8 cache moves the pack's KL from fp32 from 0.0816 to 0.0824 and the same
   top token from 87.1 to 87.5 % (wikitext-2, 2 windows, 4,094 positions; perplexity 7.25 and 7.27, fp32 7.20).
 - A needle is one line of thousands like `Note 17: entry 19 links to entry 37.`, asked for by number at the start, the
@@ -994,7 +1007,11 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
 Checked against transformers (its `qwen4_moe` on main, fp32): tiny checkpoints (`make_tiny.py --arch qwen4_moe`)
 dense and with a sparse budget of 16 tokens, logits within 3.6e-7 and every greedy token equal, on cpu-ref and the
 B60 at f32; the real checkpoint on cpu-ref at f32 on 7 prompts (up to 1,703 tokens), logits at cosine 1 and every
-greedy token (32 a prompt) equal. The tokenizer and chat prompts against the reference's own (`tests/fixtures/
+greedy token (32 a prompt) equal; past the budget (2,995 tokens, sparse) cosine 0.9998 and every greedy token equal,
+where transformers moves from itself by cosine 0.9994 when its gated delta rule runs token by token instead of in
+chunks (the f32 summation order alone; an fp64 indexer in transformers changes nothing). The GPU's sparse attention
+against cpu-ref's fp64 op: within 4e-8 over an f16 cache, 1.5e-4 over int8 (`device_sparse_attention.cpp`). The
+tokenizer and chat prompts against the reference's own (`tests/fixtures/
 tokenizer/qwen4_cases.json`, `tests/fixtures/chat/qwen4_*`).
 
 ### LFM3-1.7B
