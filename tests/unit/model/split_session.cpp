@@ -21,8 +21,10 @@
 #include "backend/device_test_support.h"
 #include "backend/split/regions.h"
 #include "backend/split/split.h"
+#include "convert/import_test_util.h"
 #include "convert/tiny_gemma4_gguf.h"
 #include "convert/tiny_gguf.h"
+#include "convert/tiny_inkling2_gguf.h"
 #include "engine/engine.h"
 #include "engine/spec/drafter.h"
 #include "io/host_weights.h"
@@ -225,6 +227,41 @@ void check_split_both(const Model& model, split::Plan plan) {
     if (r.devices.size() != plan.devices.size()) return;
     plan.devices = r.devices;
     check_split(model, plan, dev::backend(), dev::options(), dev::is_f16() ? 2e-2 : 1e-5);
+}
+
+// A model without a drafter (its step and batch graphs) on one cpu-ref session and split by `plan`: prefill chunks,
+// decode steps, the last step undone, a snapshot restored, two sequences' decode steps as segments.
+void check_split_plain(const Model& model, const split::Plan& plan) {
+    CAPTURE(plan.describe());
+    const auto backend = make_cpu_ref_backend();
+    const graph::Graph* programs[] = {&model.graph(), model.batch_graph()};
+    Twins t{backend->compile(programs, model.weights(), options()),
+            split::compile(*backend, programs, model.weights(), options(), plan)};
+    const auto inputs = [&](std::vector<int32_t> tokens, int64_t pos) {
+        TensorMap in;
+        model.prepare_inputs(tokens, pos, {}, in);
+        return in;
+    };
+    t.run(0, inputs({3, 17, 42, 99, 5}, 0));
+    t.run(0, inputs({250, 7, 8}, 5));
+    t.run(0, inputs({64}, 8));
+    t.truncate(0, 8);  // the last step undone whole
+    t.run(0, inputs({64}, 8));
+    const StateSnapshot a = t.one->save_state(0), b = t.split->save_state(0);
+    t.run(0, inputs({11}, 9));
+    const TensorMap after = t.last;
+    t.run(0, inputs({12}, 10));
+    t.one->restore_state(0, a);
+    t.split->restore_state(0, b);
+    t.run(0, inputs({11}, 9));
+    check_same(t.last, after);
+    t.use(1);
+    t.run(0, inputs({9, 31}, 0));
+    TensorMap in = inputs({77}, 10), more = inputs({5}, 2);
+    for (auto& [name, v] : in)
+        v = concat_rows(std::vector<HostTensor>{v, more.at(name)});
+    const Segment decode[] = {{0, 1}, {1, 1}};
+    t.segments(1, decode, in);
 }
 
 LoadOptions speculating(fs::path drafter = {}) {
@@ -498,6 +535,35 @@ TEST_SUITE("split") {
         // The per-layer inputs computed on the first device are handed on with the residual stream.
         CHECK(stages[spec::kStep][0].hands.size() == 2);
         check_engine(work.path / "twin", load, plan_of({0, 2}, layers, 0), 3);
+    }
+
+    TEST_CASE("looped layers: SenseNova Loop and Inkling 2, a loop's passes crossing the cut") {
+        const xs::test::TempDir work("xs_split_loops");
+        xs::test::TinyQwen loop;
+        loop.layers = {"linear_attention", "linear_attention", "linear_attention", "full_attention",
+                       "linear_attention", "linear_attention", "linear_attention", "full_attention"};
+        loop.loop_start = 2;
+        loop.loop_end = 6;
+        loop.loop_count = 2;
+        xs::test::write_tiny_qwen(work.path / "loop", loop, 7);
+        LoadOptions batched;
+        batched.batch = true;
+        const auto sensenova = load_model(work.path / "loop", batched);
+        // Layers 2 to 5 run twice: cut at 4, each pass crosses it, and the second pass comes back.
+        const graph::Graph* step[] = {&sensenova->graph()};
+        CHECK(split::place(step, plan_of({0, 4}, 8, 1))[0].size() == 4);
+        for (const split::Plan& p : {plan_of({0, 4}, 8, 1), plan_of({0, 2, 6}, 8, 0)}) {
+            check_split_plain(*sensenova, p);
+        }
+        fs::create_directories(work.path / "inkling");
+        xs::test::tiny_inkling2_gguf(true).write(work.path / "inkling" / "tiny.gguf");
+        xs::test::import_into(work.path / "inkling" / "tiny.gguf", work.path / "inkling" / "pack");
+        const auto inkling = load_model(work.path / "inkling" / "pack", batched);
+        const graph::Graph* programs[] = {&inkling->graph()};
+        const int64_t layers = split::count_layers(programs);
+        REQUIRE(layers >= 2);
+        for (int64_t k = 1; k < layers; ++k)
+            check_split_plain(*inkling, plan_of({0, k}, layers, 1));
     }
 
     TEST_CASE("plans: the cuts, the head and the encoders chosen; refusals by name") {
