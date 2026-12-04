@@ -65,6 +65,9 @@ def build_qwen4_prompts(tok):
     prompts = {name: chat(messages) for name, messages in CHAT_PROMPTS.items()}
     long_text = LONG_TEXT + "\n\nSummarize the text above in one sentence."
     prompts["chat_long"] = chat([{"role": "user", "content": long_text}])
+    # Past the sparse attention's budget (2,048 tokens), so queries drop groups: run the model with a larger context.
+    sparse_text = " ".join(f"Note {i}: entry {i * 7 % 50} links to entry {i * 11 % 50}." for i in range(185))
+    prompts["chat_sparse"] = chat([{"role": "user", "content": sparse_text + "\n\nWhich entry does note 17 link to?"}])
     prompts["raw_text"] = raw("The theory of relativity")
     eos = tok.convert_tokens_to_ids("<|endoftext|>")
     prompts["raw_segments"] = raw("A first document ends here.") + [eos] + raw(" A second one starts and runs on")
@@ -231,6 +234,7 @@ def main():
     ap.add_argument("--gen", type=int, default=32)
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     ap.add_argument("--assistant", help="a Gemma 4 assistant checkpoint to draft with")
+    ap.add_argument("--only", help="these cases alone, comma-separated (e.g. chat_sparse)")
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
     with open(os.path.join(args.model_dir, "config.json")) as f:
@@ -259,6 +263,8 @@ def main():
         assistant = load_assistant(args.assistant)
     manifest = {"model_dir": os.path.abspath(args.model_dir), "model_type": model_type, "dtype": "float32", "cases": []}
     for name, ids in (build_qwen4_prompts(tok) if qwen4 else build_prompts(tok)).items():
+        if args.only and name not in args.only.split(","):
+            continue
         input_ids = torch.tensor([ids])
         with torch.no_grad():
             logits = suppressed(model, model(input_ids=input_ids).logits[0].float())

@@ -924,21 +924,25 @@ and DSpine drafters against their PyTorch code.
 `Qwen/Qwen4-35B-A3B` (`qwen4_moe`, Apache 2.0): Qwen3.6-35B-A3B's decoder with a gated residual of 4 streams in
 place of its norms, an n-gram embedding read from a 160M-row table, and sparse attention in its full-attention
 layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text. A reasoning model: thinking is on (effort high)
-unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head, contexts above 2,051 tokens on the
-GPU (the sparse attention's kernels), its GGUF files (`unsloth/Qwen4-35B-A3B-GGUF`).
+unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head, its GGUF files
+(`unsloth/Qwen4-35B-A3B-GGUF`).
 
 Optimized (the release's 114 GB do not fit; a q4 pack's 21.1 GB of device weights fit one 24 GB card):
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4 --quant q4
-xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 2048
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 49152                  # the most accurate cache
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 90112 --kv-dtype i8    # the longest context
 ```
 
 - **The n-gram table stays in host memory**: 21.8 GB at q8 in a pack (the release's is 41 GB of BF16), 16 rows of 128
   read a token, as llama.cpp keeps it. Give the host that much free memory beside the pack's files.
-- **Context**: up to 2,051 tokens (the sparse attention's budget of 2,048 plus a group of 4, less one) every token
-  sees every earlier one, so attention is plain causal there and exact. Longer contexts are refused on the GPU by name
-  until the sparse attention's kernels land; cpu-ref runs any.
+- **Context**: sparse attention lets a token attend to the 2,048 tokens its indexer picks (512 groups of 4) and its
+  own unfinished group. Up to 2,051 tokens that is every earlier token, so `--ctx 2051` or less builds plain causal
+  attention (exact, and the fastest decode); a longer `--ctx` builds the sparse kernels. The model's positions go to
+  1M tokens; one 24 GB card holds 49,152 with an f16 cache and 90,112 with `--kv-dtype i8` beside the q4 pack (23,040
+  and 12,960 bytes a token with the indexer's keys). The sparse kernels read f16 and i8 caches; the TurboQuant
+  formats are refused by name.
 - **Thinking**: `reasoning_effort` `xhigh`, `high` (the default), `low` or `off`, at the top level of the request or
   in `chat_template_kwargs`; `enable_thinking: false` is `off`; any other effort is refused by name, as the
   reference's tokenizer refuses it. History keeps its reasoning (`preserve_thinking`, default true).
@@ -964,6 +968,28 @@ test split, 8 windows of 512 tokens (2,040 positions):
   pack).
 - `--method awq-gptq` is the closest q4 pack for 2 % of decode speed; GPTQ took 17 minutes on the B60, AWQ-GPTQ 18.
 - 1.5 GiB of the card is left at `--ctx 2048` with the q4 pack.
+
+Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in steps of 1,024 tokens):
+
+| `--kv-dtype` | `--ctx` | Prompt | Prefill | Decode after it | Needles found |
+|---|---|---|---|---|---|
+| f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 950 / 1,360 tok/s | 64 tok/s | |
+| f16 (auto) | 8,192 | 8,000 | 1,030 tok/s | 46 tok/s | |
+| f16 (auto) | 32,768 | 32,000 | 1,260 tok/s | 48 tok/s | |
+| f16 (auto) | 49,152 | 49,000 | 1,283 tok/s | 45 tok/s | 3 of 3 (49,092-token prompt) |
+| i8 | 90,112 | 90,000 | 1,306 tok/s | 43 tok/s | 3 of 3 (88,692-token prompt) |
+
+- **Best accuracy: an f16 cache, up to 49,152 tokens. Best balance: an i8 cache, up to 90,112 tokens**: at 4,096-token
+  windows (sparse attention past 2,051) the i8 cache moves the pack's KL from fp32 from 0.0816 to 0.0824 and the same
+  top token from 87.1 to 87.5 % (wikitext-2, 2 windows, 4,094 positions; perplexity 7.25 and 7.27, fp32 7.20).
+- A needle is one line of thousands like `Note 17: entry 19 links to entry 37.`, asked for by number at the start, the
+  middle and the end of the prompt (thinking off); every answer was the line, word for word.
+- Past 2,051 tokens decode drops from 64 to about 45 tok/s: the sparse attention takes 2.0 ms of a 13.8 ms step on
+  the device at 16k (every group key is recomputed each step) and the step waits on the host for about 8 ms more
+  (the decode numbers above were taken with the host busy with other work; they move by a few tok/s with its load).
+  Prefill is the mixture of experts' (262 of 758 ms of a 1,024-token step).
+- A larger `--ctx` loads but fails at the first prompt step: the mixture of experts' scratch at a 1,024-token prompt
+  step (400 MiB) is not in what the server reserves at load.
 
 Checked against transformers (its `qwen4_moe` on main, fp32): tiny checkpoints (`make_tiny.py --arch qwen4_moe`)
 dense and with a sparse budget of 16 tokens, logits within 3.6e-7 and every greedy token equal, on cpu-ref and the

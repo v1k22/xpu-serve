@@ -1048,6 +1048,11 @@ void Graph::validate_segments() const {
         fail(where(Value{static_cast<int32_t>(i), 0}), ": a graph that allows segments ", why...);
     };
     std::vector<char> cache(nodes_.size(), 0);  // KvCache outputs: attention's keys and values only
+    // Where an op reads a cache: Attention's k and v, SparseAttention's k and v and the indexer's keys.
+    const auto reads_cache_at = [](OpKind kind, size_t k) {
+        return (kind == OpKind::Attention && k > 0) ||
+               (kind == OpKind::SparseAttention && (k == 1 || k == 2 || k == 4 || k == 5));
+    };
     for (size_t i = 0; i < nodes_.size(); ++i) {
         const Node& n = nodes_[i];
         cache[i] = n.kind == OpKind::KvCache;
@@ -1061,7 +1066,7 @@ void Graph::validate_segments() const {
             refuse(i, "takes inputs of a row a token, not ", shape_to_string(n.outputs[0].shape));
         }
         for (size_t k = 0; k < n.inputs.size(); ++k) {
-            if (cache[static_cast<size_t>(n.inputs[k].node)] && (n.kind != OpKind::Attention || k == 0)) {
+            if (cache[static_cast<size_t>(n.inputs[k].node)] && !reads_cache_at(n.kind, k)) {
                 refuse(i, "reads a KV cache only through attention");
             }
         }
@@ -1109,6 +1114,13 @@ void Graph::validate_segments() const {
                 }
                 break;
             }
+            case OpKind::SparseAttention:
+                for (const size_t k : {1, 2, 4, 5}) {
+                    if (!cache[static_cast<size_t>(n.inputs[k].node)]) {
+                        refuse(i, "attends sparsely only over KV caches it appends to");
+                    }
+                }
+                break;
             default:
                 break;
         }

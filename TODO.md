@@ -428,8 +428,16 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       (SparseAttention, exact), plain causal attention within its budget; the reference's chat encoding and reply
       parser ported (`chat/qwen4_*`, `ChatTemplate::tokens`, `Tokenizer::encode_ordinary`). Checked against
       transformers fp32 (tiny dense and sparse, real on cpu-ref); q4 GPTQ pack KL 0.097 from fp32, 64 tok/s on the B60
-- [ ] Qwen4: sparse attention on the GPU (an indexer selection and an attention over the selected groups, f16 and i8
-      caches), then contexts past 2,051 tokens on the GPU and the context a B60 holds at each KV format
+- [x] Qwen4: sparse attention on the GPU (`sycl_qsa`: an exact selection of each query's groups and attention over
+      them, f16 and i8 caches); one B60 holds 49,152 tokens with an f16 cache and 90,112 with i8 beside the q4 pack,
+      needles found at 49k and 88.7k, KL from fp32 at 4k windows 0.082 either way
+- [ ] Qwen4 decode past 2,051 tokens: 46 tok/s against 64 with plain attention; the sparse attention is 2.0 ms of a
+      13.9 ms device step at 16k (keep the group keys in a slot instead of recomputing every one each step) and the
+      step waits about 8 ms on the host
+- [ ] Qwen4's sparse attention over the TurboQuant caches (refused by name now) and at other shapes than
+      Qwen4-35B-A3B's (a tiny checkpoint at those shapes for the GPU parity test)
+- [ ] The load-time reservation leaves out ExpertMatMul's scratch at a prompt step (400 MiB at 1,024 tokens on
+      Qwen4-35B-A3B): a `--ctx` that loads can fail at its first prompt step; bill it with the step's memory
 - [ ] Qwen4: its GGUF files (`qwen4exp`, `unsloth/Qwen4-35B-A3B-GGUF`: the n-gram table in a second file, or an engram
       file of another precision; merged hyper-connection, QKV-gate and beta-alpha tensors cut back), and the quants
       past 24 GB on two cards

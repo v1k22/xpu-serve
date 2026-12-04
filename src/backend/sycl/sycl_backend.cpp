@@ -24,6 +24,8 @@
 #include "backend/sycl/sycl_conv.h"
 #include "backend/sycl/sycl_elementwise.h"
 #include "backend/sycl/sycl_matmul.h"
+#include "backend/sycl/sycl_qsa.h"
+#include "backend/sycl/sycl_qsa_index.h"
 #include "backend/sycl/sycl_replay.h"
 #include "graph/elementwise_groups.h"
 #include "quant/quant.h"
@@ -664,7 +666,7 @@ public:
                 if (!launches(i, plan, live)) continue;
                 const OpKind kind = nodes[i].kind;
                 if (kind != OpKind::KvCache && kind != OpKind::Attention && kind != OpKind::CausalConv &&
-                    kind != OpKind::DynamicConv && kind != OpKind::GatedDelta) {
+                    kind != OpKind::DynamicConv && kind != OpKind::GatedDelta && kind != OpKind::SparseAttention) {
                     launch(i, plan, step);
                     continue;
                 }
@@ -1347,6 +1349,7 @@ private:
                 }
                 if (!((kind == OpKind::MatMul && k == 1) || (kind == OpKind::Gather && k == 0) ||
                       (kind == OpKind::ExpertMatMul && k == 1) || (kind == OpKind::Attention && k > 0) ||
+                      (kind == OpKind::SparseAttention && (k == 1 || k == 2 || k == 4 || k == 5)) ||
                       (kind == OpKind::Conv2d && k == 1))) {
                     return false;
                 }
@@ -1356,7 +1359,8 @@ private:
         return any;
     }
 
-    // A quantized KV slot needs every reader of its k / v to be an Attention reading them directly (it decodes them).
+    // A quantized KV slot needs every reader of its k / v to be an Attention (or a SparseAttention's attention, not its
+    // indexer) reading them directly (it decodes them).
     bool attention_reads_only(size_t node, const std::vector<std::vector<std::pair<size_t, size_t>>>& consumers) const {
         for (const auto& out : graph_.outputs()) {
             if (static_cast<size_t>(out.value.node) == node) return false;
@@ -1364,7 +1368,10 @@ private:
         const auto& nodes = graph_.nodes();
         for (const auto& [c, k] : consumers[node]) {
             const int index = nodes[c].inputs[k].index;
-            if (nodes[c].kind != OpKind::Attention || static_cast<int>(k) != index + 1) return false;
+            const OpKind kind = nodes[c].kind;
+            if ((kind != OpKind::Attention && kind != OpKind::SparseAttention) || static_cast<int>(k) != index + 1) {
+                return false;
+            }
         }
         return !consumers[node].empty();
     }
@@ -1572,10 +1579,17 @@ private:
                     break;
                 }
                 case OpKind::SparseAttention: {
-                    const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
-                    fail(where(i), ": sparse attention (a query picking among more than ", a.budget, " tokens) is not ",
-                         "on the GPU yet; up to ", a.budget + a.group - 1, " tokens it is causal attention, which the ",
-                         "model builds for a context of at most that (--ctx ", a.budget + a.group - 1, ")");
+                    need(0, is_f32(0), "f32");
+                    need(1, dt(n.inputs[1]) == DType::F16 || dt(n.inputs[1]) == kKvCodes,
+                         "an f16 or i8 KV cache (an f32 one, --precision f32, is cpu-ref's)");
+                    need(2, dt(n.inputs[2]) == dt(n.inputs[1]), "the dtype of k");
+                    need(3, is_f32(3), "f32");
+                    need(4, is_fp(4), "f16 or f32");
+                    need(5, dt(n.inputs[5]) == dt(n.inputs[4]), "the dtype of the indexer's keys");
+                    need(6, is_f32(6), "f32");
+                    need(7, is_f32(7), "f32");
+                    check_sparse_attention(i);
+                    break;
                 }
                 case OpKind::Sample: {
                     need(0, is_f32(0), "f32");
@@ -3645,6 +3659,8 @@ private:
                 }
                 return;
             }
+            case OpKind::SparseAttention:
+                return sparse_attention(i, in_f32(0), in_f32(3), in_f32(6), in_f32(7), in_shape(0)[0], step, out);
             case OpKind::LayerNorm: {
                 const int64_t width = out_shape.back();
                 with_out([&](auto* y) {  // reads_: x, w, b and, with the Add folded in, its row
@@ -3913,6 +3929,80 @@ private:
             }
         }
         fail(where(i), ": unhandled op");
+    }
+
+    // SparseAttention node i: the kernels (sycl_qsa.h) are built for Qwen4-35B-A3B's shapes; anything else, and a cache
+    // format they do not read, is refused by name.
+    void check_sparse_attention(size_t i) const {
+        using D = sycl_be::QsaDims;
+        const Node& n = graph_.nodes()[i];
+        const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
+        const Dims& q = graph_.type(n.inputs[0]).shape;
+        const Dims& k = graph_.type(n.inputs[1]).shape;
+        const Dims& iq = graph_.type(n.inputs[3]).shape;
+        const bool fits = q[1] == D::kQHeads && q[2] == D::kHeadDim && k[1] == D::kKvHeads && iq[1] == D::kIndexHeads &&
+                          iq[2] == D::kIndexDim && a.group == D::kGroupTokens &&
+                          a.budget == D::kBudgetGroups * D::kGroupTokens && a.rotary_dim <= D::kIndexDim;
+        XS_CHECK(fits, where(i), ": the GPU's sparse attention is built for ", D::kQHeads, " query heads and ",
+                 D::kKvHeads, " KV heads of ", D::kHeadDim, ", an indexer of ", D::kIndexHeads, " heads of ",
+                 D::kIndexDim, ", groups of ", D::kGroupTokens, " and a budget of ",
+                 D::kBudgetGroups * D::kGroupTokens, " tokens (Qwen4-35B-A3B); this one has ", q[1], " and ", k[1],
+                 " of ", q[2], ", ", iq[1], " of ", iq[2], ", ", a.group, " and ", a.budget);
+        if (dt(n.inputs[1]) == kKvCodes) {
+            XS_CHECK(kv_format_.k == quant::KvFormat::I8 && kv_format_.v == quant::KvFormat::I8, where(i),
+                     ": sparse attention reads an f16 or i8 KV cache, not ", quant::kv_format_name(kv_format_.k), " / ",
+                     quant::kv_format_name(kv_format_.v), " (--kv-dtype auto or i8)");
+        }
+    }
+
+    // SparseAttention node i over its sequence's caches: every complete group's indexer key, the queries' choice of
+    // groups, attention over them (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's.
+    void sparse_attention(size_t i, const float* qp, const float* iq, const float* key_norm, const float* inv_freq,
+                          int64_t tokens, const Step& step, float* out) {
+        using D = sycl_be::QsaDims;
+        const Node& n = graph_.nodes()[i];
+        const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
+        const auto slot = [&](size_t k) { return std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[k]).attrs).slot; };
+        const KvBuffers& kv = kv_buffers(slot(1));
+        const KvBuffers& index = kv_buffers(slot(4));
+        const int64_t keys = step.kv_len - kv_base(n.inputs[1]);
+        XS_CHECK(kv_base(n.inputs[1]) == 0 && kv_base(n.inputs[4]) == 0 && tokens <= keys, where(i),
+                 ": sparse attention reads a whole cache");
+        const int64_t groups = keys / a.group, half_dim = index.row;  // a slot of one head, half of a key a row
+        const size_t kg_bytes = align_up(static_cast<size_t>(groups * 2 * half_dim) * sizeof(half));
+        const size_t pos_bytes = align_up(static_cast<size_t>(tokens) * sizeof(int32_t));
+        const size_t sel_bytes = align_up(static_cast<size_t>(tokens * D::kBudgetGroups) * sizeof(int32_t));
+        const size_t kernel_bytes =
+            std::max(sycl_be::qsa_select_scratch_bytes(tokens, groups), sycl_be::qsa_attention_scratch_bytes(tokens));
+        if (log::level() <= log::Level::Debug) {
+            log::debug("sycl: sparse attention T=", tokens, " L=", keys, ": scratch ", kg_bytes, " + ", pos_bytes,
+                       " + ", sel_bytes, " + ", kernel_bytes, " bytes");
+        }
+        char* base = static_cast<char*>(get(kg_bytes + pos_bytes + sel_bytes + kernel_bytes));
+        auto* kg = reinterpret_cast<half*>(base);
+        auto* pos = reinterpret_cast<int32_t*>(base + kg_bytes);
+        auto* sel = reinterpret_cast<int32_t*>(base + kg_bytes + pos_bytes);
+        void* scratch = base + kg_bytes + pos_bytes + sel_bytes;
+        if (index.dtype == DType::F16) {
+            sycl_be::qsa_group_keys(q_, reinterpret_cast<const half*>(index.k.get()),
+                                    reinterpret_cast<const half*>(index.v.get()), key_norm, inv_freq, kg, groups,
+                                    half_dim, a.group, a.rotary_dim, a.eps);
+        } else {
+            sycl_be::qsa_group_keys(q_, reinterpret_cast<const float*>(index.k.get()),
+                                    reinterpret_cast<const float*>(index.v.get()), key_norm, inv_freq, kg, groups,
+                                    half_dim, a.group, a.rotary_dim, a.eps);
+        }
+        sycl_be::qsa_positions(q_, pos, tokens, keys - tokens);
+        sycl_be::qsa_select(q_, iq, kg, pos, sel, tokens, groups, scratch);
+        if (kv.dtype == kKvCodes) {
+            const sycl_be::KvQuantized codes = kv_streams(kv, 0);
+            sycl_be::qsa_attention<void>(q_, qp, nullptr, nullptr, &codes, sel, pos, out, tokens, keys, a.scale,
+                                         scratch);
+        } else {
+            sycl_be::qsa_attention<half>(q_, qp, reinterpret_cast<const half*>(kv.k.get()),
+                                         reinterpret_cast<const half*>(kv.v.get()), nullptr, sel, pos, out, tokens,
+                                         keys, a.scale, scratch);
+        }
     }
 
     // Attention node i's shape for q and k of shapes qs and ks with kv_len keys ([T, R, H, D] q: T * R queries over

@@ -38,8 +38,8 @@ optimized one) and what was measured**; this page says what is supported and how
   tools, thinking, streamed events)
 - ✅ **Language models**: Gemma 4 (E2B, E4B, 26B-A4B), MedGemma 2 (E4B, 26B-A4B), Qwen3.5 / Qwen3.6 / Qwen3.8
   (dense and mixture of experts), Qwen4-35B-A3B (a gated residual of 4 streams, an n-gram embedding from a host
-  table, sparse attention; up to 2,051 tokens on the GPU for now), Ornith-1.5-35B-A3B, SenseNova-Loop-9B (layers run
-  in a loop inside hyper-connections), LFM3, Inkling 2 Mini (a looped mixture of experts without rotary positions)
+  table, sparse attention; 90k tokens of context on one B60), Ornith-1.5-35B-A3B, SenseNova-Loop-9B (layers run in a
+  loop inside hyper-connections), LFM3, Inkling 2 Mini (a looped mixture of experts without rotary positions)
 - ✅ **Image input** (Gemma 4 E2B / E4B / 12B / 26B-A4B / 31B, MedGemma 2 E4B / 26B-A4B, Qwen3.5 / Qwen3.6 /
   Qwen3.8, Qwen3-Omni, Inkling 2 Mini), as base64 `data:` URLs; from a GGUF file with its vision tower's file
   (`mmproj-*.gguf`) too
@@ -110,7 +110,7 @@ Each model's recipe has its commands and numbers.
 | SenseNova-Loop-9B | language | `sensenova/SenseNova-Loop-9B` (gated), `-Preview` | original, q8 / q4 pack | [recipe](model_recipes.md#sensenova-loop-9b) |
 | Qwen3.6-35B-A3B | language, MoE | `Qwen/Qwen3.6-35B-A3B`, `Qwen/Qwen3.6-35B-A3B-FP8` | q4 pack | [recipe](model_recipes.md#qwen36-35b-a3b) |
 | Qwen3.8-27B | language | `Qwen/Qwen3.8-27B`, `Qwen/Qwen3.8-27B-FP8` | q4 pack, GGUF | [recipe](model_recipes.md#qwen38-27b), [GGUF](model_recipes.md#qwen38-27b-gguf) |
-| Qwen4-35B-A3B | language, MoE | `Qwen/Qwen4-35B-A3B` | q4 pack (up to 2,051 tokens on the GPU) | [recipe](model_recipes.md#qwen4-35b-a3b) |
+| Qwen4-35B-A3B | language, MoE | `Qwen/Qwen4-35B-A3B` | q4 pack | [recipe](model_recipes.md#qwen4-35b-a3b) |
 | Ornith-1.5-35B-A3B | language, MoE | `ornith-ai/Ornith-1.5-35B-A3B`, `-FP8`, `-GGUF` | q4 pack, GGUF Q4_K_M | [recipe](model_recipes.md#ornith-15-35b-a3b), [GGUF](model_recipes.md#ornith-15-35b-a3b-gguf) |
 | LFM3-1.7B | language | `LiquidAI/LFM3-1.7B` | original, q8 / q4 pack | [recipe](model_recipes.md#lfm3-17b) |
 | Qwen3-0.6B to 32B, Qwen3-30B-A3B | language (30B-A3B: MoE) | `Qwen/Qwen3-8B`, `Qwen/Qwen3-30B-A3B`, ... | original, q8 / q4 pack | [recipe](model_recipes.md#qwen3-06b-to-32b-30b-a3b) |

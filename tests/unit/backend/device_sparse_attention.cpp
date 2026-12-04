@@ -1,0 +1,221 @@
+// Qwen4's sparse attention (SparseAttention) on the GPU against cpu-ref's fp64 op, over Qwen4-35B-A3B's shapes and
+// past its budget (2,048 tokens), so queries drop groups: an f16 and an int8 cache, prefill chunks then decode steps,
+// and two sequences stepped together (run_segments). The indexer's keys are built so that every query's ranking of
+// the groups has gaps far wider than f16 rounding (the GPU scores f16 group keys, cpu-ref f64 ones): the choice is
+// the same on both, and the outputs differ by the cache's rounding alone.
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "device_test_support.h"
+#include "quant/kv_format.h"
+#include "util/error.h"
+#include "util/half.h"
+
+using namespace xs;
+using namespace xs::graph;
+namespace dev = xs::test::device;
+
+namespace {
+
+constexpr int64_t kHeads = 16, kKvHeads = 2, kDim = 256, kIndexHeads = 4, kIndexDim = 128, kHalf = 64;
+constexpr int64_t kGroup = 4, kBudget = 2048, kRotary = 64;
+
+Graph sparse_graph(bool segmented) {
+    Graph g;
+    if (segmented) g.allow_segments();
+    const int slot = g.add_kv_slot(kKvHeads, kDim, 0, "layer0");
+    const int index = g.add_kv_slot(1, kHalf, 0, "layer0.indexer");
+    const Value q = g.input("q", DType::F32, {kT, kHeads, kDim});
+    const auto [k, v] = g.kv_cache(slot, g.input("k", DType::F32, {kT, kKvHeads, kDim}),
+                                   g.input("v", DType::F32, {kT, kKvHeads, kDim}));
+    const Value iq = g.input("iq", DType::F32, {kT, kIndexHeads, kIndexDim});
+    const auto [ik, iv] =
+        g.kv_cache(index, g.input("ik", DType::F32, {kT, 1, kHalf}), g.input("iv", DType::F32, {kT, 1, kHalf}));
+    HostTensor key_norm(DType::F32, {kIndexDim});
+    for (int64_t c = 0; c < kIndexDim; ++c)
+        key_norm.data<float>()[c] = c < kHalf ? 0.5f + 0.01f * c : 1.0f;
+    HostTensor inv_freq(DType::F32, {kRotary / 2});
+    for (int64_t i = 0; i < kRotary / 2; ++i) {
+        inv_freq.data<float>()[i] = static_cast<float>(std::pow(1e7, -2.0 * i / kRotary));
+    }
+    SparseAttentionAttrs a;
+    a.scale = 1.0f / 16.0f;
+    a.budget = kBudget;
+    a.group = kGroup;
+    a.eps = 1e-6f;
+    a.rotary_dim = kRotary;
+    g.output("out", g.sparse_attention(q, k, v, iq, ik, iv, g.constant(std::move(key_norm)),
+                                       g.constant(std::move(inv_freq)), a));
+    return g;
+}
+
+float f16_exact(float x) {
+    return f16_to_f32(f32_to_f16(x));
+}
+
+// The inputs of a sequence's tokens [first, first + count): random q, k, v; indexer keys whose groups score 4 a_g
+// against every query (a_g a permutation of evenly spaced values), so rankings have gaps of 3.6 / groups.
+struct Inputs {
+    explicit Inputs(uint32_t seed, int64_t tokens) : rng(seed) {
+        const int64_t groups = tokens / kGroup + 1;
+        std::vector<int64_t> perm(static_cast<size_t>(groups));
+        std::iota(perm.begin(), perm.end(), 0);
+        std::shuffle(perm.begin(), perm.end(), std::mt19937(seed));
+        for (int64_t g = 0; g < groups; ++g) {
+            score.push_back(f16_exact(0.05f + 0.9f * static_cast<float>(perm[static_cast<size_t>(g)]) / groups));
+        }
+        std::mt19937 noise(seed + 1);
+        std::uniform_real_distribution<float> d(-0.3f, 0.3f);
+        for (int64_t c = 0; c < kHalf; ++c)
+            shared_rot.push_back(f16_exact(d(noise)));  // the same in every row
+    }
+    TensorMap step(int64_t first, int64_t count, quant::KvFormats kv, TensorMap* reference) {
+        TensorMap in;
+        in["q"] = rng.uniform(DType::F32, {count, kHeads, kDim});
+        in["k"] = rng.uniform(DType::F32, {count, kKvHeads, kDim});
+        in["v"] = rng.uniform(DType::F32, {count, kKvHeads, kDim});
+        HostTensor iq(DType::F32, {count, kIndexHeads, kIndexDim}), ik(DType::F32, {count, 1, kHalf}),
+            iv(DType::F32, {count, 1, kHalf});
+        std::fill_n(iq.data<float>(), iq.numel(), 0.0f);
+        for (int64_t t = 0; t < count; ++t) {
+            for (int64_t h = 0; h < kIndexHeads; ++h)
+                iq.data<float>()[(t * kIndexHeads + h) * kIndexDim + kHalf] = 1;
+            const float a = score[static_cast<size_t>((first + t) / kGroup)];
+            for (int64_t c = 0; c < kHalf; ++c)
+                ik.data<float>()[t * kHalf + c] = shared_rot[static_cast<size_t>(c)];
+            std::fill_n(iv.data<float>() + t * kHalf, kHalf, 0.0f);
+            iv.data<float>()[t * kHalf] = a;
+            iv.data<float>()[t * kHalf + 1] = f16_exact(std::sqrt(1.0f - a * a));
+        }
+        in["iq"] = iq;
+        in["ik"] = ik;
+        in["iv"] = iv;
+        *reference = in;
+        for (const auto& [name, format] : {std::pair{"k", kv.k}, std::pair{"v", kv.v}}) {
+            HostTensor stored = in.at(name).clone();  // what the GPU's cache keeps
+            if (format != quant::KvFormat::Float) {
+                quant::round_trip_kv(format, stored.data<float>(), stored.numel() / kDim, kDim);
+            } else {
+                for (int64_t i = 0; i < stored.numel(); ++i)
+                    stored.data<float>()[i] = f16_exact(stored.data<float>()[i]);
+            }
+            (*reference)[name] = stored;
+        }
+        return in;
+    }
+    test::TensorRng rng;
+    std::vector<float> score, shared_rot;
+};
+
+test::Tensor64 to64(const HostTensor& t) {
+    return test::to_f64(t);
+}
+
+const std::vector<int64_t> kSteps{512, 512, 512, 512, 512, 64, 1, 1, 3, 1};
+
+// `b`'s rows from `at` equal to `a`'s, bit for bit.
+bool rows_equal(const HostTensor& b, int64_t at, const HostTensor& a) {
+    const size_t row = static_cast<size_t>(a.numel() / a.dim(0)) * sizeof(float);
+    return std::memcmp(b.data<float>() + at * (a.numel() / a.dim(0)), a.data<float>(), row * a.dim(0)) == 0;
+}
+
+HostTensor concat_rows(const HostTensor& a, const HostTensor& b) {
+    Dims shape = a.shape();
+    shape[0] += b.dim(0);
+    HostTensor out(DType::F32, shape);
+    std::memcpy(out.data<float>(), a.data<float>(), a.nbytes());
+    std::memcpy(out.data<float>() + a.numel(), b.data<float>(), b.nbytes());
+    return out;
+}
+
+// One sequence through kSteps on the GPU and on cpu-ref (over the values the GPU's cache keeps).
+void one_sequence(quant::KvFormats kv, uint32_t seed) {
+    SessionOptions o = dev::options(4096);
+    o.kv = kv;
+    const auto gpu = dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, o);
+    SessionOptions ro;
+    ro.precision = DType::F32;
+    ro.max_context = 4096;
+    const auto cpu = make_backend("cpu-ref")->compile(sparse_graph(false), test::MemoryWeights{}, ro);
+    Inputs inputs(seed, 4096);
+    int64_t first = 0;
+    for (const int64_t count : kSteps) {
+        TensorMap reference, out, expected;
+        const TensorMap in = inputs.step(first, count, kv, &reference);
+        gpu->run(in, out);
+        cpu->run(reference, expected);
+        first += count;
+        CAPTURE(first);
+        CHECK(dev::close(str_cat("sparse attention ", quant::kv_formats_name(kv)), out.at("out"),
+                         to64(expected.at("out")), dev::Tolerance{2e-3, 2e-3}));
+    }
+}
+
+}  // namespace
+
+TEST_SUITE("device sparse attention" * doctest::skip(!dev::enabled())) {
+    TEST_CASE("sparse attention past its budget over an f16 cache, prefill chunks then decode steps") {
+        if (!dev::is_f16()) return;  // an f32 cache is cpu-ref's (checked below)
+        one_sequence({}, 41);
+    }
+    TEST_CASE("sparse attention over an int8 cache") {
+        if (!dev::is_f16()) return;
+        one_sequence({quant::KvFormat::I8, quant::KvFormat::I8}, 42);
+    }
+    TEST_CASE("sparse attention refuses an f32 cache and the TurboQuant formats by name") {
+        if (dev::is_f16()) {
+            SessionOptions o = dev::options(4096);
+            o.kv = {quant::KvFormat::Turbo4, quant::KvFormat::Turbo4};
+            CHECK_THROWS_WITH_AS(dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, o),
+                                 doctest::Contains("an f16 or i8 KV cache"), Error);
+        } else {
+            CHECK_THROWS_WITH_AS(dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, dev::options()),
+                                 doctest::Contains("an f16 or i8 KV cache"), Error);
+        }
+    }
+    TEST_CASE("two sequences stepped together equal each stepped alone") {
+        if (!dev::is_f16()) return;
+        SessionOptions o = dev::options(4096);
+        o.sequences = 2;
+        const auto together = dev::backend().compile(sparse_graph(true), test::MemoryWeights{}, o);
+        const auto alone = dev::backend().compile(sparse_graph(true), test::MemoryWeights{}, o);
+        Inputs a(7, 4096), b(8, 4096);
+        // Sequence 0 is long enough to drop groups; sequence 1 joins with a shorter cache.
+        const std::vector<std::pair<int64_t, int64_t>> steps{{1024, 0}, {1024, 300}, {100, 2}, {1, 1}, {2, 1}};
+        int64_t first_a = 0, first_b = 0;
+        together->use(0);
+        alone->use(0);
+        for (const auto& [ca, cb] : steps) {
+            TensorMap ra, rb;
+            const TensorMap ia = a.step(first_a, ca, {}, &ra);
+            const TensorMap ib = cb > 0 ? b.step(first_b, cb, {}, &rb) : TensorMap{};
+            TensorMap out_a, out_b, out;
+            alone->use(0);
+            alone->run(ia, out_a);
+            if (cb > 0) {
+                alone->use(1);
+                alone->run(ib, out_b);
+                TensorMap joined;
+                for (const auto& [name, t] : ia)
+                    joined[name] = concat_rows(t, ib.at(name));
+                const Segment segs[] = {{0, ca}, {1, cb}};
+                together->run_segments(0, segs, joined, out, {});
+                CHECK(rows_equal(out.at("out"), 0, out_a.at("out")));
+                CHECK(rows_equal(out.at("out"), ca, out_b.at("out")));
+            } else {
+                together->use(0);
+                together->run(ia, out);
+                CHECK(rows_equal(out.at("out"), 0, out_a.at("out")));
+            }
+            first_a += ca;
+            first_b += cb;
+        }
+    }
+}
