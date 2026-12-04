@@ -1557,6 +1557,17 @@ Over all its files: 15 to 21 tok/s decode, 25 to 47 with MTP.
 On an Arc B390 the Q4_0 file decodes at 6.4 tok/s and at 17.4 with MTP (k = 6, 2.7 times; 17.2 at k = 5): a verify
 of up to 8 rows costs about one decode step there.
 
+On two cards, files larger than one holds: the Q8_0 file (29.05 GB; a 30 GB pack with the vision tower) with its
+layers split across both B60s (docs/decisions/0045):
+
+```bash
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1
+```
+
+Measured with layers 0-49 on GPU.0 and 50-63 and the head on GPU.1 (`--split-layers 50`, `--no-vision`, `--ctx 8192`:
+20.6 and 6.7 GiB of weights), greedy: decode 13.6 tok/s (a prompt of 512 tokens and six chat prompts alike), the
+prompt of 512 tokens at 759 tok/s.
+
 ### Ornith-1.5-35B-A3B GGUF
 
 [ornith-ai/Ornith-1.5-35B-A3B-GGUF](https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B-GGUF) (`qwen35moe`): five

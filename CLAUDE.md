@@ -887,7 +887,7 @@ Hugging Face safetensors (8.1 first, if it does not).
   drafter (`dspark-*.gguf`) and vision tower (`mmproj-*.gguf`, the bf16 one) for an `inkling2` or `inkling2_loop`
   file (the drafter when the repository has one).
 - A model split across devices (`--devices`, docs/decisions/0046) runs one device at a time: memory, not speed (a
-  hand-over or two a step through pageable host memory, about 0.5 to 0.8 ms of a decode step on the B60s). Language
+  hand-over or two a step through pageable host memory, about 0.5 to 1.1 ms of a decode step each on the B60s). Language
   models only; the cuts follow the `layers.<i>` labels, and a layer that reads another's KV cache (Gemma 4's KV-shared
   layers) stays on that layer's device. The automatic split sees each card's whole memory, not what another process
   holds (`--split` then). A program without layers (a drafter's) runs whole on one device, holding a copy of a weight

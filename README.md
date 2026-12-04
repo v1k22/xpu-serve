@@ -346,14 +346,14 @@ with the last one is reused, at the cost of context ([docs/decisions/0037](docs/
 A model whose weights do not fit one card runs with its layers split across several, `--devices GPU.0,GPU.1` (on
 `serve`, `run`, `bench` and `perplexity`): the first card holds layers [0, k) with their KV cache, the next the rest,
 and the hidden state goes from one to the next once a step. One card works at a time, so this buys memory, not speed
-(a hand-over costs well under a millisecond of a decode step), and the output is the same as on one card. The cuts
+(a hand-over costs about a millisecond of a decode step), and the output is the same as on one card. The cuts
 leave the most room on the card with the least, the weights and each layer's KV cache at `--ctx` counted; `--split
 3,1` (shares of the layers) or `--split-layers 20` set them, for instance when another process holds part of a card.
 Each card's share of `--ctx` is reserved at load and refused by name when it does not fit
 ([docs/decisions/0046](docs/decisions/0046-pipeline-split.md)).
 
 ```bash
-xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1 --ctx 65536
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 13.6 tok/s
 ```
 
 ## APIs

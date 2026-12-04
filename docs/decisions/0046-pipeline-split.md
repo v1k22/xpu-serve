@@ -74,6 +74,17 @@ are the greedy tokens.
 | f32 decode | 21.6 tok/s | 21.1 tok/s (+1.3 ms a step) | 21.2 tok/s (+0.8 ms a step) |
 | f32 prompt of 512 | 1391 tok/s | 1294 tok/s (+27 ms) | 1348 tok/s (+12 ms) |
 
+Gemma 4 E4B (Q8_0 GGUF, 42 layers of which the last 18 share the KV cache of layers 22 and 23; output layer tied):
+the planner put layers 0-16 (f32: 0-15) and the head on GPU.0; logits bit-identical at f16 and f32 over 64 steps,
+greedy tokens equal; decode 49.1 against 44.3 tok/s at f16 (+2.2 ms a step: two hand-overs, and the per-layer inputs
+handed on with the residual stream), the prompt of 512 tokens 2727 against 2420 tok/s.
+
+Qwen3.8-27B Q8_0 (`unsloth/Qwen3.8-27B-GGUF:Q8_0`, a 30 GB pack: more than one card holds) on both cards, layers
+0-49 on GPU.0 and 50-63 with the head on GPU.1 (`--split-layers 50`: another server held about 10 GB of GPU.1),
+`--ctx 8192`: GPU.0 held 20.6 GiB of weights, GPU.1 6.7 GiB. Served through `serve` and answered; `bench` gave a
+prompt of 512 tokens at 759 tok/s and decode at 13.6 tok/s (128 tokens; six chat prompts alike, 13.6 tok/s), about
+390 GB/s of weights read a token, near one B60's bandwidth: a split model decodes as one card holding it would.
+
 A hand-over costs about 0.5 to 0.8 ms of a decode step (the outputs' download and the next stage's uploads from
 pageable host memory, each with a wait, and the next stage's launches no longer hidden behind the last one's work), and
 2.5 to 6 ms of a 256-token chunk. The transport alone (a [T, 5120] f32 value, `xfer.cpp` outside the repo):

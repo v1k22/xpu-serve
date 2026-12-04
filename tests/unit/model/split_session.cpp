@@ -702,4 +702,76 @@ TEST_SUITE("split") {
         CHECK(two_timed.tokens == one_timed.tokens);
         CHECK(cos_min > (dev::is_f16() ? 0.995 : 0.9999));
     }
+
+    TEST_CASE("a language model split across GPUs against one GPU: the engine's tokens, speculating with its drafter") {
+        const char* dir = env("XS_SPLIT_ENGINE_DIR");
+        const char* devices = env("XS_SPLIT_DEVICES");
+        if (dir == nullptr || devices == nullptr || !xs::test::device::enabled()) return;
+        namespace dev = xs::test::device;
+        const auto tokenizer = tok::Tokenizer::load(dir);
+        const std::vector<std::string> texts = {
+            "Explain how a refrigerator keeps food cold.", "What were the main causes of the First World War?",
+            "Write a Python function that returns the n-th Fibonacci number.", "Compare TCP and UDP briefly."};
+        // Each prompt's greedy tokens and the decode time, on one GPU (`plan` empty) or split.
+        const auto generate = [&](const std::optional<split::Plan>& plan, double& decode_ms, int& rounds) {
+            auto model = load_model(dir, speculating());
+            const Speculation& spec = *model->speculation();
+            const graph::Graph* programs[] = {&model->graph(), &spec.prefill_graph(), &spec.verify_graph(),
+                                              &spec.draft_graph()};
+            SessionOptions o = dev::options(4096);
+            o.rewind_tokens = 4;
+            o.max_step_tokens = {0, 512, 4, 0};
+            if (plan) o.device.clear();
+            auto session = plan ? split::compile(dev::backend(), programs, model->weights(), o, *plan)
+                                : dev::backend().compile(programs, model->weights(), o);
+            EngineOptions eo;
+            eo.max_context = 4096;
+            eo.prefill_chunk = 512;
+            eo.spec_k = 3;
+            Engine engine(std::move(model), std::move(session), EncoderSessions{}, eo);
+            std::vector<std::vector<int32_t>> out;
+            decode_ms = 0;
+            rounds = 0;
+            for (int pass = 0; pass < 2; ++pass) {  // the first pass compiles the kernels
+                out.clear();
+                for (const std::string& t : texts) {
+                    const GenerateResult r = engine.generate(greedy(tokenizer->encode(t), 128), {});
+                    out.push_back(r.tokens);
+                    if (pass == 1) {
+                        decode_ms += r.stats.decode_ms;
+                        rounds += r.stats.spec_rounds;
+                    }
+                }
+            }
+            return out;
+        };
+        double one_ms = 0, two_ms = 0;
+        int one_rounds = 0, two_rounds = 0;
+        const std::vector<std::vector<int32_t>> one = generate(std::nullopt, one_ms, one_rounds);
+        split::Request request;  // the devices as given: one device twice is a split too, for a test
+        for (size_t pos = 0; pos <= std::string_view(devices).size();) {
+            const std::string_view rest = std::string_view(devices).substr(pos);
+            const size_t comma = std::min(rest.find(','), rest.size());
+            request.devices.emplace_back(rest.substr(0, comma));
+            pos += comma + 1;
+        }
+        auto probe = load_model(dir, speculating());
+        const Speculation& spec = *probe->speculation();
+        const graph::Graph* programs[] = {&probe->graph(), &spec.prefill_graph(), &spec.verify_graph(),
+                                          &spec.draft_graph()};
+        SessionOptions o = dev::options(4096);
+        o.device.clear();
+        o.max_step_tokens = {0, 512, 4, 0};
+        const split::Plan plan = split::plan(programs, {}, probe->weights(), o, request, dev::backend().devices());
+        probe.reset();
+        const std::vector<std::vector<int32_t>> two = generate(plan, two_ms, two_rounds);
+        size_t tokens = 0;
+        for (const auto& t : one)
+            tokens += t.size();
+        MESSAGE(plan.describe(), ": ", tokens, " greedy tokens speculating, the same split: ", one == two, "; decode ",
+                tokens / one_ms * 1000.0, " tok/s on one device, ", tokens / two_ms * 1000.0, " split; rounds ",
+                one_rounds, " and ", two_rounds);
+        CHECK(one == two);
+        CHECK(one_rounds == two_rounds);
+    }
 }
