@@ -278,18 +278,6 @@ std::string folder_identity(const fs::path& dir) {
 
 // `dir` made by `make` in a partial directory renamed into place when whole, under a lock, unless `current`: an
 // interrupted run or a second process never leaves or reads half of it.
-void build_once(const fs::path& dir, const std::function<bool()>& current,
-                const std::function<void(const fs::path&)>& make) {
-    if (current()) return;
-    FileLock lock(dir.string() + ".lock");
-    if (current()) return;
-    const fs::path partial = dir.string() + ".partial";
-    fs::remove_all(partial);
-    fs::remove_all(dir);
-    make(partial);
-    fs::rename(partial, dir);
-}
-
 // A GGUF file's pack in xpu-serve's cache. A repository's files at a commit are filed under it and imported once
 // (an image pipeline's DiT again when its pipeline's or text encoder's repository moves to another commit); files the
 // user named, under the model file's canonical path, imported again when one of them changes.
@@ -362,9 +350,23 @@ SourceFiles source_files(const ModelSpec& spec, FileRole role, const SourceOptio
     return spec.hf.empty() ? local_files(spec, role, o) : hub_files(spec, role, o);
 }
 
+void build_once(const fs::path& dir, const std::function<bool()>& current,
+                const std::function<void(const fs::path&)>& make) {
+    if (current()) return;
+    FileLock lock(dir.string() + ".lock");
+    if (current()) return;
+    const fs::path partial = dir.string() + ".partial";
+    fs::remove_all(partial);
+    fs::remove_all(dir);
+    make(partial);
+    fs::rename(partial, dir);
+}
+
 ModelSource model_dir(const SourceFiles& s, const SourceOptions& o) {
     ModelSource m;
     m.name = s.name;
+    m.folder = s.folder;
+    m.commit = s.commit;
     if (!s.gguf.empty()) {
         m.dir = gguf_pack(s, o);
         return m;

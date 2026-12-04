@@ -85,7 +85,9 @@ APIs look; the numbers live here.
   `~/models/<name>` below is a pack `convert` writes. `xpu-serve` is the installed binary
   ([README, Build](README.md#build)).
 - **Reference** is the original checkpoint with nothing lossy: weights and KV cache in f16, no drafter. It needs
-  about two bytes of GPU memory per weight; where a model is larger than a 24 GB card, the recipe says so.
+  about two bytes of GPU memory per weight; where a model is larger than a 24 GB card, the recipe says so, and
+  `serve -hf` (and `run`, `bench`) converts it once to a q4 pack in xpu-serve's cache and serves that
+  ([README, Downloading models](README.md#downloading-models--hf)).
 - **Optimized** is the setting the measurements below recommend, in this order of steps:
   1. **A pack.** `xpu-serve convert` writes the checkpoint with its matmul weights quantized. On the Arc Pro B60, q8
      decodes 1.5 to 1.7 times faster than f16 with no measurable quality loss; q4 decodes about twice as fast, its
@@ -928,7 +930,14 @@ layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text. A reasoning 
 unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head. Its GGUF files:
 [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
 
-Optimized (the release's 114 GB do not fit; a q4 pack's 21.1 GB of device weights fit one 24 GB card):
+Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
+below in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts take 10 seconds):
+
+```bash
+xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU
+```
+
+Optimized (a q4 pack's 21.1 GB of device weights fit one 24 GB card):
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4 --quant q4

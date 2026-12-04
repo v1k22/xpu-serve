@@ -32,8 +32,6 @@ std::vector<std::string> split_list(std::string_view text) {
     return out;
 }
 
-// What a weight takes on a device: float weights in the session's precision (an FP8 or NVFP4 checkpoint's decoded to
-// it), a pack's and a GGUF file's codes as stored.
 int64_t device_bytes(const TensorView& v, DType precision) {
     const int64_t n = v.numel();
     const int64_t f = precision == DType::F32 ? 4 : 2;
@@ -418,6 +416,10 @@ Plan plan(std::span<const Graph* const> programs, std::span<const Graph* const> 
         }
     }
     return best->plan;
+}
+
+int64_t weight_bytes(const TensorView& v, DType precision) {
+    return device_bytes(v, precision);
 }
 
 }  // namespace xs::split

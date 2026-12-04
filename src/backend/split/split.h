@@ -93,5 +93,8 @@ Plan plan(std::span<const graph::Graph* const> programs, std::span<const graph::
 std::vector<DeviceBill> bills(std::span<const graph::Graph* const> programs,
                               std::span<const graph::Graph* const> encoders, const WeightStore& weights,
                               const SessionOptions& options, const Plan& plan);
+// What a weight takes on a device: float weights in `precision` (an FP8 or NVFP4 checkpoint's decoded to it), a
+// pack's and a GGUF file's codes as stored.
+int64_t weight_bytes(const TensorView& v, DType precision);
 
 }  // namespace xs::split

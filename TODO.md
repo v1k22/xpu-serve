@@ -434,9 +434,11 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] Qwen4: sparse attention on the GPU (`sycl_qsa`: an exact selection of each query's groups and attention over
       them, f16 and i8 caches); one B60 holds 49,152 tokens with an f16 cache and 90,112 with i8 beside the q4 pack,
       needles found at 49k and 88.7k, KL from fp32 at 4k windows 0.082 either way
-- [ ] `serve -hf <release>` for a release whose weights do not fit the device(s) (Qwen4-35B-A3B's 73 GB, MedGemma 2
-      26B-A4B, Qwen3.6-35B-A3B, Gemma 4 31B): convert once into the cache as `convert` would (q4), then serve from
-      there, as a GGUF file is imported; the rule in CLAUDE.md section 9. Today such a release does not load
+- [x] `serve -hf <release>` for a language model whose weights do not fit the device(s): converted once into the
+      cache as `convert` would (q4, GPTQ), then served from there (`hub/fit_devices`; Qwen4-35B-A3B: 24 minutes the
+      first time on a B60, 10 s after); the rule in CLAUDE.md section 9
+- [ ] The same for the other kinds of model too large for a card (an image pipeline's DiT, a policy): today only a
+      language model's checkpoint is converted by itself
 - [x] Qwen4's gated residual fused: GatedStreamRead, GatedStreamWrite, RmsNorm with a weight a stream (a 1,024-token
       prompt step 758 to 622 ms on the B60, decode at 16k 46 to 52 tok/s, KL from fp32 unchanged)
 - [ ] Qwen4 decode past 2,051 tokens: 46 tok/s against 64 with plain attention; the sparse attention is 2.0 ms of a

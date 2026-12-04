@@ -30,6 +30,7 @@
 #include "image/encode.h"
 #include "imagegen/runner.h"
 #include "imagegen/service.h"
+#include "hub/fit_devices.h"
 #include "hub/model_source.h"
 #include "models/letter_readout/letter_readout.h"
 #include "models/policy.h"
@@ -447,7 +448,18 @@ hub::ModelSource model_arg(const Args& a, const char* command) {
         fail("usage: xpu-serve ", command, " <model-dir | file.gguf> [options], or xpu-serve ", command,
              " --hf <org/name[:QUANT]> [options]");
     }
-    return hub::resolve_model(spec, hub::FileRole::Model, source_options());
+    const hub::ModelSource model = hub::resolve_model(spec, hub::FileRole::Model, source_options());
+    // A language model's checkpoint from the Hub that does not fit the device(s): its q4 pack, converted once
+    // (CLAUDE.md section 9).
+    const ServiceOptions so = service_options(a);
+    hub::FitOptions fit;
+    fit.backend = so.backend;
+    fit.devices = so.split.devices.empty() ? std::vector<std::string>{} : so.split.devices;
+    if (fit.devices.empty() && !so.session.device.empty()) fit.devices = {so.session.device};
+    fit.precision = so.session.precision;
+    fit.vision = so.vision;
+    fit.converter = std::string("xpu-serve ") + XS_VERSION;
+    return hub::fit_devices(model, fit, source_options());
 }
 
 bool wants_help(const Args& a, const char* command, const char* summary) {

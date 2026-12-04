@@ -10,6 +10,7 @@
 // pipeline and its text encoder's file, found as pipeline_source.h says. docs/decisions/0021, 0030, 0031, 0042.
 
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -67,11 +68,17 @@ SourceFiles source_files(const ModelSpec& spec, FileRole role, const SourceOptio
 struct ModelSource {
     std::filesystem::path dir;  // what serve, run, bench and convert read
     std::string name;           // SourceFiles::name
+    std::string folder;         // SourceFiles::folder and commit: a repository's checkpoint at a commit (-hf)
+    std::string commit;
 };
 // The directory a command reads for `files`: a checkpoint's own (or a folder of links to it and its companions), or a
 // GGUF file's pack.
 ModelSource model_dir(const SourceFiles& files, const SourceOptions& options);
 // model_dir(source_files(...)).
 ModelSource resolve_model(const ModelSpec& spec, FileRole role, const SourceOptions& options);
+// `dir` made once by `make` (into a partial directory renamed into place), under a lock other processes wait on; made
+// again when `current` says it is not.
+void build_once(const std::filesystem::path& dir, const std::function<bool()>& current,
+                const std::function<void(const std::filesystem::path&)>& make);
 
 }  // namespace xs::hub
