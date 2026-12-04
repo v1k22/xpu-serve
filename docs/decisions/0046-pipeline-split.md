@@ -83,7 +83,9 @@ Qwen3.8-27B Q8_0 (`unsloth/Qwen3.8-27B-GGUF:Q8_0`, a 30 GB pack: more than one c
 0-49 on GPU.0 and 50-63 with the head on GPU.1 (`--split-layers 50`: another server held about 10 GB of GPU.1),
 `--ctx 8192`: GPU.0 held 20.6 GiB of weights, GPU.1 6.7 GiB. Served through `serve` and answered; `bench` gave a
 prompt of 512 tokens at 759 tok/s and decode at 13.6 tok/s (128 tokens; six chat prompts alike, 13.6 tok/s), about
-390 GB/s of weights read a token, near one B60's bandwidth: a split model decodes as one card holding it would.
+390 GB/s of weights read a token, near one B60's bandwidth: a split model decodes as one card holding it would. With
+its MTP head (`--spec mtp`, `--split-layers 42`: the head and the MTP head on GPU.0) 32.5 tok/s over six chat prompts,
+2.82 tokens a verify.
 
 A hand-over costs about 0.5 to 0.8 ms of a decode step (the outputs' download and the next stage's uploads from
 pageable host memory, each with a wait, and the next stage's launches no longer hidden behind the last one's work), and
@@ -100,7 +102,10 @@ pageable host memory, each with a wait, and the next stage's launches no longer 
 - One device works at a time: a split model decodes at about the speed of one card holding it, less a hand-over or
   two a step. Overlapping the devices (a later stage of one request with an earlier stage of the next) is not done.
 - The planner's bill is an estimate (weights as stored, the KV cache at `--ctx`); it does not see other processes on
-  a card (Level Zero's free memory reports the whole card), so a card shared with another server wants `--split`.
+  a card (Level Zero's free memory reports the whole card), and neither does the backend's own check, which leaves
+  1/128 of a card to the driver: a card filled to within 1.3 GiB of that count lost the device
+  (`UR_RESULT_ERROR_DEVICE_LOST`, at load once and mid-run once) where the same model with four more layers on the
+  other card ran. A card shared with another server, or filled by hand with `--split-layers`, wants room to spare.
 - Weights read on two devices are held twice (an output layer tied to the embedding when the head goes to the last
   device, which the planner avoids; an assistant reading the target's embedding beside the target's last layers).
 - The devices' sessions compile one after another.

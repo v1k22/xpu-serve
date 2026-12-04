@@ -1566,7 +1566,9 @@ xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1
 
 Measured with layers 0-49 on GPU.0 and 50-63 and the head on GPU.1 (`--split-layers 50`, `--no-vision`, `--ctx 8192`:
 20.6 and 6.7 GiB of weights), greedy: decode 13.6 tok/s (a prompt of 512 tokens and six chat prompts alike), the
-prompt of 512 tokens at 759 tok/s.
+prompt of 512 tokens at 759 tok/s. With the file's MTP head (`--spec mtp`, 3 drafts a round; `--split-layers 42`:
+the head and the MTP head on GPU.0, 18.8 and 8.3 GiB of weights): 32.5 tok/s over the six chat prompts, 2.82 tokens a
+verify.
 
 ### Ornith-1.5-35B-A3B GGUF
 
