@@ -577,8 +577,10 @@ The long form, with the commands and what went wrong when Qwen 3 was added: [doc
    tables, and the loaded pack hands the same graph Q8 / Q4 weights. Only weights the model reads on the host (like
    Qwen3.5's norm weights or Gemma 4's per-layer embedding table) must stay out of matmuls and gathers, which they
    already are. Check quality with the parity test on a pack (`XS_TEST_MODEL_DIR=<pack>`).
-9. Update TODO.md, this file's map, and for a change users see README (what is supported) and model_recipes.md (the
-   model's commands and what was measured).
+9. Run `xpu-serve serve -hf <org/name>` on the target card(s) as a user would, with no other step (section 9:
+   every model serves straight from `-hf`), and lead the recipe with that command.
+10. Update TODO.md, this file's map, and for a change users see README (what is supported) and model_recipes.md
+    (the model's commands and what was measured).
 
 ### 8.2 Add a graph op
 
@@ -735,6 +737,12 @@ Hugging Face safetensors (8.1 first, if it does not).
   fp32 parity test. A speed change must keep parity.
 - **Refuse by name, never degrade silently**: unknown config keys that change the math, unsupported request fields,
   unknown backend options all fail with a message naming the thing.
+- **Every model we enable serves straight from `-hf`, by default.** `xpu-serve serve -hf <org/name>` (and `run`,
+  `bench`) with the repository the model was enabled from, its release and its GGUF repository when that is enabled
+  too, works on the hardware its recipe targets with no other step and no extra flag: a GGUF file is imported into
+  the cache once; a release whose weights do not fit the device(s) is converted once into the cache as `convert`
+  would write it by default (q4), then served from there. Each recipe leads with that command, and a model is not
+  done until it has been run that way.
 - Errors: throw `xs::Error` via `fail(...)` / `XS_CHECK(cond, ...)` with a message that says what and where.
 - Style: `.clang-format` (4-space indent, 120 columns). Comments say what the code cannot: a contract, a unit, a
   non-obvious why. No history or measurements in comments; those go in commit messages and `docs/decisions/`.
