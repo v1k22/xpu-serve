@@ -1558,7 +1558,7 @@ On an Arc B390 the Q4_0 file decodes at 6.4 tok/s and at 17.4 with MTP (k = 6, 2
 of up to 8 rows costs about one decode step there.
 
 On two cards, files larger than one holds: the Q8_0 file (29.05 GB; a 30 GB pack with the vision tower) with its
-layers split across both B60s (docs/decisions/0045):
+layers split across both B60s (docs/decisions/0046):
 
 ```bash
 xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1
