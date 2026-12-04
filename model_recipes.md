@@ -42,6 +42,7 @@ APIs look; the numbers live here.
   - [Ornith-1.5-35B-A3B GGUF](#ornith-15-35b-a3b-gguf)
   - [Inkling-2-Mini GGUF](#inkling-2-mini-gguf)
   - [Inkling-2-Mini Uncensored GGUF](#inkling-2-mini-uncensored-gguf)
+  - [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf)
 - [Drafters](#drafters)
   - [Speculative decoding](#speculative-decoding)
   - [Prompt lookup (any model)](#prompt-lookup-any-model)
@@ -924,8 +925,8 @@ and DSpine drafters against their PyTorch code.
 `Qwen/Qwen4-35B-A3B` (`qwen4_moe`, Apache 2.0): Qwen3.6-35B-A3B's decoder with a gated residual of 4 streams in
 place of its norms, an n-gram embedding read from a 160M-row table, and sparse attention in its full-attention
 layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text. A reasoning model: thinking is on (effort high)
-unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head, its GGUF files
-(`unsloth/Qwen4-35B-A3B-GGUF`).
+unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head. Its GGUF files:
+[Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
 
 Optimized (the release's 114 GB do not fit; a q4 pack's 21.1 GB of device weights fit one 24 GB card):
 
@@ -1755,6 +1756,42 @@ curl -LO https://huggingface.co/AtomicChat/Inkling-2-Mini-Uncensored-GGUF/resolv
 xpu-serve serve -hf unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --device GPU --kv-dtype i8 \
     --lora Inkling-2-Mini-Uncensored-LoRA.gguf
 ```
+
+### Qwen4-35B-A3B GGUF
+
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`qwen4exp`): every quant is two
+files, the trunk (UD-IQ1_S 9.8 GB to Q8_0 38.2 GB) and the n-gram table alone (IQ4_NL 11.5 GB for most quants, Q5_1
+15.4 GB for the Q5 ones, Q8_0 21.8 GB for Q6 and Q8). `-hf` fetches both parts of the quant asked for (UD-Q4_K_M by
+default) and imports them once into a pack (25 s for UD-IQ4_XS); the MTP file, the projectors and the `engram/`
+tables are not fetched. The table stays in host memory as the file stores it; only the trunk goes to the GPU, so the
+quants up to UD-Q4_K_XL fit one 24 GB card; the larger ones run on two (`--devices GPU.0,GPU.1`).
+
+```bash
+xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU --ctx 2048
+```
+
+- **Another table** (`--ple`, llama.cpp's option): a file of the table alone, such as the repository's
+  `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`, imported in place of the quant's own (which must still be on disk: a
+  split file is read whole). `xpu-serve serve <quant>-00001-of-00002.gguf --ple <table> --device GPU --ctx 2048`.
+- Thinking, tools and sampling as in [Qwen4-35B-A3B](#qwen4-35b-a3b): the pack's tokenizer_config.json names
+  `Qwen4Tokenizer`, so prompts are the reference's encoding (the file's Jinja template is kept but not used).
+- The MTP block in the file is imported (`mtp.*`) but not run yet; images (the `mmproj-*.gguf` files) are not read.
+
+Measured on one Arc Pro B60 (decode and prefill: `xpu-serve bench --ctx 2048 --prompt-tokens 512`, the last of three
+runs; KL: `xpu-serve perplexity --kl-base` over wikitext-2, 8 windows of 512 tokens, against the release in fp32):
+
+| | Device weights | Host table | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token | Decode | Prefill (512) |
+|---|---|---|---|---|---|---|---|
+| UD-IQ4_XS | 18.9 GB (3.6 GiB left) | IQ4_NL 11.5 GB | 7.00 | 0.064 | 89.9 % | 51 tok/s | 1,295 tok/s |
+| UD-IQ4_XS, Q8_0 table (`--ple`) | 18.9 GB | Q8_0 21.8 GB | 7.00 | 0.061 | 90.1 % | | |
+| Q8_0 (cpu-ref) | 37 GB, not one card | Q8_0 21.8 GB | 7.03 | 0.022 | 93.8 % | | |
+| our q4 pack (GPTQ) | 21.1 GB | q8 21.8 GB | 6.93 | 0.097 | 86.9 % | 64 tok/s | 950 tok/s |
+
+Every tensor the import makes from the Q8_0 file is the release's within Q8_0's rounding (relative RMS error 0.0066
+on average, 0.011 at worst), its BF16 tensors exactly; UD-IQ4_XS's IQ4_XS expert banks are within 0.086, its IQ4_NL
+table within 0.076 (`tests/unit/convert/gguf_qwen4_real_file.cpp`). Against transformers fp32 on the 7 parity prompts
+(cpu-ref, f32), the Q8_0 file's last logits are at cosine 0.95 on average and its first greedy tokens follow the
+reference's as far as our q8 pack's do (cosine 0.955): the model moves this far under any 8-bit rounding.
 
 ## Drafters
 

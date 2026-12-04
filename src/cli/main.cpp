@@ -63,10 +63,10 @@ const char* kUsage =
     "  xpu-serve bench <model> [options]       prefill / decode speed, a decision model's latency, or an embedding\n"
     "                                          model's latency and throughput\n"
     "  xpu-serve convert <model-dir> --out <dir> [--quant q4|q8] [--method rtn|awq|gptq]   quantized pack\n"
-    "  xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>]\n"
+    "  xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>] [--ple <table.gguf>]\n"
     "                                          a GGUF file as a pack, its tensors as the file stores them, with the\n"
     "                                          companions <model> takes (--mtp: its MTP head, --mmproj: its vision\n"
-    "                                          tower, from files of their own)\n"
+    "                                          tower, --ple: its n-gram table, from files of their own)\n"
     "  xpu-serve perplexity <model> --text <file> [--save-base <file> | --kl-base <file>]\n"
     "                                          a language model's perplexity over a text, and how far its predictions\n"
     "                                          are from a base run's (KL divergence, same top token): a pack against\n"
@@ -76,10 +76,10 @@ const char* kUsage =
     "<model> is a model directory: a Hugging Face checkpoint (config.json, *.safetensors, tokenizer.json) or a pack\n"
     "'xpu-serve convert' wrote; or a GGUF file (a split one by its first part, *-00001-of-0000N.gguf), imported once\n"
     "into a pack in xpu-serve's cache, again when it changes, with the MTP head and vision tower files beside it that\n"
-    "its import reads (--mtp and --mmproj name others); or -hf <org/name> (a Hugging Face repository, downloaded into\n"
-    "the Hugging Face cache), or -hf <org/name:QUANT> (one GGUF file of it, imported likewise; an image pipeline's\n"
-    "DiT with the pipeline its model card names and its text encoder's GGUF file, e.g. -hf\n"
-    "unsloth/Qwen-Image-2.1-GGUF:Q8_0); convert takes -hf in place of <model-dir> or <file.gguf>.\n"
+    "its import reads (--mtp and --mmproj name others, --ple a table in place of its own); or -hf <org/name> (a\n"
+    "Hugging Face repository, downloaded into the Hugging Face cache), or -hf <org/name:QUANT> (one GGUF file of it,\n"
+    "imported likewise; an image pipeline's DiT with the pipeline its model card names and its text encoder's GGUF\n"
+    "file, e.g. -hf unsloth/Qwen-Image-2.1-GGUF:Q8_0); convert takes -hf in place of <model-dir> or <file.gguf>.\n"
     "Run 'xpu-serve <command> --help' for the options of a command.\n";
 
 std::string default_backend() {
@@ -155,6 +155,9 @@ void add_engine_options(Args& a) {
         .value("mmproj",
                "a GGUF model: its vision tower from this file of its own (llama.cpp's mmproj; default: the one beside "
                "the file, or its repository's, for a model whose import reads one)")
+        .value("ple",
+               "a GGUF model: its n-gram table from this file of its own, in place of the model's (llama.cpp's --ple: "
+               "Qwen4's at another precision, e.g. unsloth's engram/*.gguf_file)")
         .value("base",
                "a GGUF file of an image pipeline's DiT: its pipeline (a directory, or org/name), whose configs, VAE, "
                "processor and scheduler it takes (default with -hf: the base_model its repository's model card names)")
@@ -429,6 +432,7 @@ hub::ModelSpec model_spec(const Args& a, std::vector<std::string>* rest) {
     }
     spec.mtp = a.get("mtp");
     spec.mmproj = a.get("mmproj");
+    spec.ple = a.get("ple");
     spec.base = a.get("base");
     spec.text_encoder = a.get("text-encoder");
     *rest = std::move(pos);
@@ -488,8 +492,8 @@ int convert_gguf(const Args& a, const hub::SourceFiles& files, const std::vector
         }
     }
     if (rest.size() > 1 || rest.empty() != a.has("out")) {
-        fail("usage: xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>], or "
-             "convert --hf <org/name:QUANT> <out-dir>");
+        fail("usage: xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>] [--ple ",
+             "<table.gguf>], or convert --hf <org/name:QUANT> <out-dir>");
     }
     if (!files.base.empty()) return convert_image_gguf(files, rest.empty() ? a.get("out") : rest[0]);
     gguf_import::ImportOptions o;
@@ -497,11 +501,13 @@ int convert_gguf(const Args& a, const hub::SourceFiles& files, const std::vector
     o.output = rest.empty() ? a.get("out") : rest[0];
     o.mtp = files.mtp;
     o.mmproj = files.mmproj;
+    o.ple = files.ple;
     o.converter = std::string("xpu-serve ") + XS_VERSION;
     const gguf_import::ImportReport r = gguf_import::import_gguf(o);
     const std::string named = r.model_name.empty() ? r.architecture : r.architecture + " (" + r.model_name + ")";
     const std::string with = (o.mtp.empty() ? "" : " with the MTP head of " + o.mtp.filename().string()) +
-                             (o.mmproj.empty() ? "" : " with the vision tower of " + o.mmproj.filename().string());
+                             (o.mmproj.empty() ? "" : " with the vision tower of " + o.mmproj.filename().string()) +
+                             (o.ple.empty() ? "" : " with the n-gram table of " + o.ple.filename().string());
     std::printf("imported %s%s: %s, %lld tensors\n", o.source.filename().string().c_str(), with.c_str(),
                 named.c_str(), static_cast<long long>(r.tensors));
     for (const gguf_import::FormatShare& f : r.formats) {
@@ -541,6 +547,9 @@ int cmd_convert(const std::vector<std::string>& argv) {
         .value("mmproj",
                "a GGUF file: the model's vision tower from this file of its own (llama.cpp's mmproj; default: the one "
                "beside the file, or its repository's, for a model whose import reads one)")
+        .value("ple",
+               "a GGUF file: the model's n-gram table from this file of its own, in place of the file's (llama.cpp's "
+               "--ple: Qwen4's at another precision, e.g. unsloth's engram/*.gguf_file)")
         .value("base",
                "a GGUF file of an image pipeline's DiT (Qwen-Image 2.1's): the pipeline (a directory, or org/name) "
                "whose configs, VAE, processor and scheduler the pack takes (default with -hf: the base_model its "
@@ -558,9 +567,9 @@ int cmd_convert(const std::vector<std::string>& argv) {
     if (wants_help(
             a, "convert",
             "<model-dir> --out <dir> [options]\n"
-            "       xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>]   (a GGUF "
-            "file, its tensors as the file stores them: of the options, only --out, --mtp, --mmproj and --log-level "
-            "apply)\n"
+            "       xpu-serve convert <file.gguf> <out-dir> [--mtp <mtp.gguf>] [--mmproj <mmproj.gguf>] [--ple "
+            "<table.gguf>]   (a GGUF file, its tensors as the file stores them: of the options, only --out, --mtp, "
+            "--mmproj, --ple and --log-level apply)\n"
             "       xpu-serve convert --hf <org/name> --out <dir> [options], or --hf <org/name:QUANT> <out-dir>\n"
             "       xpu-serve convert <dit.gguf> <out-dir> --base <pipeline> [--text-encoder <text.gguf>], or --hf "
             "<org/name:QUANT> <out-dir> of a DiT's file   (an image pipeline from GGUF files)")) {
@@ -1461,6 +1470,8 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
         .value("kl-base", "a file --save-base wrote (the checkpoint's run): compare with it")
         .value("hf",
                "instead of <model>: a Hugging Face repository (org/name), or one GGUF file of it (org/name:QUANT)")
+        .value("ple",
+               "a GGUF model: its n-gram table from this file of its own, in place of the model's (llama.cpp's --ple)")
         .value("log-level", "debug | info | warn | error", "info")
         .flag("help", "show this help")
         .alias("-hf", "hf");
@@ -1477,6 +1488,7 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
         spec.path = pos.front();
         pos.erase(pos.begin());
     }
+    spec.ple = a.get("ple");
     if (!pos.empty() || (spec.path.empty() && spec.hf.empty())) {
         fail("usage: xpu-serve perplexity <model-dir | file.gguf> --text <file> [options]");
     }

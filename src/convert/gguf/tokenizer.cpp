@@ -77,6 +77,9 @@ struct TokenizerKind {
     // around a sequence, whose special tokens are the ones of these tokenizer.ggml.<name>_token_id keys; the
     // pipeline then has none, and tokenizer_config.json names the bos token cls_token too.
     std::vector<std::string_view> bert_template;
+    // tokenizer_config.json's tokenizer_class, when the original's says what the engine reads differently for it
+    // (Qwen4Tokenizer: Qwen4's chat encoding, chat/qwen4_template.h); empty: none written.
+    std::string_view tokenizer_class;
 
     std::string name() const { return std::string(pre.empty() ? model : pre); }
 };
@@ -95,10 +98,11 @@ bool metaspace_run(std::string_view text) {
     return true;
 }
 
-// Inkling 2's: bytes split by o200k_base's regex, no normalizer, and a piece that is in the vocabulary whole taken
-// before any merge (ignore_merges, which the file does not say).
-tok::TokenizerPipeline o200k_pipeline() {
-    tok::TokenizerPipeline p = tok::qwen_byte_level_pipeline(tok::split_regex::kO200k);
+// Bytes split by `regex`, no normalizer, and a piece that is in the vocabulary whole taken before any merge
+// (ignore_merges, which the file does not say): tiktoken's encoding, as Inkling 2's (o200k_base's regex) and Qwen4's
+// (Qwen3.5's) tokenizer.json write it.
+tok::TokenizerPipeline tiktoken_pipeline(std::string_view regex) {
+    tok::TokenizerPipeline p = tok::qwen_byte_level_pipeline(regex);
     p.normalizer = nullptr;
     p.model["ignore_merges"] = true;
     return p;
@@ -131,7 +135,22 @@ const std::vector<TokenizerKind>& tokenizer_kinds() {
          {}},
         // Inkling 2: thinkingmachines/Inkling-2-Mini's tokenizer.json. Its sixty added tokens are all special, and the
         // converter types them control.
-        {.model = "gpt2", .pre = "inkling2", .pipeline = o200k_pipeline(), .nfc = false, .added_in_vocab = false},
+        {.model = "gpt2",
+         .pre = "inkling2",
+         .pipeline = tiktoken_pipeline(tok::split_regex::kO200k),
+         .nfc = false,
+         .added_in_vocab = false},
+        // Qwen4: Qwen/Qwen4-35B-A3B's tokenizer-compat/tokenizer.json, Qwen3.5's regex and vocabulary over tiktoken's
+        // encoding (no normalizer, ignore_merges). The converter types every added token that looks like <|...|>
+        // control, as for Qwen3.5. Its tokenizer_class gives the engine the reference's chat encoding.
+        {.model = "gpt2",
+         .pre = "qwen4",
+         .pipeline = tiktoken_pipeline(tok::split_regex::kQwen35),
+         .nfc = false,
+         .added_in_vocab = false,
+         .control_not_special = {"<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>", "<|repo_name|>",
+                                 "<|file_sep|>"},
+         .tokenizer_class = "Qwen4Tokenizer"},
         // Gemma 4: google/gemma-4-E2B-it's tokenizer.json (BPE over the text with spaces as U+2581, byte fallback;
         // every id in model.vocab, the added tokens included). The converter (Gemma4Model.set_vocab) types the
         // markers a chat parser reads user-defined so that llama.cpp prints them, and types control only the tokens
@@ -458,6 +477,7 @@ TokenizerFiles tokenizer_files(const gguf::File& file) {
     out.config["bos_token"] = bos ? nlohmann::ordered_json(*bos) : nlohmann::ordered_json(nullptr);
     out.config["eos_token"] = *token_text("tokenizer.ggml.eos_token_id", true);
     if (!kind.bert_template.empty()) out.config["cls_token"] = out.config["bos_token"];
+    if (!kind.tokenizer_class.empty()) out.config["tokenizer_class"] = std::string(kind.tokenizer_class);
     for (const auto& [key, name] :
          {std::pair{"unknown_token_id", "unk_token"}, std::pair{"seperator_token_id", "sep_token"},
           std::pair{"padding_token_id", "pad_token"}, std::pair{"mask_token_id", "mask_token"}}) {

@@ -12,6 +12,7 @@
 #include "convert/tiny_gguf.h"
 #include "convert/tiny_inkling2_gguf.h"
 #include "convert/tiny_qwen35_projector.h"
+#include "convert/tiny_qwen4_gguf.h"
 #include "fake_hub.h"
 #include "hub/model_source.h"
 #include "io/gguf.h"
@@ -158,5 +159,39 @@ TEST_SUITE("model source") {
                                            FileRole::Model, o),
                              doctest::Contains("is not a GGUF file"), Error);
         CHECK_THROWS_WITH_AS(resolve_model({}, FileRole::Model, o), doctest::Contains("give one"), Error);
+        const ModelSpec with_table{.path = dir.path.string(), .ple = dir.path / "x.gguf"};
+        CHECK_THROWS_WITH_AS(resolve_model(with_table, FileRole::Model, o),
+                             doctest::Contains("--ple names a GGUF file's n-gram table"), Error);
+    }
+
+    TEST_CASE("a Qwen4 GGUF file's n-gram table named (--ple): imported with it, again when the table changes") {
+        HubTempDir dir("xs_source_ple");
+        const SourceOptions o = cache_in(dir.path);
+        const xs::test::GgufWriter file = xs::test::build_tiny_qwen4_gguf(dir.path / "src", 4);
+        fs::create_directories(dir.path / "Q8_0");
+        const fs::path first = xs::test::write_tiny_qwen4_parts(file, (dir.path / "Q8_0" / "Tiny-Q8_0").string());
+        // The table again, as a file of its own (its rows those of the model's).
+        const gguf::File model(first);
+        const gguf::TensorInfo& table = *model.find_tensor("per_layer_token_embd.weight");
+        xs::test::GgufWriter alone;
+        alone.u16("split.no", 0).u16("split.count", 1).i32("split.tensors.count", 1);
+        alone.tensor(table.name, table.dims, table.ggml_type,
+                     std::string(reinterpret_cast<const char*>(table.data), table.nbytes));
+        alone.write(dir.path / "engram-Q8_0.gguf_file");
+
+        const ModelSpec spec{.path = first.string(), .ple = dir.path / "engram-Q8_0.gguf_file"};
+        const ModelSource m = resolve_model(spec, FileRole::Model, o);
+        CHECK(m.dir.filename() == "Tiny-Q8_0+engram-Q8_0");
+        const nlohmann::json manifest = nlohmann::json::parse(std::ifstream(m.dir / kPackManifest));
+        CHECK(manifest["source"]["ple"] == "engram-Q8_0.gguf_file");
+        // Without --ple, a pack of its own; the same weights, the table the same bytes.
+        const ModelSource plain = resolve_model({.path = first.string()}, FileRole::Model, o);
+        CHECK(plain.dir != m.dir);
+        CHECK(pack_files(plain.dir)["model.safetensors"] == pack_files(m.dir)["model.safetensors"]);
+        // The table rewritten: imported again.
+        const auto written = fs::last_write_time(m.dir / "model.safetensors");
+        touch(dir.path / "engram-Q8_0.gguf_file");
+        CHECK(resolve_model(spec, FileRole::Model, o).dir == m.dir);
+        CHECK(fs::last_write_time(m.dir / "model.safetensors") != written);
     }
 }

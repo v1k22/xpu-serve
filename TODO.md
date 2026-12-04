@@ -441,11 +441,16 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       Qwen4-35B-A3B's (a tiny checkpoint at those shapes for the GPU parity test)
 - [ ] The load-time reservation leaves out ExpertMatMul's scratch at a prompt step (400 MiB at 1,024 tokens on
       Qwen4-35B-A3B): a `--ctx` that loads can fail at its first prompt step; bill it with the step's memory
-- [ ] Qwen4: its GGUF files (`qwen4exp`, `unsloth/Qwen4-35B-A3B-GGUF`: the n-gram table in a second file, or an engram
-      file of another precision; merged hyper-connection, QKV-gate and beta-alpha tensors cut back), and the quants
-      past 24 GB on two cards
+- [x] Qwen4: its GGUF files (`qwen4exp`, `unsloth/Qwen4-35B-A3B-GGUF`, `convert/gguf/qwen4.cpp`): the release's
+      layout, the n-gram table one shard in its format from the quant's second part or a table file (`--ple`), the
+      hash constants as the release's buffers, merged rows cut back, the indexer's projection apart (the model reads
+      either). Every tensor of the Q8_0 file within Q8_0's rounding of the release's; UD-IQ4_XS on one B60 KL 0.064
+      from fp32, 50 tok/s
+- [ ] Qwen4: the quants past 24 GB (Q8_0's 38 GB trunk) on two cards; `--ple` with the quant's own table part
+      absent (a split model opened without its last part, `-hf` fetching the first part alone)
 - [ ] Qwen4: images (Qwen3-VL's tower; image tokens in the n-gram history) and the MTP head (one sparse-attention MoE
-      layer with its own mix; llama.cpp is the only reference)
+      layer with its own mix; llama.cpp is the only reference; a GGUF import holds it as `mtp.*`, its fc as one
+      `mtp.fc.weight` over [embedding; hidden])
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)

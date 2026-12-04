@@ -285,6 +285,42 @@ TEST_SUITE("hub select") {
         CHECK(select_mtp_head(atomic, "Inkling-2-Mini-Uncensored-AD-IQ2_M.gguf").empty());
     }
 
+    // unsloth/Qwen4-35B-A3B-GGUF (a part of its listing): every quant split in two, the second part the n-gram table
+    // alone; the table at other precisions as engram/*.gguf_file; an MTP head and projectors.
+    TEST_CASE("Qwen4's GGUF repository: both parts of a quant, its tables and drafters not taken") {
+        std::vector<std::string> files = {".gitattributes", "LICENSE", "README.md", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+                                          "engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
+                                          "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "engram/README.md",
+                                          "engram/set_split.py", "imatrix_unsloth.gguf_file", "mmproj-BF16.gguf",
+                                          "mmproj-F16.gguf", "mmproj-F32.gguf"};
+        for (const char* quant : {"BF16", "Q8_0", "UD-IQ4_XS", "UD-Q4_K_M", "UD-Q4_K_XL", "UD-Q8_K_XL"}) {
+            const int parts = std::string(quant) == "BF16" ? 3 : 2;
+            for (int no = 1; no <= parts; ++no) {
+                files.push_back(std::string(quant) + "/Qwen4-35B-A3B-" + quant + "-0000" + std::to_string(no) +
+                                "-of-0000" + std::to_string(parts) + ".gguf");
+            }
+        }
+        const RepoListing qwen4 = listing("unsloth/Qwen4-35B-A3B-GGUF", files);
+        const auto pick = [&](const char* spec) {
+            return select_files(qwen4, parse_hub_spec(spec), FileRole::Model).paths;
+        };
+        CHECK(pick("unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS") ==
+              std::vector<std::string>{"UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+                                       "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"});
+        CHECK(pick("unsloth/Qwen4-35B-A3B-GGUF:Q8_0") ==
+              std::vector<std::string>{"Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf",
+                                       "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"});
+        CHECK(pick("unsloth/Qwen4-35B-A3B-GGUF:BF16").size() == 3);
+        // No plain Q4_K_M: the dynamic one, as for Qwen3.8.
+        CHECK(select_files(qwen4, parse_hub_spec("unsloth/Qwen4-35B-A3B-GGUF"), FileRole::Model).gguf ==
+              "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf");
+        // A table file (engram/, not .gguf) is never a model; neither is the MTP head.
+        CHECK_THROWS_WITH_AS(pick("unsloth/Qwen4-35B-A3B-GGUF:IQ4_NL"),
+                             doctest::Contains("has no GGUF file of quantization IQ4_NL"), Error);
+        CHECK(select_files(qwen4, parse_hub_spec("unsloth/Qwen4-35B-A3B-GGUF"), FileRole::Drafter).gguf ==
+              "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf");
+    }
+
     TEST_CASE("the MTP head of a model file published apart: named after it, else the only one, else none") {
         const RepoListing qwen = listing("unsloth/Qwen3.8-27B-GGUF", kQwen38Gguf);
         CHECK(select_mtp_head(qwen, "Qwen3.8-27B-Q4_0.gguf") == "MTP/mtp-Qwen3.8-27B-Q4_0.gguf");

@@ -343,6 +343,26 @@ the file changes 5 and the q4 pack 14. With thinking on: in [model_recipes.md](.
 Long contexts (an f16, `i8` and `turbo4` KV cache up to the model's 262,144 tokens):
 [model_recipes.md](../model_recipes.md#ornith-15-35b-a3b-gguf).
 
+## Qwen4-35B-A3B
+
+Files: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), `qwen4exp`, every quant in two
+parts: the trunk and the n-gram table alone (11.5 GB of IQ4_NL for most quants), which stays in host memory. Measured:
+UD-IQ4_XS on the card, Q8_0 (37 GB of trunk on the device: more than one card) on cpu-ref. The reference is the
+release in float32 (cpu-ref, which matches transformers), over wikitext-2 (8 windows of 512 tokens).
+
+| Variant | Trunk + table | GPU memory | Decode | Prefill (512) | Perplexity (6.99) | Mean KL | Same top token |
+|---|---|---|---|---|---|---|---|
+| UD-IQ4_XS | 20.5 + 11.5 GB | 18.9 GB | 51 tok/s | 1,295 tok/s | 7.00 | 0.064 | 89.9 % |
+| UD-IQ4_XS, the Q8_0 table (`--ple`) | 20.5 + 21.8 GB | 18.9 GB | | | 7.00 | 0.061 | 90.1 % |
+| Q8_0 | 38.2 + 21.8 GB | (cpu-ref) | | | 7.03 | 0.022 | 93.8 % |
+| our q8 pack | n/a | (two cards) | | | 6.92 | 0.024 | 93.6 % |
+| our q4 pack (GPTQ) | n/a | 21.1 GB | 64 tok/s | 950 tok/s | 6.93 | 0.097 | 86.9 % |
+
+UD-IQ4_XS is IQ4_XS for the gate and up expert banks, Q4_K for the down banks, Q5_K to Q8_0 elsewhere and BF16 for the
+indexer and the n-gram projections; the import takes 72 s to a directory (25 s into the cache through `-hf`). Every
+tensor of the Q8_0 file is the release's within Q8_0's rounding (relative RMS error 0.0066 mean, 0.011 worst).
+Commands: [model_recipes.md](../model_recipes.md#qwen4-35b-a3b-gguf).
+
 ## Clef-Flash and Clef (decision models)
 
 Files: [ggml-org/Clef-Flash-GGUF](https://huggingface.co/ggml-org/Clef-Flash-GGUF), all three (BF16, Q8_0, Q4_K_M), and

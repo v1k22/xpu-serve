@@ -3,11 +3,11 @@
 // A command's model, whatever names it, as the directory the command reads. A model directory is itself. A GGUF file
 // (a split model by its first part) is imported into a pack in xpu-serve's cache, once, and again when one of its
 // files changes, with the files of its own its import reads: its MTP head or drafter, its vision tower, as the user
-// names them or else as they are found beside it. A repository of the Hugging Face Hub (`-hf org/name[:QUANT]`) is
-// downloaded into the Hugging Face cache: a checkpoint is its snapshot (with a file its repository does not publish,
-// missing_companion_files, beside it), a GGUF file of it is imported as above with the companions the repository
-// publishes; a GGUF file of an image pipeline's DiT with the pipeline and its text encoder's file, found as
-// pipeline_source.h says. docs/decisions/0021, 0030, 0031, 0042.
+// names them or else as they are found beside it, and a table in place of its own when the user names one (--ple). A
+// repository of the Hugging Face Hub (`-hf org/name[:QUANT]`) is downloaded into the Hugging Face cache: a checkpoint
+// is its snapshot (with a file its repository does not publish, missing_companion_files, beside it), a GGUF file of it
+// is imported as above with the companions the repository publishes; a GGUF file of an image pipeline's DiT with the
+// pipeline and its text encoder's file, found as pipeline_source.h says. docs/decisions/0021, 0030, 0031, 0042.
 
 #include <filesystem>
 #include <string>
@@ -35,6 +35,9 @@ struct ModelSpec {
     // the ones found beside it or published with it.
     std::filesystem::path mtp;
     std::filesystem::path mmproj;
+    // A GGUF model's table read on the host from a file the user names (--ple, llama.cpp's: Qwen4's n-gram table at
+    // another precision), in place of the model file's own.
+    std::filesystem::path ple;
     // A GGUF file of an image pipeline's DiT: its pipeline (a directory, or org/name) and its text encoder's file (a
     // GGUF file, or org/name[:QUANT]) the user names (--base, --text-encoder), in place of the ones found.
     std::string base;
@@ -50,6 +53,7 @@ struct SourceFiles {
     std::filesystem::path gguf;      // empty for a checkpoint
     std::filesystem::path mtp;       // a GGUF file's MTP head or drafter, when it has none in it
     std::filesystem::path mmproj;    // a GGUF file's vision tower, for a model whose importer reads one
+    std::filesystem::path ple;       // a GGUF file's n-gram table from a file the user named
     std::filesystem::path base;      // a DiT's file: its pipeline's directory
     std::filesystem::path text_encoder;  // a DiT's file: its text encoder's GGUF file; empty: the pipeline's own
     std::string pipeline_sources;  // -hf: the repositories of `base` and `text_encoder`, at their commits

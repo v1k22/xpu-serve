@@ -132,6 +132,7 @@ public:
         }
         return *this;
     }
+    size_t tensor_count() const { return tensors_.size(); }
     // A string value's text (the first of that key), for a test that rewrites it.
     std::string string_value(std::string_view key) const {
         for (const Kv& kv : kvs_) {

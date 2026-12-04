@@ -80,12 +80,32 @@ Value Decoder::sparse_attend(Graph& g, const std::string& L, const std::string& 
     const Qsa& a = cfg_.qsa;
     const std::string I = L + "indexer.";
     const int64_t half = a.head_dim / 2;
-    const Value qk = g.matmul(x, weight(g, I + "index_qk_proj.weight"));
-    XS_CHECK(g.type(qk).shape.back() == (a.heads + 1) * a.head_dim, "qwen4: ", I, "index_qk_proj gives ",
-             g.type(qk).shape.back(), " values, expected ", (a.heads + 1) * a.head_dim);
-    Value iq = g.reshape(g.slice(qk, 1, 0, a.heads * a.head_dim), {kT, a.heads, a.head_dim});
+    // The query rows and the key's: one projection (index_qk_proj, the release's), or two (index_q_proj and
+    // index_k_proj, a GGUF import's, each in the format its file stores).
+    const bool joined = weights_.contains(I + "index_qk_proj.weight");
+    const bool apart = weights_.contains(I + "index_q_proj.weight") || weights_.contains(I + "index_k_proj.weight");
+    if (joined == apart) {
+        fail("qwen4: the indexer ", I, "* has ",
+             joined ? "index_qk_proj beside index_q_proj or index_k_proj"
+                    : "no index_qk_proj, index_q_proj or index_k_proj",
+             ": its projection comes joined (index_qk_proj) or apart (index_q_proj and index_k_proj)");
+    }
+    Value iq, ik;
+    if (joined) {
+        const Value qk = g.matmul(x, weight(g, I + "index_qk_proj.weight"));
+        XS_CHECK(g.type(qk).shape.back() == (a.heads + 1) * a.head_dim, "qwen4: ", I, "index_qk_proj gives ",
+                 g.type(qk).shape.back(), " values, expected ", (a.heads + 1) * a.head_dim);
+        iq = g.slice(qk, 1, 0, a.heads * a.head_dim);
+        ik = g.slice(qk, 1, a.heads * a.head_dim, (a.heads + 1) * a.head_dim);
+    } else {
+        iq = g.matmul(x, weight(g, I + "index_q_proj.weight"));
+        ik = g.matmul(x, weight(g, I + "index_k_proj.weight"));
+        XS_CHECK(g.type(iq).shape.back() == a.heads * a.head_dim && g.type(ik).shape.back() == a.head_dim, "qwen4: ",
+                 I, "index_q_proj and index_k_proj give ", g.type(iq).shape.back(), " and ", g.type(ik).shape.back(),
+                 " values, expected ", a.heads * a.head_dim, " and ", a.head_dim);
+    }
+    iq = g.reshape(iq, {kT, a.heads, a.head_dim});
     iq = g.rope(norm(g, iq, I + "q_layernorm.weight"), pos, rope.freq, cfg_.rotary_dim, rope.axes);
-    const Value ik = g.slice(qk, 1, a.heads * a.head_dim, (a.heads + 1) * a.head_dim);
     // The raw keys in a slot of their own, a key's halves as its keys and its values (nothing of a slot wasted).
     const auto keys =
         g.kv_cache(g.add_kv_slot(1, half, 0, label + ".indexer"), g.reshape(g.slice(ik, 1, 0, half), {kT, 1, half}),

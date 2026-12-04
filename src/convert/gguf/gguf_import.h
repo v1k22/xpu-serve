@@ -19,7 +19,9 @@
 //
 // A model file without its MTP head can be imported with a second file that holds the head (`--mtp`, llama.cpp's
 // draft model of it): the pack is the one a file that held the head gives. Only the head is read from the second
-// file; tokenizer, chat template and sampling defaults are the model file's.
+// file; tokenizer, chat template and sampling defaults are the model file's. Likewise a table the model reads on the
+// host can come from a file of its own (`--ple`, llama.cpp's option: Qwen4's n-gram table at another precision), in
+// place of the model file's table, which is then left out.
 
 #include <cstdint>
 #include <filesystem>
@@ -35,6 +37,7 @@ struct ImportOptions {
     std::filesystem::path output;         // created; must not exist or be empty
     std::filesystem::path mtp;            // a .gguf file of the source's MTP head, or empty
     std::filesystem::path mmproj;         // a .gguf file of the source's vision tower (llama.cpp's mmproj), or empty
+    std::filesystem::path ple;            // a GGUF file of the source's n-gram table (llama.cpp's --ple), or empty
     std::string converter = "xpu-serve";  // recorded in the manifest
 };
 

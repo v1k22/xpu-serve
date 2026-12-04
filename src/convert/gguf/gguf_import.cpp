@@ -243,7 +243,8 @@ namespace {
 const std::vector<const Architecture*>& all_architectures() {
     static const std::vector<const Architecture*> all{&qwen35(),   &qwen35moe(),   &gemma4(),
                                                       &gemma4_assistant(), &clef(), &modern_bert(),
-                                                      &inkling2(), &inkling2_loop(), &fish_s2()};
+                                                      &inkling2(), &inkling2_loop(), &fish_s2(),
+                                                      &qwen4exp()};
     return all;
 }
 
@@ -267,6 +268,10 @@ void Architecture::add_projector(ImportPlan&, const gguf::File&, const gguf::Fil
     fail(name(), ": a vision tower from a file of its own (--mmproj) is not supported for this architecture");
 }
 
+void Architecture::replace_table(ImportPlan&, const gguf::File&, const gguf::File&) const {
+    fail(name(), ": a table from a file of its own (--ple) is not supported for this architecture");
+}
+
 std::optional<std::string> Architecture::adapter_target(std::string_view) const { return std::nullopt; }
 
 void check_file(const gguf::File& f, std::string_view type) { check_general(f, type); }
@@ -288,6 +293,18 @@ void write_pack(const fs::path& out, ImportPlan& plan, const nlohmann::ordered_j
         if (p.source->dtype == DType::Block) {
             manifest_tensors[p.name] = {{"format", block_format_name(p.source->block)}, {"shape", p.shape}};
         }
+    }
+    for (const auto& [name, tensor] : plan.made) {
+        const bool taken = std::any_of(plan.tensors.begin(), plan.tensors.end(),
+                                       [&](const PackTensor& p) { return p.name == name; });
+        if (taken) fail("gguf import: two tensors become '", name, "'");
+        OutUnit u;
+        u.tensors = {OutTensor{name, tensor.dtype(), tensor.shape()}};
+        const HostTensor held = tensor;
+        u.write = [held](std::ostream& stream) {
+            stream.write(static_cast<const char*>(held.raw()), static_cast<std::streamsize>(held.nbytes()));
+        };
+        units.push_back(std::move(u));
     }
     fs::create_directories(out);
     log::info("gguf: writing ", units.size(), " tensors to ", (out / "model.safetensors").string());
@@ -337,6 +354,13 @@ ImportReport import_gguf(const ImportOptions& o) {
         files.push_back(&*mmproj);
         arch.add_projector(plan, file, *mmproj);
     }
+    std::optional<gguf::File> ple;
+    if (!o.ple.empty()) {
+        ple.emplace(o.ple);
+        check_general(*ple);
+        files.push_back(&*ple);
+        arch.replace_table(plan, file, *ple);
+    }
     // A language model's tokenizer, chat template and sampling defaults (a drafter has the target's); a decision
     // model's tokenizer.
     const bool language = plan.kind == ImportPlan::Kind::Language;
@@ -371,6 +395,7 @@ ImportReport import_gguf(const ImportOptions& o) {
     if (const gguf::Value* v = file.find("general.file_type")) source["general.file_type"] = v->as_int();
     if (mtp) source["mtp"] = source_name(*mtp);
     if (mmproj) source["mmproj"] = source_name(*mmproj);
+    if (ple) source["ple"] = source_name(*ple);
     write_pack(o.output, plan, source, o.converter);
     if (tokenizer) {
         const fs::path dir = o.output / plan.tokenizer_dir;

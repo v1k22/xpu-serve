@@ -9,7 +9,8 @@
 // tensor the converter transposed or flipped is put back in the checkpoint's order (FloatReorder).
 //
 // A model's MTP head can come in a file of its own (`convert --mtp`): the plan then draws its tensors from two files,
-// and is the plan of a model file that held the head.
+// and is the plan of a model file that held the head. So can a table the model reads on the host (`convert --ple`:
+// Qwen4's n-gram table at another precision), in place of the model file's own.
 
 #include <filesystem>
 #include <functional>
@@ -79,6 +80,9 @@ struct ImportPlan {
     // that also holds its vision tower): not imported, each named in the log.
     std::vector<const gguf::TensorInfo*> left_out;
     std::string left_out_why;
+    // Tensors the architecture makes from the file's metadata, written as they are (Qwen4's n-gram hash constants,
+    // which the release keeps as int64 buffers and the converter as metadata).
+    std::vector<std::pair<std::string, HostTensor>> made;
 };
 
 class Architecture {
@@ -97,6 +101,11 @@ public:
     // its tensors under the checkpoint's names and what config.json says of it. Refuses by name a file that is not
     // this model's tower. The default refuses it by name, for an architecture whose tower is not read.
     virtual void add_projector(ImportPlan& plan, const gguf::File& file, const gguf::File& projector) const;
+    // Puts in `plan`, the plan of `file`, the table that `table` holds (a file of that one tensor: llama.cpp's --ple,
+    // Qwen4's n-gram table at another precision) in place of the file's own, which goes to ImportPlan::left_out.
+    // Refuses by name a file that is not this model's table. The default refuses it by name, for an architecture
+    // without such a table.
+    virtual void replace_table(ImportPlan& plan, const gguf::File& file, const gguf::File& table) const;
     // Whether the model of `file` drafts with a file of its own, which plan_with_mtp reads: what a repository (-hf) or
     // a model file's folder is searched for. The default: no.
     virtual bool drafter_apart(const gguf::File&) const { return false; }
@@ -120,6 +129,7 @@ const Architecture& inkling2_loop();
 const Architecture& clef();
 const Architecture& modern_bert();
 const Architecture& fish_s2();  // "qwen3": Fish Audio S2 Pro's backbone, with its code predictor and codec
+const Architecture& qwen4exp();  // Qwen4 (qwen4_moe)
 
 // The importer of general.architecture `name`; a named error listing the supported ones otherwise.
 const Architecture& find_architecture(std::string_view name);

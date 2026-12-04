@@ -126,6 +126,7 @@ RepoListing folder_listing(const fs::path& dir) {
 void refuse_companions(const ModelSpec& spec, const std::string& what) {
     if (!spec.mtp.empty()) fail("--mtp names a GGUF file's MTP head, and ", what, " is not a GGUF file");
     if (!spec.mmproj.empty()) fail("--mmproj names a GGUF file's vision tower, and ", what, " is not a GGUF file");
+    if (!spec.ple.empty()) fail("--ple names a GGUF file's n-gram table, and ", what, " is not a GGUF file");
 }
 
 // --base and --text-encoder belong to a GGUF file of an image pipeline's DiT; `what` is the model.
@@ -147,6 +148,9 @@ bool add_pipeline(const ModelSpec& spec, SourceFiles& s, const RepoListing* repo
     if (!spec.mtp.empty() || !spec.mmproj.empty()) {
         fail("--mtp and --mmproj are a language model's; '", s.gguf.filename().string(),
              "' is an image pipeline's DiT");
+    }
+    if (!spec.ple.empty()) {
+        fail("--ple is a language model's; '", s.gguf.filename().string(), "' is an image pipeline's DiT");
     }
     const PipelineFiles p = pipeline_files(spec, s.gguf, repo, folder, o);
     s.base = p.base;
@@ -193,7 +197,8 @@ SourceFiles hub_files(const ModelSpec& spec, FileRole role, const SourceOptions&
     s.gguf = s.snapshot / sel.gguf;
     s.mtp = spec.mtp;
     s.mmproj = spec.mmproj;
-    if (!spec.mtp.empty() || !spec.mmproj.empty()) {  // not the repository's files alone
+    s.ple = spec.ple;
+    if (!spec.mtp.empty() || !spec.mmproj.empty() || !spec.ple.empty()) {  // not the repository's files alone
         s.folder.clear();
         s.commit.clear();
     }
@@ -225,6 +230,7 @@ SourceFiles local_files(const ModelSpec& spec, FileRole role, const SourceOption
     s.name = gguf::model_name(path);
     s.mtp = spec.mtp;
     s.mmproj = spec.mmproj;
+    s.ple = spec.ple;
     if (role == FileRole::Model) {
         const fs::path folder = path.has_parent_path() ? path.parent_path() : fs::path(".");
         const RepoListing beside = folder_listing(folder);
@@ -289,7 +295,7 @@ void build_once(const fs::path& dir, const std::function<bool()>& current,
 // user named, under the model file's canonical path, imported again when one of them changes.
 fs::path gguf_pack(const SourceFiles& s, const SourceOptions& o) {
     std::string leaf = gguf::model_name(s.gguf);
-    for (const fs::path& f : {s.mtp, s.mmproj, s.text_encoder}) {
+    for (const fs::path& f : {s.mtp, s.mmproj, s.ple, s.text_encoder}) {
         if (!f.empty()) leaf += "+" + gguf::model_name(f);
     }
     const bool pipeline = !s.base.empty();
@@ -299,7 +305,7 @@ fs::path gguf_pack(const SourceFiles& s, const SourceOptions& o) {
         dir = o.cache / "packs" / s.folder / s.commit.substr(0, 12) / leaf;
         stamp = s.pipeline_sources;
     } else {
-        stamp = identity({s.gguf, s.mtp, s.mmproj, s.text_encoder}) + (pipeline ? folder_identity(s.base) : "");
+        stamp = identity({s.gguf, s.mtp, s.mmproj, s.ple, s.text_encoder}) + (pipeline ? folder_identity(s.base) : "");
         dir = o.cache / "packs" / "local" / sha256_hex(fs::canonical(s.gguf).string()).substr(0, 12) / leaf;
     }
     const fs::path made = dir / (pipeline ? "model_index.json" : kPackManifest);
@@ -322,6 +328,7 @@ fs::path gguf_pack(const SourceFiles& s, const SourceOptions& o) {
             io.source = s.gguf;
             io.mtp = s.mtp;
             io.mmproj = s.mmproj;
+            io.ple = s.ple;
             io.output = out;
             io.converter = o.converter;
             gguf_import::import_gguf(io);
@@ -347,7 +354,7 @@ SourceOptions SourceOptions::from_env() {
 
 SourceFiles source_files(const ModelSpec& spec, FileRole role, const SourceOptions& o) {
     if (spec.path.empty() == spec.hf.empty()) fail("a model is a directory, a GGUF file or -hf <org/name>: give one");
-    for (const fs::path& f : {spec.mtp, spec.mmproj}) {
+    for (const fs::path& f : {spec.mtp, spec.mmproj, spec.ple}) {
         if (f.empty()) continue;
         if (!fs::is_regular_file(f)) fail("'", f.string(), "' is not a file");
         if (!gguf::has_gguf_magic(f)) fail("'", f.string(), "' is not a GGUF file");

@@ -57,7 +57,8 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **GGUF files**, served by their path (`serve model.gguf`, imported once into a cache) or with `-hf`, split
   files by their first part: `qwen35`, `qwen35moe`, `gemma4`, `gemma4-assistant`, `inkling2_loop` and `inkling2`
   (Inkling 2 in mainline llama.cpp's layout and Unsloth's, with its DSpark drafter's file in either format and its
-  vision tower's), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19 of GGUF's block formats and
+  vision tower's), `qwen4exp` (Qwen4-35B-A3B, its n-gram table from the quant's second part or from a table file of
+  its own, `--ple`), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19 of GGUF's block formats and
   Unsloth's NVFP4, MXFP4 and Q2_0 (expert banks included), kept as the file stores them
 - ✅ **Two GPUs for one model**: a language model's layers split across devices (`--devices GPU.0,GPU.1`), for
   models that do not fit one card
@@ -113,7 +114,7 @@ Each model's recipe has its commands and numbers.
 | SenseNova-Loop-9B | language | `sensenova/SenseNova-Loop-9B` (gated), `-Preview` | original, q8 / q4 pack | [recipe](model_recipes.md#sensenova-loop-9b) |
 | Qwen3.6-35B-A3B | language, MoE | `Qwen/Qwen3.6-35B-A3B`, `Qwen/Qwen3.6-35B-A3B-FP8` | q4 pack | [recipe](model_recipes.md#qwen36-35b-a3b) |
 | Qwen3.8-27B | language | `Qwen/Qwen3.8-27B`, `Qwen/Qwen3.8-27B-FP8` | q4 pack, GGUF | [recipe](model_recipes.md#qwen38-27b), [GGUF](model_recipes.md#qwen38-27b-gguf) |
-| Qwen4-35B-A3B | language, MoE | `Qwen/Qwen4-35B-A3B` | q4 pack | [recipe](model_recipes.md#qwen4-35b-a3b) |
+| Qwen4-35B-A3B | language, MoE | `Qwen/Qwen4-35B-A3B`, `unsloth/Qwen4-35B-A3B-GGUF` | q4 / q8 pack, GGUF | [recipe](model_recipes.md#qwen4-35b-a3b), [GGUF](model_recipes.md#qwen4-35b-a3b-gguf) |
 | Ornith-1.5-35B-A3B | language, MoE | `ornith-ai/Ornith-1.5-35B-A3B`, `-FP8`, `-GGUF` | q4 pack, GGUF Q4_K_M | [recipe](model_recipes.md#ornith-15-35b-a3b), [GGUF](model_recipes.md#ornith-15-35b-a3b-gguf) |
 | LFM3-1.7B | language | `LiquidAI/LFM3-1.7B` | original, q8 / q4 pack | [recipe](model_recipes.md#lfm3-17b) |
 | Qwen3-0.6B to 32B, Qwen3-30B-A3B | language (30B-A3B: MoE) | `Qwen/Qwen3-8B`, `Qwen/Qwen3-30B-A3B`, ... | original, q8 / q4 pack | [recipe](model_recipes.md#qwen3-06b-to-32b-30b-a3b) |
@@ -198,8 +199,8 @@ smaller and faster; [model_recipes.md](model_recipes.md) has the combination to 
   `Q4_0`, `UD-Q4_K_XL`, `Q8_0`, ...). It is imported once into a pack in xpu-serve's cache (`~/.cache/xpu-serve`, or
   `XS_CACHE_DIR`), so it takes its size twice on disk. A Qwen3.5-family file published without its MTP head gets the
   head from the repository's `mtp-*.gguf`, so `--spec mtp` works. A file split into parts (`*-00001-of-00003.gguf`)
-  comes down whole, every part. `-hfd org/name` picks a GGUF repository's drafter file (`mtp-*.gguf`, `Q8_0` by
-  default).
+  comes down whole, every part (a Qwen4 quant's second part is its n-gram table; `--ple <file>` imports another).
+  `-hfd org/name` picks a GGUF repository's drafter file (`mtp-*.gguf`, `Q8_0` by default).
 - **Fast and resumable**: files come in ranges over eight connections, an interrupted download continues where it
   stopped, and every file is checked against its SHA-256 before it is used.
 - **Gated and private repositories** need `HF_TOKEN` (or the token file `hf auth login` writes) from an account that
