@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -502,6 +503,15 @@ public:
     Graph extracted(const std::vector<GraphOutput>& outputs, const WeightStore* weights = nullptr,
                     int32_t from = 0) const;
     static std::string cut_input(Value v);
+    // Per node, whether its outputs come from weights and constants alone (no input, slot or buffer upstream): the
+    // same every run. Weight and Constant nodes are; Input nodes are not.
+    std::vector<char> weight_only() const;
+    // A graph of the computed nodes `nodes` of this one (ascending; none a leaf or weight_only) giving `outputs`
+    // (values of those nodes, or leaves and weight_only values): the leaves they read and the weight_only values they
+    // read are copied (their nodes, with what those read); every other value they read becomes an input named
+    // cut_input(value) of its type. The slots of the nodes, renumbered; segments and min_tokens kept. A part of every
+    // run (a pipeline split: backend/split), fed the values the parts before it computed.
+    Graph part(std::span<const int32_t> nodes, const std::vector<GraphOutput>& outputs) const;
     // Human-readable listing, one node per line.
     std::string dump() const;
 

@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "backend/backend.h"
+#include "backend/split/split.h"
 #include "engine/engine.h"
 #include "engine/service.h"
 
@@ -28,6 +29,8 @@ inline constexpr int kLookupDrafts = 7;
 struct ServiceOptions {
     std::string backend = "sycl";
     SessionOptions session;
+    // Devices to split the model's layers across (backend/split; two or more, session.device then empty), and how.
+    split::Request split;
     EngineOptions engine;  // spec_k: 0 is off, kDraftersCount the drafter's own
     std::string model_id;  // empty = the model directory name
     bool vision = true;    // load the vision encoder when the checkpoint has one

@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <future>
+#include <optional>
 
 #include "audio/audio.h"
 #include "audio/split.h"
@@ -147,28 +149,6 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
         log::info(info.id, " has no batch graph: the ", engine_options.sequences, " requests in flight decode in turn");
     }
     auto backend = make_backend(options.backend);
-    // The media encoders first: what they hold of the device is then part of the bill the decoder's session checks.
-    EncoderSessions encoders;
-    for (size_t k = 0; k < kModalities; ++k) {
-        const auto m = static_cast<Modality>(k);
-        const MediaEncoder* encoder = model->encoder(m);
-        if (encoder == nullptr) continue;
-        SessionOptions encoder_options = session_options;
-        encoder_options.max_context = int64_t{1} << 20;  // stateless: bounds one run's rows only
-        encoder_options.sequences = 1;
-        Timer encoder_timer;
-        const std::vector<const graph::Graph*> encoder_programs = encoder->programs();
-        encoders[k] = backend->compile(encoder_programs, model->weights(), encoder_options);
-        // The first run of a program pays the plugin's kernel setup (about 2 s on a GPU): pay it here, on a neutral
-        // item, rather than on the first request with media.
-        for (const EncoderRun& run : encoder->warm_up_item().runs) {
-            TensorMap warm;
-            encoders[k]->run(run.program, run.inputs, warm);
-        }
-        log::info("compiled and warmed up the ", modality_name(m), " encoder (", encoder_programs.size(),
-                  " program(s), ", encoder_programs.front()->nodes().size(), " nodes) in ",
-                  static_cast<int>(encoder_timer.elapsed_ms()), " ms");
-    }
     // The cache of the whole context and the largest steps reserved at load: --ctx is refused now, not halfway into
     // a long prompt. Speculating, prefill chunks run the prefill program and verifies the verify program
     // (spec::Program); a drafter's own steps are small. Batching, a batch step is a token of each sequence, and a
@@ -184,17 +164,69 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
         if (engine_options.batch_draft) session_options.max_step_tokens.push_back(rounds * (engine_options.spec_k + 1));
     }
     if (engine_options.batch && !speculate) session_options.max_step_tokens.push_back(engine_options.sequences);
+    // Split across devices: the layers each runs, and where the head and the media encoders go.
+    std::optional<split::Plan> plan;
+    if (!options.split.devices.empty()) {
+        if (!session_options.device.empty()) fail("give --device or --devices, not both");
+        std::vector<const graph::Graph*> encoder_programs;
+        for (size_t k = 0; k < kModalities; ++k) {
+            if (const MediaEncoder* e = model->encoder(static_cast<Modality>(k))) {
+                for (const graph::Graph* g : e->programs()) encoder_programs.push_back(g);
+            }
+        }
+        plan = split::plan(programs, encoder_programs, model->weights(), session_options, options.split,
+                           backend->devices());
+        const std::vector<split::DeviceBill> bills =
+            split::bills(programs, encoder_programs, model->weights(), session_options, *plan);
+        log::info("split: ", plan->describe(),
+                  encoder_programs.empty() ? "" : "; the media encoders on " + plan->devices[plan->encoders]);
+        const auto gib = [](int64_t bytes) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%.1f GiB", static_cast<double>(bytes) / static_cast<double>(1 << 30));
+            return std::string(buf);
+        };
+        for (size_t d = 0; d < bills.size(); ++d) {
+            log::info("split: ", plan->devices[d], " holds about ", gib(bills[d].weights), " of weights and ",
+                      gib(bills[d].state), " of state at ", session_options.max_context, " tokens");
+        }
+    }
+    // The media encoders first: what they hold of the device is then part of the bill the decoder's session checks.
+    EncoderSessions encoders;
+    for (size_t k = 0; k < kModalities; ++k) {
+        const auto m = static_cast<Modality>(k);
+        const MediaEncoder* encoder = model->encoder(m);
+        if (encoder == nullptr) continue;
+        SessionOptions encoder_options = session_options;
+        encoder_options.max_step_tokens.clear();
+        if (plan) encoder_options.device = plan->devices[plan->encoders];
+        encoder_options.max_context = int64_t{1} << 20;  // stateless: bounds one run's rows only
+        encoder_options.sequences = 1;
+        Timer encoder_timer;
+        const std::vector<const graph::Graph*> encoder_programs = encoder->programs();
+        encoders[k] = backend->compile(encoder_programs, model->weights(), encoder_options);
+        // The first run of a program pays the plugin's kernel setup (about 2 s on a GPU): pay it here, on a neutral
+        // item, rather than on the first request with media.
+        for (const EncoderRun& run : encoder->warm_up_item().runs) {
+            TensorMap warm;
+            encoders[k]->run(run.program, run.inputs, warm);
+        }
+        log::info("compiled and warmed up the ", modality_name(m), " encoder (", encoder_programs.size(),
+                  " program(s), ", encoder_programs.front()->nodes().size(), " nodes) in ",
+                  static_cast<int>(encoder_timer.elapsed_ms()), " ms");
+    }
     Timer compile_timer;
     std::unique_ptr<Session> session;
     try {
-        session = backend->compile(programs, model->weights(), session_options);
+        session = plan ? split::compile(*backend, programs, model->weights(), session_options, *plan)
+                       : backend->compile(programs, model->weights(), session_options);
     } catch (const Error& e) {
         const bool media = std::any_of(encoders.begin(), encoders.end(), [](const auto& e) { return e != nullptr; });
         if (!media) throw;
         fail(e.what(), " (the media encoders hold some of that memory: --no-vision leaves them out)");
     }
-    log::info("compiled on ", options.backend, " ", session_options.device.empty() ? "(default device)" : session_options.device,
-              " in ", static_cast<int>(compile_timer.elapsed_ms()), " ms");
+    const std::string where = plan ? str_cat(plan->devices.size(), " devices")
+                              : session_options.device.empty() ? "(default device)" : session_options.device;
+    log::info("compiled on ", options.backend, " ", where, " in ", static_cast<int>(compile_timer.elapsed_ms()), " ms");
 
     s->card_.id = options.model_id.empty() ? info.id : options.model_id;
     s->card_.arch = info.arch;

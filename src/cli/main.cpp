@@ -99,6 +99,14 @@ void add_engine_options(Args& a) {
              }(),
          default_backend())
         .value("device", "device, e.g. GPU, GPU.1, CPU (default: the backend's choice)")
+        .value("devices",
+               "a language model's layers split across these devices, e.g. GPU.0,GPU.1: each holds its layers' "
+               "weights and KV cache, the hidden state handed on once a step, one device at work at a time (memory, "
+               "not speed)")
+        .value("split",
+               "--devices: a share of the layers a device, e.g. 3,1 (default: the cuts that leave the most room on "
+               "the device with the least)")
+        .value("split-layers", "--devices: the first layer of each device after the first, e.g. 20 (or 16,32)")
         .value("precision", "compute precision: f16 | f32", "f16")
         .value("kv-dtype",
                "KV cache: auto (the precision's float) | i8 (int8, a scale per token and head) | turbo4 | turbo3 | "
@@ -192,6 +200,12 @@ ServiceOptions service_options(const Args& a) {
     ServiceOptions o;
     o.backend = a.get("backend");
     o.session.device = a.get("device");
+    if (a.has("devices")) {
+        if (a.has("device")) fail("give --device or --devices, not both");
+        o.split = split::parse_request(a.get("devices"), a.get("split"), a.get("split-layers"));
+    } else if (a.has("split") || a.has("split-layers")) {
+        fail("--split and --split-layers divide the layers among --devices");
+    }
     const std::string& p = a.get("precision");
     if (p == "f16") {
         o.session.precision = DType::F16;
@@ -285,7 +299,15 @@ std::unique_ptr<DecisionRunner> decision_runner(const Args& a, const std::string
                                   letter_readout::make(load_model(dir, LoadOptions{.vision = false}), *settings));
 }
 
+// --devices splits a language model's layers; other kinds of model run on one device.
+void refuse_split(const ServiceOptions& so, const char* kind) {
+    if (!so.split.devices.empty()) {
+        fail("--devices splits a language model's layers across devices; ", kind, " runs on one (--device)");
+    }
+}
+
 DecisionRunnerOptions decision_options(const ServiceOptions& so) {
+    refuse_split(so, "a decision model");
     DecisionRunnerOptions o;
     o.backend = so.backend;
     o.session = so.session;
@@ -298,6 +320,7 @@ DecisionRunnerOptions decision_options(const ServiceOptions& so) {
 
 // The runtime of an embedding model; --ctx can lower its longest input.
 EmbeddingRunnerOptions embedding_options(const Args& a, const ServiceOptions& so) {
+    refuse_split(so, "an embedding model");
     if (!so.spec.empty()) fail("--spec is for language models: an embedding model generates no text");
     if (a.has("readout")) fail("--readout reads a language model as a decision model, not an embedding model");
     if (a.has("set-size")) fail("--set-size does not apply to an embedding model");
@@ -312,6 +335,7 @@ EmbeddingRunnerOptions embedding_options(const Args& a, const ServiceOptions& so
 // The runtime of a text-to-image model: its text encoder on --text-encoder-device when given (a second GPU, where the
 // device holds the denoiser and the text encoder together only quantized).
 ImageRunnerOptions image_options(const Args& a, const ServiceOptions& so) {
+    refuse_split(so, "an image model (its text encoder takes --text-encoder-device)");
     if (!so.spec.empty()) fail("--spec is for language models: an image model generates no text");
     for (const char* flag : {"readout", "set-size", "drafter", "lora"}) {
         if (a.has(flag)) fail("--", flag, " does not apply to an image model");
@@ -325,6 +349,7 @@ ImageRunnerOptions image_options(const Args& a, const ServiceOptions& so) {
 }
 
 SpeechRunnerOptions speech_options(const Args& a, const ServiceOptions& so) {
+    refuse_split(so, "a speech model");
     if (!so.spec.empty()) fail("--spec is for language models: a speech model's frames are not drafted");
     for (const char* flag : {"readout", "set-size", "drafter", "lora"}) {
         if (a.has(flag)) fail("--", flag, " does not apply to a speech model");
@@ -652,6 +677,7 @@ int cmd_serve(const std::vector<std::string>& argv) {
     opts.http_threads = a.get_int("http-threads");
     if (model_kind(dir) == ModelKind::Policy) {  // the policy API; /ready once warmed up
         refuse_flags(a, {"set-size"}, "a robot policy");
+        refuse_split(so, "a robot policy");
         PolicyRunnerOptions ro;
         ro.backend = so.backend;
         ro.session = so.session;
@@ -989,6 +1015,7 @@ double percentile(std::vector<double> v, double p) {
 int bench_policy(const Args& a, const std::string& dir) {
     refuse_flags(a, {"set-size"}, "a robot policy");
     const ServiceOptions so = service_options(a);
+    refuse_split(so, "a robot policy");
     PolicyRunnerOptions ro;
     ro.backend = so.backend;
     ro.session = so.session;
@@ -1419,6 +1446,9 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
     Args a;
     a.value("backend", "backend", default_backend())
         .value("device", "device, e.g. GPU, GPU.1, CPU (default: the backend's choice)")
+        .value("devices", "the model's layers split across these devices, as serve's --devices")
+        .value("split", "--devices: a share of the layers a device, as serve's --split")
+        .value("split-layers", "--devices: the first layer of each device after the first, as serve's --split-layers")
         .value("precision", "compute precision: f16 | f32", "f16")
         .value("kv-dtype", "KV cache, as serve's --kv-dtype", "auto")
         .value("text", "the text to score (UTF-8; the model's special tokens written in it count as those tokens); "
@@ -1491,7 +1521,21 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
     po.step = a.get_int("step");
     if (po.step < 1) fail("--step must be at least 1, got ", po.step);
     so.max_step_tokens = {po.step};
-    const auto session = make_backend(a.get("backend"))->compile(*model->batch_graph(), model->weights(), so);
+    const auto backend = make_backend(a.get("backend"));
+    std::unique_ptr<Session> session;
+    if (a.has("devices")) {
+        if (a.has("device")) fail("give --device or --devices, not both");
+        const graph::Graph* programs[] = {model->batch_graph()};
+        const split::Request request = split::parse_request(a.get("devices"), a.get("split"), a.get("split-layers"));
+        const split::Plan plan = split::plan(programs, {}, model->weights(), so, request, backend->devices());
+        log::info("split: ", plan.describe());
+        session = split::compile(*backend, programs, model->weights(), so, plan);
+    } else {
+        if (a.has("split") || a.has("split-layers")) {
+            fail("--split and --split-layers divide the layers among --devices");
+        }
+        session = backend->compile(*model->batch_graph(), model->weights(), so);
+    }
 
     std::unique_ptr<eval::BaseWriter> save;
     Timer timer;

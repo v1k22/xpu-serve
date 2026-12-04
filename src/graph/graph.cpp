@@ -246,6 +246,121 @@ Graph Graph::extracted(const std::vector<GraphOutput>& outputs, const WeightStor
     return out;
 }
 
+std::vector<char> Graph::weight_only() const {
+    std::vector<char> fixed(nodes_.size(), 0);
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        const Node& n = nodes_[i];
+        switch (n.kind) {
+            case OpKind::Weight:
+            case OpKind::Constant:
+                fixed[i] = 1;
+                continue;
+            case OpKind::Input:
+            case OpKind::KvCache:
+            case OpKind::KvRead:
+            case OpKind::CausalConv:
+            case OpKind::DynamicConv:
+            case OpKind::GatedDelta:
+            case OpKind::BufferWrite:
+            case OpKind::BufferRead:
+                continue;
+            default:
+                fixed[i] = std::all_of(n.inputs.begin(), n.inputs.end(),
+                                       [&](const Value& v) { return fixed[static_cast<size_t>(v.node)] != 0; });
+        }
+    }
+    return fixed;
+}
+
+Graph Graph::part(std::span<const int32_t> nodes, const std::vector<GraphOutput>& outputs) const {
+    const std::vector<char> fixed = weight_only();
+    const auto copied = [&](int32_t n) {  // a node a part copies rather than takes or is fed
+        return fixed[static_cast<size_t>(n)] != 0 || nodes_[static_cast<size_t>(n)].kind == OpKind::Input;
+    };
+    std::vector<char> take(nodes_.size(), 0);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const int32_t n = nodes[i];
+        XS_CHECK(n >= 0 && static_cast<size_t>(n) < nodes_.size() && (i == 0 || n > nodes[i - 1]), "part: node ", n,
+                 " is not a node of the graph in order");
+        XS_CHECK(!copied(n), "part: ", where(Value{n, 0}), " is a leaf or computed from weights alone");
+        take[static_cast<size_t>(n)] = 1;
+    }
+    std::vector<char> copy(nodes_.size(), 0);
+    std::set<std::pair<int32_t, int32_t>> cut;  // values the part is fed
+    std::vector<int32_t> open;
+    const auto read = [&](Value v) {
+        if (take[static_cast<size_t>(v.node)]) return;
+        if (copied(v.node)) {
+            open.push_back(v.node);
+        } else {
+            cut.emplace(v.node, v.index);
+        }
+    };
+    for (const int32_t n : nodes) {
+        for (const Value& in : nodes_[static_cast<size_t>(n)].inputs) read(in);
+    }
+    for (const GraphOutput& o : outputs) {
+        XS_CHECK(o.value.node >= 0 && static_cast<size_t>(o.value.node) < nodes_.size() &&
+                     (take[static_cast<size_t>(o.value.node)] || copied(o.value.node)),
+                 "part: output '", o.name, "' is computed by none of its nodes");
+        read(o.value);
+    }
+    while (!open.empty()) {  // weight_only nodes read only such nodes and leaves
+        const int32_t n = open.back();
+        open.pop_back();
+        if (copy[static_cast<size_t>(n)]) continue;
+        copy[static_cast<size_t>(n)] = 1;
+        for (const Value& in : nodes_[static_cast<size_t>(n)].inputs) open.push_back(in.node);
+    }
+    Graph out;
+    out.segmented_ = segmented_;
+    out.min_tokens_ = min_tokens_;
+    std::map<std::pair<int32_t, int32_t>, Value> fed;
+    for (const auto& [node, index] : cut) {
+        Node in;
+        in.kind = OpKind::Input;
+        in.attrs = InputAttrs{cut_input(Value{node, index})};
+        in.outputs = {nodes_[static_cast<size_t>(node)].outputs[static_cast<size_t>(index)]};
+        in.label = cut_input(Value{node, index});
+        out.nodes_.push_back(std::move(in));
+        fed[{node, index}] = Value{static_cast<int32_t>(out.nodes_.size() - 1), 0};
+    }
+    std::vector<int32_t> map(nodes_.size(), -1);
+    std::map<int, int> kv, conv, recurrent;  // old slot -> new
+    const auto renumber = [](std::map<int, int>& slots, int old, auto& list, const auto& source) {
+        auto [it, added] = slots.emplace(old, static_cast<int>(list.size()));
+        if (added) list.push_back(source[static_cast<size_t>(old)]);
+        return it->second;
+    };
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        if (!take[i] && !copy[i]) continue;
+        Node node = nodes_[i];
+        for (Value& in : node.inputs) {
+            if (const auto it = fed.find({in.node, in.index}); it != fed.end()) {
+                in = it->second;
+            } else {
+                in.node = map[static_cast<size_t>(in.node)];
+            }
+        }
+        if (node.kind == OpKind::KvCache || node.kind == OpKind::KvRead) {
+            int& slot = std::get<KvCacheAttrs>(node.attrs).slot;
+            slot = renumber(kv, slot, out.kv_slots_, kv_slots_);
+        } else if (node.kind == OpKind::CausalConv || node.kind == OpKind::DynamicConv) {
+            int& slot = std::get<StateAttrs>(node.attrs).slot;
+            slot = renumber(conv, slot, out.conv_slots_, conv_slots_);
+        } else if (node.kind == OpKind::GatedDelta) {
+            int& slot = std::get<StateAttrs>(node.attrs).slot;
+            slot = renumber(recurrent, slot, out.recurrent_slots_, recurrent_slots_);
+        }
+        out.nodes_.push_back(std::move(node));
+        map[i] = static_cast<int32_t>(out.nodes_.size() - 1);
+    }
+    for (const GraphOutput& o : outputs) {
+        out.outputs_.push_back({o.name, Value{map[static_cast<size_t>(o.value.node)], o.value.index}});
+    }
+    return out;
+}
+
 Graph::Scope::Scope(Graph& g, std::string_view name) : g_(g), prev_size_(g.scope_.size()) {
     if (!g_.scope_.empty()) g_.scope_ += '.';
     g_.scope_ += name;
