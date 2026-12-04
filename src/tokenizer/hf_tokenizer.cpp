@@ -105,6 +105,13 @@ public:
         return ids;
     }
 
+    std::vector<int32_t> encode_ordinary(std::string_view text) const override {
+        std::vector<int32_t> ids;
+        if (text.empty()) return ids;
+        encode_plain(normalizer_ ? normalizer_->normalize(text) : std::string(text), ids);
+        return ids;
+    }
+
     std::vector<int32_t> with_special_tokens(std::vector<int32_t> ids) const override {
         return post_processor_ ? post_processor_->single(std::move(ids)) : ids;
     }
@@ -201,7 +208,13 @@ private:
 
 }  // namespace
 
-std::unique_ptr<Tokenizer> Tokenizer::load(const std::filesystem::path& model_dir) {
+std::unique_ptr<Tokenizer> Tokenizer::load(const std::filesystem::path& dir) {
+    // Qwen4's release keeps its Hugging Face tokenizer under tokenizer-compat/ (the root's is the reference one, in
+    // Python over tiktoken): the same vocabulary and merges.
+    const std::filesystem::path model_dir = !std::filesystem::exists(dir / "tokenizer.json") &&
+                                                    std::filesystem::exists(dir / "tokenizer-compat" / "tokenizer.json")
+                                                ? dir / "tokenizer-compat"
+                                                : dir;
     const auto config_path = model_dir / "tokenizer_config.json";
     const nlohmann::json tokenizer_config =
         std::filesystem::exists(config_path) ? cfg::read_json(config_path) : nlohmann::json::object();

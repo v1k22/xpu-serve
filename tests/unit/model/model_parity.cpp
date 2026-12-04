@@ -47,7 +47,7 @@ TEST_CASE("model matches Hugging Face logits and greedy output" * doctest::skip(
     const double min_cosine = f32 ? 0.9999 : 0.995;
     const size_t greedy_must_match = f32 ? 32 : 8;
 
-    auto model = xs::load_model(*xs::test::model_dir());
+    auto model = xs::load_model(*xs::test::model_dir(), {.max_context = parity_options().max_context});
     auto session = xs::make_backend(backend_name)->compile(model->graph(), model->weights(), parity_options());
 
     // Prompt logits straight from the session. Cases with audio are audio_parity.cpp's.

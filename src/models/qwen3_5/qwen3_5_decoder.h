@@ -29,6 +29,9 @@ public:
     struct Inputs {
         graph::Value ids;  // "token_ids" [kT] i32
         graph::Value pos;  // "positions" [kT] i32, or [kT, 3] with three axes
+        // "ngram_rows" [kT, Config::ngram.embed_dim] f32: each token's rows of Qwen4's n-gram table, read on the host
+        // (ngram_rows()); invalid without an n-gram embedding.
+        graph::Value ngram_rows;
     };
     Inputs inputs(graph::Graph& g) const;
     // Fills those inputs for `tokens` at positions start_pos, start_pos + 1, ... (on every axis).
@@ -46,7 +49,9 @@ public:
 
     // The embedded tokens through the decoder's layers in the order they run (Config::plan): the state after each
     // run (before the final norm; inside the hyper-connections, their streams [T, streams, hidden]). A layer's first
-    // run keeps its state slots under "layers.<i>", a later one under "layers.<i>.pass<n>".
+    // run keeps its state slots under "layers.<i>", a later one under "layers.<i>.pass<n>". With Qwen4's gated
+    // residual every layer's state is its streams [T, streams, hidden], but the last one's, which is their final mix
+    // [T, hidden] (the hidden state; there is no final norm).
     std::vector<graph::Value> layers(graph::Graph& g, const Inputs& in, Attention attention = Attention::Causal) const;
     // The same from rows `h` [kT, hidden] in place of the embedded tokens (an image's rows among them).
     std::vector<graph::Value> layers(graph::Graph& g, const Inputs& in, graph::Value h,
@@ -56,8 +61,10 @@ public:
     // One decoder layer from the weights under `L` (".../layers.<i>."); `label` names its state slots.
     graph::Value layer(graph::Graph& g, const std::string& L, const std::string& label, LayerKind kind, graph::Value h,
                        graph::Value pos, const Rope& rope, Attention attention = Attention::Causal) const;
-    // The norm after the last layer.
-    graph::Value final_norm(graph::Graph& g, graph::Value h) const { return norm(g, h, prefix_ + "norm.weight"); }
+    // The norm after the last layer (none in Qwen4: h as it is).
+    graph::Value final_norm(graph::Graph& g, graph::Value h) const {
+        return cfg_.final_norm ? norm(g, h, prefix_ + "norm.weight") : h;
+    }
 
     // Qwen3_5RMSNorm is zero-centered: x * rsqrt(mean(x^2) + eps) * (1 + w).
     graph::Value norm(graph::Graph& g, graph::Value x, const std::string& name) const;
@@ -85,6 +92,31 @@ private:
                                   graph::Value x) const;
     graph::Value full_attention(graph::Graph& g, const std::string& layer, const std::string& label, graph::Value x,
                                 graph::Value pos, const Rope& rope, Attention attention) const;
+
+    // Qwen4 (qwen4_layers.cpp). Every layer inside the gated residual's streams, the n-gram embedding added before its
+    // layer, the final mix.
+    std::vector<graph::Value> residual_layers(graph::Graph& g, const Inputs& in, graph::Value h, const Rope& rope,
+                                              Attention attention) const;
+    // Streams r [T, streams, hidden] RMS-normed one by one, times 1 + the weight's row of each.
+    graph::Value norm_streams(graph::Graph& g, graph::Value r, const std::string& name) const;
+    // What a branch reads from the streams under the gated residual `P` (".../attn_hyper_connection."): the normed
+    // streams, flattened [T, streams * hidden], and their weighted mean [T, hidden].
+    struct ResidualRead {
+        graph::Value normed, flat, x;
+    };
+    ResidualRead residual_read(graph::Graph& g, const std::string& P, graph::Value r) const;
+    // The streams after a branch: r + 2 sigmoid(inject(normed) / streams) (outer) branch(read).
+    template <typename Branch>
+    graph::Value residual_branch(graph::Graph& g, const std::string& P, graph::Value r, Branch branch) const;
+    // Qwen Sparse Attention (Qwen4MoeTextQSAIndexer, Qwen4MoeTextAttention) of the layer's rotated queries over its
+    // keys and values: the indexer's queries and its raw keys (kept in a KV slot of their own, two halves of a key a
+    // row), then Graph::sparse_attention.
+    graph::Value sparse_attend(graph::Graph& g, const std::string& L, const std::string& label, graph::Value x,
+                               graph::Value pos, const Rope& rope, graph::Value q, graph::Value k,
+                               graph::Value v) const;
+    // The n-gram embedding's addition to the streams r (Qwen4MoeTextPLELayer) from the tokens' table rows.
+    graph::Value ngram(graph::Graph& g, const std::string& L, const std::string& label, graph::Value r,
+                       graph::Value rows) const;
 
     const Config& cfg_;
     const WeightStore& weights_;

@@ -44,6 +44,7 @@ std::string_view op_name(OpKind kind) {
         case OpKind::Silu: return "Silu";
         case OpKind::Softplus: return "Softplus";
         case OpKind::Clamp: return "Clamp";
+        case OpKind::SignedSqrt: return "SignedSqrt";
         case OpKind::RmsNorm: return "RmsNorm";
         case OpKind::Reshape: return "Reshape";
         case OpKind::Slice: return "Slice";
@@ -72,6 +73,7 @@ std::string_view op_name(OpKind kind) {
         case OpKind::BufferRead: return "BufferRead";
         case OpKind::Snake: return "Snake";
         case OpKind::Sample: return "Sample";
+        case OpKind::SparseAttention: return "SparseAttention";
     }
     return "?";
 }
@@ -422,6 +424,11 @@ Value Graph::clamp(Value x, float lo, float hi) {
     return elementwise_unary(OpKind::Clamp, x, ClampAttrs{lo, hi});
 }
 
+Value Graph::signed_sqrt(Value x, float eps) {
+    XS_CHECK(eps >= 0.0f, "signed_sqrt eps must not be negative, got ", eps, " at ", where(x));
+    return elementwise_unary(OpKind::SignedSqrt, x, NormAttrs{eps});
+}
+
 Value Graph::rms_norm(Value x, float eps) {
     XS_CHECK(!type(x).shape.empty(), "rms_norm of a scalar at ", where(x));
     return add_node(OpKind::RmsNorm, {x}, NormAttrs{eps}, {TensorType{DType::F32, type(x).shape}}, "rms_norm");
@@ -756,6 +763,31 @@ std::pair<Value, Value> Graph::kv_read(int slot) {
     const TensorType all{DType::F32, {kL, s.num_kv_heads, s.head_dim}};
     const Value out = add_node(OpKind::KvRead, {}, KvCacheAttrs{slot}, {all, all}, "kv_read");
     return {Value{out.node, 0}, Value{out.node, 1}};
+}
+
+Value Graph::sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value ik, Value iv, Value key_norm,
+                              Value inv_freq, const SparseAttentionAttrs& attrs) {
+    const Dims& qs = type(q).shape;
+    const Dims& ks = type(k_all).shape;
+    const Dims& is = type(iq).shape;
+    const Dims& iks = type(ik).shape;
+    XS_CHECK(qs.size() == 3 && qs[0] == kT && ks.size() == 3 && ks[0] == kL && ks == type(v_all).shape &&
+                 ks[2] == qs[2] && qs[1] % ks[1] == 0,
+             "sparse attention takes q [T, heads, head_dim] and k / v [L, kv_heads, head_dim] (heads a multiple of "
+             "kv_heads), got ", shape_to_string(qs), " and ", shape_to_string(ks));
+    XS_CHECK(is.size() == 3 && is[0] == kT && iks.size() == 3 && iks[0] == kL && iks[1] == 1 &&
+                 iks == type(iv).shape && 2 * iks[2] == is[2],
+             "sparse attention takes index queries [T, heads, Di] and index keys ik / iv [L, 1, Di / 2], got ",
+             shape_to_string(is), " and ", shape_to_string(iks));
+    XS_CHECK(type(key_norm).shape == Dims{is[2]}, "sparse attention's key norm must be [", is[2], "], got ",
+             shape_to_string(type(key_norm).shape));
+    XS_CHECK(attrs.group >= 1 && attrs.budget >= attrs.group && attrs.budget % attrs.group == 0 &&
+                 attrs.rotary_dim > 0 && attrs.rotary_dim % 2 == 0 && attrs.rotary_dim <= is[2] &&
+                 type(inv_freq).shape == Dims{attrs.rotary_dim / 2},
+             "sparse attention: group ", attrs.group, ", budget ", attrs.budget, ", rotary dims ", attrs.rotary_dim,
+             " and inv_freq ", shape_to_string(type(inv_freq).shape), " do not fit index heads of ", is[2]);
+    return add_node(OpKind::SparseAttention, {q, k_all, v_all, iq, ik, iv, key_norm, inv_freq}, attrs,
+                    {TensorType{DType::F32, qs}}, "sparse_attention");
 }
 
 Value Graph::attention(Value q, Value k_all, Value v_all, const AttentionAttrs& attrs) {
@@ -1108,6 +1140,9 @@ std::string attrs_to_string(const Attrs& a) {
                 os << "cap=" << v.cap;
             } else if constexpr (std::is_same_v<T, ClampAttrs>) {
                 os << "lo=" << v.lo << " hi=" << v.hi;
+            } else if constexpr (std::is_same_v<T, SparseAttentionAttrs>) {
+                os << "scale=" << v.scale << " budget=" << v.budget << " group=" << v.group << " eps=" << v.eps
+                   << " rotary_dim=" << v.rotary_dim;
             } else if constexpr (std::is_same_v<T, BufferAttrs>) {
                 os << "label=" << v.label << " shape=" << shape_to_string(v.shape) << " axis=" << v.axis;
                 if (v.rows > 0) os << " rows=" << v.rows;

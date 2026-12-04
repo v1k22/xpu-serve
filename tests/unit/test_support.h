@@ -31,6 +31,13 @@ inline std::optional<std::filesystem::path> llama3_dir() {
 
 // Directory of a thinkingmachines/Inkling-2-Mini checkpoint, or of its tokenizer.json alone (not kept in this
 // repository), for the parity of its tokenizer; nullopt when XS_INKLING2_DIR is unset.
+// Directory of a Qwen/Qwen4-35B-A3B checkpoint, or of its tokenizer files alone (tokenizer-compat/).
+inline std::optional<std::filesystem::path> qwen4_dir() {
+    const char* p = std::getenv("XS_QWEN4_DIR");
+    if (p == nullptr || *p == '\0') return std::nullopt;
+    return std::filesystem::path(p);
+}
+
 inline std::optional<std::filesystem::path> inkling2_dir() {
     const char* p = std::getenv("XS_INKLING2_DIR");
     if (p == nullptr || *p == '\0') return std::nullopt;

@@ -77,7 +77,7 @@ const MediaEncoder* Model::encoder(Modality m) const {
 std::vector<std::string> supported_model_types() {
     return {"gemma4",      "gemma4_text",  "gemma4_unified",   "inkling2_loop", "lfm3",      "llama",          "qwen3",
             "qwen3_moe",   "qwen3_5",      "qwen3_5_text",     "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_asr",
-            "qwen3_omni_moe", "sensenova_loop"};
+            "qwen3_omni_moe", "qwen4_moe",    "qwen4_moe_text",   "sensenova_loop"};
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOptions& options) {
@@ -98,7 +98,7 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOp
         return gemma4::load(dir, config, options);
     }
     if (type == "qwen3_5" || type == "qwen3_5_text" || type == "qwen3_5_moe" || type == "qwen3_5_moe_text" ||
-        type == "sensenova_loop") {
+        type == "sensenova_loop" || type == "qwen4_moe" || type == "qwen4_moe_text") {
         return qwen3_5::load(dir, config, options);
     }
     if (type == "lfm3") return lfm3::load(dir, config, options);

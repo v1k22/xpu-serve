@@ -55,7 +55,8 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
                                                    .batch = batch || lookup,
                                                    .drafter = options.drafter,
                                                    .draft_shortlist = options.draft_shortlist,
-                                                   .drafts = spec_k});
+                                                   .drafts = spec_k,
+                                                   .max_context = options.engine.max_context});
     if (!options.lora.empty()) {
         gguf_import::Adapter adapter = gguf_import::read_lora(options.lora, options.lora_scale);
         log::info("adapter ", options.lora.filename().string(), " (", adapter.architecture, "): ",

@@ -189,6 +189,17 @@ public:
     virtual void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
                                            std::span<const RotaryPosition> positions,
                                            std::span<const float* const> embeddings, TensorMap& inputs) const;
+    // How many of a sequence's tokens before a step the step's inputs read: Qwen4's n-gram embedding hashes each token
+    // with the ones before it. 0 for most models.
+    virtual int64_t token_history() const { return 0; }
+    // The engine's call for a step of one sequence: prepare_positioned_inputs, with `history` the last token_history()
+    // tokens before the step (fewer at the sequence's start, none before position 0; -1 for a media item's row).
+    virtual void prepare_step_inputs(std::span<const int32_t> history, std::span<const int32_t> tokens, int64_t start,
+                                     std::span<const RotaryPosition> positions,
+                                     std::span<const float* const> embeddings, TensorMap& inputs) const {
+        (void)history;
+        prepare_positioned_inputs(tokens, start, positions, embeddings, inputs);
+    }
     // Null for a text-only model, or when vision was not loaded.
     virtual const VisionEncoder* vision() const { return nullptr; }
     // Null for a model that takes no audio.
@@ -224,6 +235,9 @@ struct LoadOptions {
     // The drafts a round will ask for, when known (0: the drafter's own count): a block drafter runs no more rows than
     // these and the pending token.
     int64_t drafts = 0;
+    // The longest sequence the model's sessions will hold (0: unknown). A model may build simpler programs that are
+    // exact within it: Qwen4's sparse attention is causal attention until a query may pick past its budget.
+    int64_t max_context = 0;
 };
 
 // Reads <dir>/config.json and dispatches on model_type. Throws xs::Error naming unsupported architectures.

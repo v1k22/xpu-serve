@@ -2,7 +2,7 @@
 """A tiny random checkpoint of a supported architecture, for parity tests (test-only).
 
     python -I tests/parity/model/make_tiny.py --arch llama|qwen3|qwen3_moe|qwen3_5|qwen3_5_moe|qwen3_5_vl|qwen3_5_moe_vl|gemma4_moe|gemma4_moe_vl|gemma4_unified|lfm3|
-        sensenova_loop|qwen3_asr|inkling2_loop --tokenizer-from <dir> --out <dir>
+        sensenova_loop|qwen3_asr|inkling2_loop|qwen4_moe --tokenizer-from <dir> --out <dir>
     python -I tests/parity/model/make_tiny.py --arch bert|nomic_bert --tokenizer-from <dir> --out <dir>
         [--pooling mean|cls] [--normalize] [--max-seq-length N]
     python -I tests/parity/model/make_tiny.py --drafter dflash|dflash2|dspine --target <tiny dir> --dflash-repo <clone
@@ -115,6 +115,56 @@ def qwen3_5_moe(vocab_size, source):
     from transformers import Qwen3_5MoeForCausalLM, Qwen3_5MoeTextConfig
 
     return decisive_routers(Qwen3_5MoeForCausalLM(Qwen3_5MoeTextConfig(**qwen3_5_moe_text(vocab_size))))
+
+
+def qwen4_moe(vocab_size, source):
+    """Qwen4-35B-A3B's layout (Qwen4MoeForCausalLM, transformers main): two rounds of three Gated DeltaNet layers and a
+    sparse-attention layer, 4 residual streams through gated residuals (rank 16), the n-gram embedding at layer 2
+    (one-indexed) over a small hashed table (8 heads a bigram and a trigram, 4 values each, saved in shards as the
+    release is), and an indexer whose budget (16 tokens, 4 groups of 4) is shorter than most prompts, so the sparse
+    selection is exercised. Linear attention's output gate is a sigmoid. No MTP head (transformers has none)."""
+    from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    text = dict(
+        vocab_size=vocab_size, hidden_size=64, num_hidden_layers=8,
+        layer_types=["linear_attention"] * 3 + ["full_attention"] + ["linear_attention"] * 3 + ["full_attention"],
+        full_attention_interval=4, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        linear_num_key_heads=2, linear_num_value_heads=4, linear_key_head_dim=32, linear_value_head_dim=32,
+        linear_conv_kernel_dim=4, num_experts=8, num_experts_per_tok=2, moe_intermediate_size=32,
+        shared_expert_intermediate_size=48, max_position_embeddings=4096, tie_word_embeddings=False,
+        rms_norm_eps=1e-6, initializer_range=0.05, output_gate_type="sigmoid", hidden_act="silu",
+        hc_count=4, hc_lowrank=16, ple_layer_ids=[2], ple_embed_dim=64, ple_conv_kernel_size=4, ngram_size=3,
+        heads_per_ngram=8, ngram_vocab_size_base=1009, make_ngram_vocab_size_divisible_by=512, split_ngram_parts=4,
+        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=16, indexer_compress_ratio=4,
+        eos_token_id=248044, bos_token_id=248044,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000000.0, "partial_rotary_factor": 0.25,
+                         "mrope_section": [2, 1, 1], "mrope_interleaved": True})
+    model = Qwen4MoeForCausalLM(Qwen4MoeTextConfig(**text))
+    with torch.no_grad():  # norms (zero-centered) and the n-gram table away from their initial values
+        for name, p in model.named_parameters():
+            if p.dim() == 1 and "norm" in name:
+                p.uniform_(-0.5, 0.5)
+            elif "ngram_embedding" in name:
+                p.normal_(0.0, 1.0)
+    return decisive_routers(model)
+
+
+def released_qwen4_layout(out, source):
+    """The release's files beside the tiny weights: the Hugging Face tokenizer under tokenizer-compat/ (where the
+    release keeps it), the reference tokenizer's files (tiktoken.model, the root tokenizer_config.json, the Python) at
+    the root, and generation_config.json's stop tokens (<|im_end|>, <|endoftext|>)."""
+    release = os.path.dirname(os.path.abspath(source.rstrip("/")))
+    compat = os.path.join(out, "tokenizer-compat")
+    os.makedirs(compat, exist_ok=True)
+    for f in os.listdir(source):
+        shutil.copy(os.path.join(source, f), os.path.join(compat, f))
+    for f in TOKENIZER_FILES:
+        if os.path.exists(os.path.join(out, f)):
+            os.remove(os.path.join(out, f))
+    for f in ("tiktoken.model", "tokenizer_config.json", "tokenization_qwen4.py", "encoding_qwen4.py",
+              "qwen4_detector.py", "generation_config.json"):
+        if os.path.exists(os.path.join(release, f)):
+            shutil.copy(os.path.join(release, f), os.path.join(out, f))
 
 
 def qwen3_5_text(vocab_size):
@@ -696,7 +746,8 @@ def perturbed(model):
 
 ARCHS = {"llama": llama, "qwen3": qwen3, "qwen3_moe": qwen3_moe, "qwen3_5": qwen3_5, "qwen3_5_moe": qwen3_5_moe, "qwen3_5_vl": qwen3_5_vl, "qwen3_5_moe_vl": qwen3_5_moe_vl,
          "gemma4_moe": gemma4_moe, "gemma4_moe_vl": gemma4_moe_vl, "gemma4_unified": gemma4_unified, "lfm3": lfm3, "sensenova_loop": sensenova_loop, "qwen3_asr": qwen3_asr,
-         "qwen3_omni": qwen3_omni, "inkling2_loop": inkling2_loop, "bert": bert, "nomic_bert": nomic_bert}
+         "qwen3_omni": qwen3_omni, "inkling2_loop": inkling2_loop, "bert": bert, "nomic_bert": nomic_bert,
+         "qwen4_moe": qwen4_moe}
 ENCODERS = {"bert", "nomic_bert"}
 ENCODER_TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "vocab.txt", "special_tokens_map.json"]
 
@@ -920,8 +971,9 @@ def main():
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_from, trust_remote_code=False)
     model = ARCHS[args.arch](len(tok), args.tokenizer_from)
-    model.config.eos_token_id = tok.eos_token_id
-    model.generation_config.eos_token_id = tok.eos_token_id
+    if args.arch != "qwen4_moe":  # Qwen4's eos_token_id (<|endoftext|>) is where the n-gram hashing restarts
+        model.config.eos_token_id = tok.eos_token_id
+        model.generation_config.eos_token_id = tok.eos_token_id
     qwen = args.arch in ("qwen3_5", "qwen3_5_moe", "qwen3_5_vl", "qwen3_5_moe_vl", "sensenova_loop")  # an MTP head
     if qwen:
         model.config.get_text_config().mtp_num_hidden_layers = 1
@@ -939,8 +991,10 @@ def main():
         fuse_experts(weights)
     if args.arch == "qwen3_asr":
         released_asr_layout(args.out)
-    with open(os.path.join(args.tokenizer_from, "config.json")) as f:
-        auto_map = json.load(f).get("auto_map")
+    auto_map = None
+    if os.path.exists(os.path.join(args.tokenizer_from, "config.json")):  # Qwen4's tokenizer-compat/ has none
+        with open(os.path.join(args.tokenizer_from, "config.json")) as f:
+            auto_map = json.load(f).get("auto_map")
     code = [f for f in os.listdir(args.tokenizer_from) if f.endswith(".py")] if auto_map else []
     if auto_map:  # the checkpoint's own modeling code: the tiny model loads with it too
         with open(os.path.join(args.out, "config.json")) as f:
@@ -952,6 +1006,8 @@ def main():
         src = os.path.join(args.tokenizer_from, f)
         if os.path.exists(src):
             shutil.copy(src, os.path.join(args.out, f))
+    if args.arch == "qwen4_moe":
+        released_qwen4_layout(args.out, args.tokenizer_from)
     print(f"{args.arch}: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M parameters -> {args.out}")
 
 

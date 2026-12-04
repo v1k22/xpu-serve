@@ -423,6 +423,21 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       10,000 patches), so the image parity test's tower session takes the engine's encoder bound. Checked against
       transformers 5.19 fp32 (E4B text and images at f32 and f16 on the B60, 26B-A4B's original at f32 on cpu-ref, its
       q4 pack on the B60); the Gemma 4 E4B and 26B-A4B assistants draft for them (2.05 and 2.31 tokens a round)
+- [x] Qwen4-35B-A3B text (`qwen4_moe`, docs/decisions/0045): the gated residual, the n-gram embedding from a host
+      table (the engine passes each step's token history, `Model::prepare_step_inputs`), sparse attention on cpu-ref
+      (SparseAttention, exact), plain causal attention within its budget; the reference's chat encoding and reply
+      parser ported (`chat/qwen4_*`, `ChatTemplate::tokens`, `Tokenizer::encode_ordinary`). Checked against
+      transformers fp32 (tiny dense and sparse, real on cpu-ref); q4 GPTQ pack KL 0.097 from fp32, 64 tok/s on the B60
+- [ ] Qwen4: sparse attention on the GPU (an indexer selection and an attention over the selected groups, f16 and i8
+      caches), then contexts past 2,051 tokens on the GPU and the context a B60 holds at each KV format
+- [ ] Qwen4: its GGUF files (`qwen4exp`, `unsloth/Qwen4-35B-A3B-GGUF`: the n-gram table in a second file, or an engram
+      file of another precision; merged hyper-connection, QKV-gate and beta-alpha tensors cut back), and the quants
+      past 24 GB on two cards
+- [ ] Qwen4: images (Qwen3-VL's tower; image tokens in the n-gram history) and the MTP head (one sparse-attention MoE
+      layer with its own mix; llama.cpp is the only reference)
+- [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
+      weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
+      logits most per byte when rounded alone)
 - [ ] An image's token budget per request and per server, as vLLM's `mm_processor_kwargs` `max_soft_tokens` (70, 140,
       280, 560 or 1,120) for Gemma 4 and MedGemma 2: the model card asks 70 or 140 a slice for CT and MRI series. The
       tower's pooling input is sized by the budget now, one program per budget or a budget-sized input

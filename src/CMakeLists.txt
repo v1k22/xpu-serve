@@ -32,7 +32,7 @@ xs_add_library(xs_tokenizer DIRS tokenizer DEPS xs_core)
 # Grammars over bytes, JSON Schema compiled into them, and the tokens of a vocabulary a grammar allows next.
 xs_add_library(xs_grammar DIRS grammar DEPS xs_core)
 
-set(xs_chat_deps xs_core)
+set(xs_chat_deps xs_core xs_tokenizer)
 if(TARGET xs_jinja)
   list(APPEND xs_chat_deps xs_jinja)
 endif()

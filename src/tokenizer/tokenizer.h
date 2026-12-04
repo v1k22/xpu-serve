@@ -31,6 +31,11 @@ public:
     // Encodes text. With parse_special, added tokens written in the text (e.g. "<|turn>") become their ids; without
     // it they are tokenized as plain text. Never adds bos/eos (chat templates do that).
     virtual std::vector<int32_t> encode(std::string_view text, bool parse_special = true) const = 0;
+    // Encodes text with no added token matched at all, special or not (tiktoken's encode_ordinary; encode without
+    // parse_special still matches added tokens that are not special, e.g. Qwen's <|fim_prefix|>). Qwen4's chat encoding
+    // tokenizes message text this way. The default is encode without parse_special, right for a vocabulary whose added
+    // tokens are all special.
+    virtual std::vector<int32_t> encode_ordinary(std::string_view text) const { return encode(text, false); }
     // The ids with the special tokens tokenizer.json's post-processor puts around one sequence (TemplateProcessing's
     // `single` template, e.g. [CLS] ... [SEP]); unchanged when the post-processor adds none.
     // with_special_tokens(encode(text)) is Hugging Face's encode(text, add_special_tokens=True).

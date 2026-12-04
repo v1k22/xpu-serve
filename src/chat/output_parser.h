@@ -41,15 +41,18 @@ public:
     virtual Thought own_thought() const { return {}; }
 };
 
-// Dialects: "gemma4", "qwen3" (Qwen 3's JSON tool calls), "qwen3_5" (Qwen 3.5's XML ones), "inkling2" (messages of
+// Dialects: "gemma4", "qwen3" (Qwen 3's JSON tool calls), "qwen3_5" (Qwen 3.5's XML ones), "qwen4" (Qwen4's, read
+// as its reference encoding reads them, qwen4_parser.h), "inkling2" (messages of
 // a kind each), "llama3" (Llama 3's JSON calls, read only when the request offers tools), "plain" (everything is
 // content). Throws xs::Error naming the known dialects otherwise.
 // prompt_tail: the end of the rendered prompt (see prompt_tail()); the parser starts in the state it leaves open, e.g.
 // in reasoning when the prompt ends inside an opened thought channel (Gemma 4) or an open <think> (Qwen 3.5).
 // `tools`: the request offers tools. Calls spelled with markers (<tool_call>, ...) are read either way; Llama 3's,
-// which look like any JSON reply, only with tools (vLLM runs no tool parser without them).
+// which look like any JSON reply, only with tools (vLLM runs no tool parser without them). `tool_defs`: the request's
+// tool definitions (null: none); "qwen4" types a call's arguments by their parameter schemas, as its reference does.
 std::unique_ptr<OutputParser> make_output_parser(std::string_view dialect, std::string_view prompt_tail = {},
-                                                 bool tools = true);
+                                                 bool tools = true,
+                                                 const nlohmann::ordered_json& tool_defs = nullptr);
 
 // How a prompt asks a model of `dialect` for its answer at once, without thinking: the chat template's kwargs, and
 // the text the model writes after the generation prompt before its answer's text, which such a prompt ends with

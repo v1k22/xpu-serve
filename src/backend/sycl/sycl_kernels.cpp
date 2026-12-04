@@ -1119,6 +1119,7 @@ void unary(sycl::queue& q, UnaryOp op, const float* x, Y* y, int64_t n, float a,
         case UnaryOp::Softplus: return unary_t<UnaryOp::Softplus, Y>(q, x, y, n, a, b);
         case UnaryOp::Clamp: return unary_t<UnaryOp::Clamp, Y>(q, x, y, n, a, b);
         case UnaryOp::Gelu: return unary_t<UnaryOp::Gelu, Y>(q, x, y, n, a, b);
+        case UnaryOp::SignedSqrt: return unary_t<UnaryOp::SignedSqrt, Y>(q, x, y, n, a, b);
     }
 }
 

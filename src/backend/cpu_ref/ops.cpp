@@ -254,6 +254,14 @@ HostTensor softplus(const HostTensor& x) {
     });
 }
 
+HostTensor signed_sqrt(const HostTensor& x, float eps) {
+    return map_unary(x, [eps](float v) {
+        const double d = v;
+        const double r = std::sqrt(std::max(std::fabs(d), static_cast<double>(eps)));
+        return static_cast<float>(d > 0.0 ? r : d < 0.0 ? -r : 0.0);
+    });
+}
+
 HostTensor clamp(const HostTensor& x, float lo, float hi) {
     return map_unary(x, [lo, hi](float v) { return std::min(std::max(v, lo), hi); });
 }
@@ -553,6 +561,97 @@ HostTensor gated_delta(ThreadPool& pool, const HostTensor& q, const HostTensor& 
             }
             for (int64_t j = 0; j < dv; ++j)
                 o[j] = static_cast<float>(acc[static_cast<size_t>(j)]);
+        }
+    });
+    return out;
+}
+
+HostTensor sparse_attention(ThreadPool& pool, const HostTensor& q, const HostTensor& k, const HostTensor& v,
+                            const HostTensor& iq, const HostTensor& ik, const HostTensor& iv,
+                            const HostTensor& key_norm, const HostTensor& inv_freq,
+                            const graph::SparseAttentionAttrs& a) {
+    for (const HostTensor* t : {&q, &k, &v, &iq, &ik, &iv, &key_norm, &inv_freq}) check_f32(*t, "sparse attention");
+    const int64_t tokens = q.dim(0), heads = q.dim(1), dim = q.dim(2);
+    const int64_t keys = k.dim(0), kv_heads = k.dim(1);
+    const int64_t index_heads = iq.dim(1), index_dim = iq.dim(2), half = index_dim / 2, pairs = a.rotary_dim / 2;
+    const int64_t complete = keys / a.group, keep = a.budget / a.group, per_kv = heads / kv_heads;
+    XS_CHECK(tokens <= keys, "sparse attention: ", tokens, " queries over ", keys, " keys");
+
+    // Each complete group's key: the mean of its rows' indexer keys, RMS-normed, times the norm's weight, rotated at
+    // the group's first position.
+    std::vector<double> gkey(static_cast<size_t>(complete * index_dim));
+    pool.parallel_for(complete, [&](int64_t g) {
+        double* out = gkey.data() + g * index_dim;
+        for (int64_t c = 0; c < index_dim; ++c) {
+            double s = 0;
+            for (int64_t r = g * a.group; r < (g + 1) * a.group; ++r) {
+                s += c < half ? ik.data<float>()[r * half + c] : iv.data<float>()[r * half + c - half];
+            }
+            out[c] = s / static_cast<double>(a.group);
+        }
+        double ms = 0;
+        for (int64_t c = 0; c < index_dim; ++c) ms += out[c] * out[c];
+        const double inv = 1.0 / std::sqrt(ms / static_cast<double>(index_dim) + a.eps);
+        for (int64_t c = 0; c < index_dim; ++c) out[c] *= inv * key_norm.data<float>()[c];
+        const double pos = static_cast<double>(g * a.group);
+        for (int64_t i = 0; i < pairs; ++i) {
+            const double angle = pos * inv_freq.data<float>()[i];
+            const double c = std::cos(angle), sn = std::sin(angle);
+            const double x1 = out[i], x2 = out[i + pairs];
+            out[i] = x1 * c - x2 * sn;
+            out[i + pairs] = x2 * c + x1 * sn;
+        }
+    });
+
+    HostTensor out(DType::F32, {tokens, heads, dim});
+    pool.parallel_for(tokens, [&](int64_t t) {
+        const int64_t p = keys - tokens + t, visible = (p + 1) / a.group;
+        std::vector<int64_t> picked;
+        if (visible <= keep) {
+            for (int64_t g = 0; g < visible; ++g) picked.push_back(g);
+        } else {
+            std::vector<std::pair<double, int64_t>> scored;
+            for (int64_t g = 0; g < visible; ++g) {
+                double s = 0;
+                for (int64_t h = 0; h < index_heads; ++h) {
+                    const float* qi = iq.data<float>() + (t * index_heads + h) * index_dim;
+                    double d = 0;
+                    for (int64_t c = 0; c < index_dim; ++c) d += static_cast<double>(qi[c]) * gkey[g * index_dim + c];
+                    s += std::max(d, 0.0);
+                }
+                scored.push_back({s / std::sqrt(static_cast<double>(index_dim)), g});
+            }
+            std::stable_sort(scored.begin(), scored.end(),
+                             [](const auto& x, const auto& y) { return x.first > y.first; });
+            for (int64_t i = 0; i < keep; ++i) picked.push_back(scored[static_cast<size_t>(i)].second);
+            std::sort(picked.begin(), picked.end());
+        }
+        std::vector<int64_t> rows;
+        for (const int64_t g : picked) {
+            for (int64_t r = g * a.group; r < (g + 1) * a.group; ++r) rows.push_back(r);
+        }
+        for (int64_t r = visible * a.group; r <= p; ++r) rows.push_back(r);
+        std::vector<double> w(rows.size());
+        for (int64_t h = 0; h < heads; ++h) {
+            const float* qh = q.data<float>() + (t * heads + h) * dim;
+            const int64_t kh = h / per_kv;
+            double top = -std::numeric_limits<double>::infinity();
+            for (size_t j = 0; j < rows.size(); ++j) {
+                const float* kr = k.data<float>() + (rows[j] * kv_heads + kh) * dim;
+                double d = 0;
+                for (int64_t c = 0; c < dim; ++c) d += static_cast<double>(qh[c]) * kr[c];
+                w[j] = d * a.scale;
+                top = std::max(top, w[j]);
+            }
+            double sum = 0;
+            for (double& x : w) sum += (x = std::exp(x - top));
+            float* oh = out.data<float>() + (t * heads + h) * dim;
+            for (int64_t c = 0; c < dim; ++c) {
+                double acc = 0;
+                for (size_t j = 0; j < rows.size(); ++j)
+                    acc += w[j] * v.data<float>()[(rows[j] * kv_heads + kh) * dim + c];
+                oh[c] = static_cast<float>(acc / sum);
+            }
         }
     });
     return out;

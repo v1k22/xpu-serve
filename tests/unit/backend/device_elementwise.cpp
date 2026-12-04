@@ -89,6 +89,7 @@ TEST_SUITE("device elementwise programs" * doctest::skip(!dev::enabled())) {
                 g.output("gelu", g.scale(g.gelu(biased), 0.5f));
                 g.output("softplus", g.add(g.softplus(x), g.div(row, g.add(g.sigmoid(d), g.sigmoid(x)))));
                 g.output("tanh", g.tanh(g.scale(x, 3.0f)));
+                g.output("signed_sqrt", g.mul(g.signed_sqrt(g.scale(x, 0.5f), 1e-6f), row));
             },
             {1, 6});
     }

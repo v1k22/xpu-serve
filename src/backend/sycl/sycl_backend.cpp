@@ -1571,6 +1571,12 @@ private:
                     }
                     break;
                 }
+                case OpKind::SparseAttention: {
+                    const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
+                    fail(where(i), ": sparse attention (a query picking among more than ", a.budget, " tokens) is not ",
+                         "on the GPU yet; up to ", a.budget + a.group - 1, " tokens it is causal attention, which the ",
+                         "model builds for a context of at most that (--ctx ", a.budget + a.group - 1, ")");
+                }
                 case OpKind::Sample: {
                     need(0, is_f32(0), "f32");
                     need(1, is_f32(1), "f32");
@@ -2125,6 +2131,10 @@ private:
                 case OpKind::Sigmoid: st.unary = sycl_be::UnaryOp::Sigmoid; break;
                 case OpKind::Silu: st.unary = sycl_be::UnaryOp::Silu; break;
                 case OpKind::Softplus: st.unary = sycl_be::UnaryOp::Softplus; break;
+                case OpKind::SignedSqrt:
+                    st.unary = sycl_be::UnaryOp::SignedSqrt;
+                    st.p = std::get<graph::NormAttrs>(n.attrs).eps;
+                    break;
                 default: fail(where(static_cast<size_t>(group.ops[s].node)), ": not an elementwise op");
             }
         }
@@ -3415,6 +3425,8 @@ private:
                 return unary(UnaryOp::Silu);
             case OpKind::Softplus:
                 return unary(UnaryOp::Softplus);
+            case OpKind::SignedSqrt:
+                return unary(UnaryOp::SignedSqrt, std::get<graph::NormAttrs>(n.attrs).eps);
             case OpKind::Clamp: {
                 const auto& a = std::get<graph::ClampAttrs>(n.attrs);
                 return unary(UnaryOp::Clamp, a.lo, a.hi);

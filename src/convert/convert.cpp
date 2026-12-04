@@ -287,6 +287,11 @@ OutUnit quant_unit(const std::string& name, const TensorView& v, DType format, i
 void copy_side_files(const fs::path& from, const fs::path& to) {
     for (const auto& e : fs::directory_iterator(from)) {
         const std::string name = e.path().filename().string();
+        // Qwen4 keeps its Hugging Face tokenizer files (which Tokenizer::load reads) in a directory of their own.
+        if (e.is_directory() && name == "tokenizer-compat") {
+            fs::copy(e.path(), to / name, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+            continue;
+        }
         if (!e.is_regular_file() || name.empty() || name[0] == '.') continue;
         const bool weights = e.path().extension() == ".safetensors" && !is_processor_state_file(e.path());
         if (weights || name == "model.safetensors.index.json" || name == kPackManifest) {
@@ -364,8 +369,14 @@ ConvertReport convert_model(const ConvertOptions& o) {
         drafter_weights = SafetensorsWeights::open_dir(o.source);
     } else {
         // Calibration reads the batch graph: every row's input to the output layer, not the last one's.
-        model = load_model(o.source,
-                           LoadOptions{.vision = true, .speculation = true, .batch = o.method != QuantMethod::Rtn});
+        // Calibration runs samples of calibration_sample tokens at most: the model may build its programs for that.
+        const int64_t sample = o.calibration_sample > 0       ? o.calibration_sample
+                               : o.method == QuantMethod::Awq ? 512
+                                                              : 2048;
+        model = load_model(o.source, LoadOptions{.vision = true,
+                                                 .speculation = true,
+                                                 .batch = o.method != QuantMethod::Rtn,
+                                                 .max_context = calibrates(o.method) ? sample : 0});
     }
     const WeightStore& weights = drafter    ? *drafter_weights
                                  : policy   ? policy_model->weights()

@@ -65,7 +65,7 @@ TEST_CASE("qwen3_5 config: refuses what it does not implement, by name") {
         const char* key;
         json value;
     };
-    for (const Case& k : {Case{"output_gate_type", "sigmoid"}, Case{"hidden_act", "gelu"}, Case{"attention_bias", true},
+    for (const Case& k : {Case{"output_gate_type", "tanh"}, Case{"hidden_act", "gelu"}, Case{"attention_bias", true},
                           Case{"linear_num_value_heads", 40}, Case{"mtp_use_dedicated_embeddings", true}}) {
         CAPTURE(k.key);
         json config = qwen38_config();

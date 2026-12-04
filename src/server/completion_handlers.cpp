@@ -37,6 +37,7 @@ struct CompletionHandlers::Job {
     std::string prompt_tail;  // chat::prompt_tail of the prompt text: the parser's start state
     size_t max_tool_calls = kAnyCalls;  // parallel_tool_calls false: the first call alone
     bool tools = false;                 // the request offers tools (make_output_parser)
+    RequestJson tool_defs;              // its tool definitions, null without (make_output_parser)
 };
 
 namespace {
@@ -185,7 +186,8 @@ CompletionHandlers::Prompt CompletionHandlers::chat_prompt(const ChatRequest& ch
     try {
         p.text = service_.chat_template().render(chat.messages, chat.tools, /*add_generation_prompt=*/true,
                                                  chat.template_kwargs);
-        p.tokens = service_.tokenizer().encode(p.text, /*parse_special=*/true);
+        p.tokens = service_.chat_template().tokens(service_.tokenizer(), chat.messages, chat.tools,
+                                                   /*add_generation_prompt=*/true, chat.template_kwargs);
         const std::string messages = service_.chat_template().render(chat.messages, chat.tools,
                                                                      /*add_generation_prompt=*/false,
                                                                      chat.template_kwargs);
@@ -229,7 +231,8 @@ void CompletionHandlers::chat(const httplib::Request& req, httplib::Response& re
             .dialect = card.dialect,
             .prompt_tail = std::string(tail),
             .max_tool_calls = chat.parallel_tool_calls ? kAnyCalls : 1,
-            .tools = offers_tools(chat)};
+            .tools = offers_tools(chat),
+            .tool_defs = chat.tools};
     respond(job, req, res);
 }
 
@@ -251,7 +254,8 @@ void CompletionHandlers::messages(const httplib::Request& req, httplib::Response
             .dialect = card.dialect,
             .prompt_tail = std::string(tail),
             .max_tool_calls = chat.parallel_tool_calls ? kAnyCalls : 1,
-            .tools = offers_tools(chat)};
+            .tools = offers_tools(chat),
+            .tool_defs = chat.tools};
     respond(job, req, res);
 }
 
@@ -318,9 +322,9 @@ void CompletionHandlers::write_full(const Job& job, const httplib::Request& req,
     std::vector<std::unique_ptr<TokenOutput>> outputs;
     std::vector<TokenOutput*> raw;
     for (size_t i = 0; i < requests.size(); ++i) {
-        outputs.push_back(std::make_unique<TokenOutput>(service_.tokenizer(),
-                                                        chat::make_output_parser(job.dialect, job.prompt_tail, job.tools),
-                                                        job.options.stop, job.max_tool_calls));
+        outputs.push_back(std::make_unique<TokenOutput>(
+            service_.tokenizer(), chat::make_output_parser(job.dialect, job.prompt_tail, job.tools, job.tool_defs),
+            job.options.stop, job.max_tool_calls));
         raw.push_back(outputs.back().get());
     }
     std::vector<ChoiceOutput> choices(requests.size());
@@ -356,9 +360,9 @@ bool CompletionHandlers::write_stream(const Job& job, const httplib::Request& re
         std::vector<std::unique_ptr<TokenOutput>> outputs;
         std::vector<TokenOutput*> raw;
         for (size_t i = 0; i < requests.size(); ++i) {
-            outputs.push_back(std::make_unique<TokenOutput>(service_.tokenizer(),
-                                                            chat::make_output_parser(job.dialect, job.prompt_tail, job.tools),
-                                                            job.options.stop, job.max_tool_calls));
+            outputs.push_back(std::make_unique<TokenOutput>(
+                service_.tokenizer(), chat::make_output_parser(job.dialect, job.prompt_tail, job.tools, job.tool_defs),
+                job.options.stop, job.max_tool_calls));
             raw.push_back(outputs.back().get());
         }
         outcomes = run_choices(

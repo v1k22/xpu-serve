@@ -60,7 +60,7 @@ inline SessionOptions parity_options() {
     SessionOptions options;
     options.device = env_or("XS_PARITY_DEVICE", "");
     options.precision = env_or("XS_PARITY_PRECISION", "f32") == "f32" ? DType::F32 : DType::F16;
-    options.max_context = 4096;
+    options.max_context = std::stoll(env_or("XS_PARITY_MAX_CONTEXT", "4096"));
     options.kv = quant::parse_kv_formats(env_or("XS_PARITY_KV_DTYPE", "auto"));
     options.window_kv = parity_window_kv();
     return options;

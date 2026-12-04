@@ -177,9 +177,17 @@ PerplexityReport perplexity(const Model& model, Session& session, const std::vec
         for (int64_t start = 0; start < context - 1; start += options.step) {
             const int64_t rows = std::min(options.step, context - 1 - start);
             TensorMap inputs, outputs;
-            model.prepare_inputs(
-                std::span<const int32_t>(chunk).subspan(static_cast<size_t>(start), static_cast<size_t>(rows)), start,
-                {}, inputs);
+            const std::span<const int32_t> fed =
+                std::span<const int32_t>(chunk).subspan(static_cast<size_t>(start), static_cast<size_t>(rows));
+            const int64_t back = std::min(start, model.token_history());
+            std::vector<RotaryPosition> positions(static_cast<size_t>(rows));
+            for (int64_t i = 0; i < rows; ++i) {
+                const auto at = static_cast<int32_t>(start + i);
+                positions[static_cast<size_t>(i)] = {at, at, at};
+            }
+            model.prepare_step_inputs(std::span<const int32_t>(chunk).subspan(static_cast<size_t>(start - back),
+                                                                              static_cast<size_t>(back)),
+                                      fed, start, positions, {}, inputs);
             session.run(0, inputs, outputs, wanted);
             HostTensor& logits = outputs.at("logits");
             XS_CHECK(logits.rank() == 2 && logits.dim(0) == rows, "perplexity: the program gives logits of ",

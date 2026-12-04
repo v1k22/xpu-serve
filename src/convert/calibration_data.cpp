@@ -27,9 +27,8 @@ std::vector<int32_t> sequence_prefix(const std::filesystem::path& model_dir, con
     if (!prefix.empty() || !tokenizer.bos_id()) return prefix;
     try {
         const auto tmpl = chat::ChatTemplate::load(model_dir);
-        const std::string text =
-            tmpl->render(nlohmann::json::array({{{"role", "user"}, {"content", "Hello"}}}), nullptr, true);
-        const std::vector<int32_t> ids = tokenizer.encode(text);
+        const std::vector<int32_t> ids =
+            tmpl->tokens(tokenizer, nlohmann::json::array({{{"role", "user"}, {"content", "Hello"}}}), nullptr, true);
         if (!ids.empty() && ids.front() == *tokenizer.bos_id()) prefix.push_back(*tokenizer.bos_id());
     } catch (const Error&) {
         // no chat template: nothing to learn a bos from
@@ -53,15 +52,14 @@ std::vector<int32_t> builtin_calibration_tokens(const std::filesystem::path& mod
             continue;
         }
         const std::string user = c.at("user").get<std::string>(), reply = c.at("assistant").get<std::string>();
-        std::string text;
+        std::vector<int32_t> ids;
         if (tmpl) {
             const nlohmann::json messages = nlohmann::json::array(
                 {{{"role", "user"}, {"content", user}}, {{"role", "assistant"}, {"content", reply}}});
-            text = tmpl->render(messages, nullptr, false);
+            ids = tmpl->tokens(tokenizer, messages, nullptr, false);
         } else {
-            text = user + "\n\n" + reply + "\n\n";
+            ids = tokenizer.encode(user + "\n\n" + reply + "\n\n");
         }
-        const std::vector<int32_t> ids = tokenizer.encode(text);
         tokens.insert(tokens.end(), ids.begin(), ids.end());
     }
     const std::vector<int32_t> prose = tokenizer.encode(builtin_calibration_text());

@@ -58,7 +58,9 @@ Decoder::Decoder(const Config& cfg, const WeightStore& weights, bool three_axes)
 
 Decoder::Inputs Decoder::inputs(Graph& g) const {
     const Dims pos = three_axes_ ? Dims{kT, 3} : Dims{kT};
-    return {g.input("token_ids", DType::I32, {kT}), g.input("positions", DType::I32, pos)};
+    Inputs in{g.input("token_ids", DType::I32, {kT}), g.input("positions", DType::I32, pos), {}};
+    if (cfg_.ngram.layer >= 0) in.ngram_rows = g.input("ngram_rows", DType::F32, {kT, cfg_.ngram.embed_dim});
+    return in;
 }
 
 void Decoder::token_inputs(std::span<const int32_t> tokens, int64_t start_pos, TensorMap& inputs) const {
@@ -101,6 +103,7 @@ std::vector<Value> Decoder::layers(Graph& g, const Inputs& in, Attention attenti
 
 std::vector<Value> Decoder::layers(Graph& g, const Inputs& in, Value h, Attention attention) const {
     const Rope r = rope(g);
+    if (cfg_.qwen4()) return residual_layers(g, in, h, r, attention);
     std::vector<int64_t> plan = cfg_.plan;
     if (plan.empty()) {
         for (int64_t i = 0; i < cfg_.num_layers; ++i) plan.push_back(i);
@@ -276,9 +279,13 @@ Value Decoder::linear_attention(Graph& g, const std::string& layer, const std::s
     Value o = g.gated_delta(slot, q, k, v, decay, beta, 1e-6f);
     if (tiled) o = swap_head_order(g, o, hk, r, dv);
 
-    // Qwen3_5RMSNormGated: rms_norm(o) * w * silu(z), per value head.
+    // Qwen3_5RMSNormGated: rms_norm(o) * w * silu(z), per value head; Qwen4's gate is sigmoid(z).
     const Value z = g.reshape(g.matmul(x, weight(g, L + "in_proj_z.weight")), {kT, hv, dv});
-    o = blocks::gated_rms_norm(g, o, weight(g, L + "norm.weight"), z, eps());
+    if (cfg_.linear_gate == LinearGate::Sigmoid) {
+        o = g.mul(g.rms_norm(o, weight(g, L + "norm.weight"), eps()), g.sigmoid(z));
+    } else {
+        o = blocks::gated_rms_norm(g, o, weight(g, L + "norm.weight"), z, eps());
+    }
     return g.matmul(g.reshape(o, {kT, value_width}), weight(g, L + "out_proj.weight"));
 }
 
@@ -307,6 +314,11 @@ Value Decoder::full_attention(Graph& g, const std::string& layer, const std::str
     parts.o = proj(g, L + "o_proj.weight");
     parts.q_norm = [this, &g, L](Value q) { return norm(g, q, L + "q_norm.weight"); };
     parts.k_norm = [this, &g, L](Value k) { return norm(g, k, L + "k_norm.weight"); };
+    if (cfg_.qsa.heads > 0) {
+        spec.attend = [&, L, label](Value q, Value k, Value v) {
+            return sparse_attend(g, L, label, x, pos, rope, q, k, v);
+        };
+    }
     return blocks::attention(g, spec, parts, x, pos, rope.freq).out;
 }
 

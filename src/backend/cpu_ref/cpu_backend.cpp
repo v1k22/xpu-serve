@@ -505,6 +505,8 @@ class CpuProgram {
                 return {cpu_ref::silu(f32(0))};
             case OpKind::Softplus:
                 return {cpu_ref::softplus(f32(0))};
+            case OpKind::SignedSqrt:
+                return {cpu_ref::signed_sqrt(f32(0), std::get<graph::NormAttrs>(n.attrs).eps)};
             case OpKind::Clamp: {
                 const auto& a = std::get<graph::ClampAttrs>(n.attrs);
                 return {cpu_ref::clamp(f32(0), a.lo, a.hi)};
@@ -572,6 +574,9 @@ class CpuProgram {
                 const Dims shape{s.len, s.spec.num_kv_heads, s.spec.head_dim};
                 return {HostTensor::from_vector(DType::F32, shape, s.k), HostTensor::from_vector(DType::F32, shape, s.v)};
             }
+            case OpKind::SparseAttention:
+                return {cpu_ref::sparse_attention(*pool_, f32(0), f32(1), f32(2), f32(3), f32(4), f32(5), f32(6),
+                                                  f32(7), std::get<graph::SparseAttentionAttrs>(n.attrs))};
             case OpKind::Attention: {
                 const auto& a = std::get<graph::AttentionAttrs>(n.attrs);
                 if (in(0).rank() == 4) {  // T * R queries over N * R keys

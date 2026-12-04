@@ -23,8 +23,8 @@ std::string tool_path(size_t i) { return str_cat("tools[", i, "].function.parame
 }  // namespace
 
 bool writes_tool_calls(std::string_view dialect) {
-    return dialect == "qwen3_5" || dialect == "qwen3" || dialect == "gemma4" || dialect == "inkling2" ||
-           dialect == "llama3";
+    return dialect == "qwen3_5" || dialect == "qwen4" || dialect == "qwen3" || dialect == "gemma4" ||
+           dialect == "inkling2" || dialect == "llama3";
 }
 
 namespace {
@@ -73,7 +73,7 @@ public:
                                         : nullptr;
         const ojson& schema = params != nullptr ? *params : kNoParameters;
         const std::string path = tool_path(index);
-        if (dialect_ == "qwen3_5") {
+        if (dialect_ == "qwen3_5" || dialect_ == "qwen4") {  // the same call syntax
             return seq({literal("\n<function=" + name + ">\n"),
                         strict ? xml_parameters(schema, path) : xml_any_parameters(), literal("</function>\n"),
                         marker("</tool_call>")});

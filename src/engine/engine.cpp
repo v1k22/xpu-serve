@@ -20,6 +20,16 @@ constexpr uint64_t kMediaKeyBit = 1ULL << 63;
 
 uint64_t text_key(int32_t token) { return static_cast<uint32_t>(token); }
 
+// The last `n` positions of a cache as tokens (Model::token_history): a media item's row as -1.
+std::vector<int32_t> history_of(const std::vector<uint64_t>& cached, int64_t n) {
+    const auto first = static_cast<int64_t>(cached.size()) - std::min(n, static_cast<int64_t>(cached.size()));
+    std::vector<int32_t> out;
+    for (auto i = static_cast<size_t>(first); i < cached.size(); ++i) {
+        out.push_back((cached[i] & kMediaKeyBit) != 0 ? -1 : static_cast<int32_t>(cached[i]));
+    }
+    return out;
+}
+
 // Distinct from every text key (top bit) and from the rows of other media items (the item's hash).
 uint64_t media_key(uint64_t item, int64_t row) {
     uint64_t h = item ^ (static_cast<uint64_t>(row) * 0x9e3779b97f4a7c15ULL);
@@ -162,7 +172,8 @@ void Engine::run_target(size_t program, std::span<const int32_t> tokens, std::sp
     XS_CHECK(start + static_cast<int64_t>(tokens.size()) <= options_.max_context, "sequence of ",
              start + static_cast<int64_t>(tokens.size()), " tokens exceeds the context limit of ", options_.max_context);
     inputs_.clear();
-    model_->prepare_positioned_inputs(tokens, start, positions, embeddings, inputs_);
+    model_->prepare_step_inputs(history_of(cached, model_->token_history()), tokens, start, positions, embeddings,
+                                inputs_);
     std::vector<std::string> wanted{argmax_only_ ? "argmax" : "logits"};
     const std::unique_ptr<spec::Drafter>& drafter = seq().drafter;
     if (drafter) wanted.insert(wanted.end(), drafter->target_outputs().begin(), drafter->target_outputs().end());
@@ -850,7 +861,8 @@ void Engine::decode_together(std::span<Generation* const> gs) {
         XS_CHECK(at + n <= options_.max_context, "sequence of ", at + n, " tokens exceeds the context limit of ",
                  options_.max_context);
         TensorMap in;
-        model_->prepare_positioned_inputs(fed[i], at, text_positions(seq(), at, fed[i].size()), {}, in);
+        model_->prepare_step_inputs(history_of(seq().cached, model_->token_history()), fed[i], at,
+                                    text_positions(seq(), at, fed[i].size()), {}, in);
         for (auto& [name, t] : in) rows[name].push_back(std::move(t));
         segments.push_back({static_cast<int64_t>(g.sequence), n});
         logits = logits || !g.argmax_only;

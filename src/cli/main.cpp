@@ -714,9 +714,10 @@ SamplingParams sampling_from(const Args& a, SamplingParams p) {
 
 // Streams one assistant turn to stdout and returns the raw generated text (for the conversation history). `media`
 // holds every media item of the conversation so far, in order.
-std::string run_turn(EngineService& service, std::string_view prompt_text, const std::vector<MediaInput>& media,
-                     const SamplingParams& sampling, int max_tokens) {
-    const std::vector<int32_t> prompt = service.expand_media(service.tokenizer().encode(prompt_text), media);
+// prompt_tokens: prompt_text's ids (the chat template's tokens(), which need not be encode(prompt_text)).
+std::string run_turn(EngineService& service, std::string_view prompt_text, std::vector<int32_t> prompt_tokens,
+                     const std::vector<MediaInput>& media, const SamplingParams& sampling, int max_tokens) {
+    const std::vector<int32_t> prompt = service.expand_media(std::move(prompt_tokens), media);
     GenerateRequest req;
     req.prompt = prompt;
     req.media = media;
@@ -925,7 +926,7 @@ int cmd_run(const std::vector<std::string>& argv) {
     if (a.has("raw")) {
         XS_CHECK(a.has("prompt"), "--raw needs --prompt");
         XS_CHECK(!a.has("image") && !a.has("audio"), "--image and --audio need the chat template; drop --raw");
-        run_turn(*service, a.get("prompt"), {}, sampling, max_tokens);
+        run_turn(*service, a.get("prompt"), service->tokenizer().encode(a.get("prompt")), {}, sampling, max_tokens);
         return 0;
     }
     nlohmann::json messages = nlohmann::json::array();
@@ -954,7 +955,9 @@ int cmd_run(const std::vector<std::string>& argv) {
         }
         messages.push_back({{"role", "user"}, {"content", content}});
         const std::string text = service->chat_template().render(messages, nullptr, true, extra);
-        const std::string reply = run_turn(*service, text, media, sampling, max_tokens);
+        const std::vector<int32_t> ids = service->chat_template().tokens(service->tokenizer(), messages, nullptr, true,
+                                                                         extra);
+        const std::string reply = run_turn(*service, text, ids, media, sampling, max_tokens);
         auto parser = chat::make_output_parser(service->model().dialect, chat::prompt_tail(text), /*tools=*/false);
         chat::ParsedDelta d = parser->feed(reply);
         const chat::ParsedDelta end = parser->finish();
@@ -1166,9 +1169,8 @@ int bench_prompts(EngineService& service, const std::string& path, int n_gen, in
             line = s.get<std::string>();
         }
         const nlohmann::json messages = nlohmann::json::array({{{"role", "user"}, {"content", line}}});
-        const std::string text = service.chat_template().render(messages, nlohmann::json::array(), true,
-                                                                nlohmann::json{{"enable_thinking", false}});
-        prompts.push_back(service.tokenizer().encode(text));
+        prompts.push_back(service.chat_template().tokens(service.tokenizer(), messages, nlohmann::json::array(), true,
+                                                         nlohmann::json{{"enable_thinking", false}}));
     }
     XS_CHECK(!prompts.empty(), "'", path, "' holds no prompt");
     std::vector<size_t> order(std::max(prompts.size(), static_cast<size_t>(lanes)));
@@ -1452,11 +1454,6 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
     if (!a.has("text") && !a.has("kl-base")) fail("perplexity needs --text <file> (or --kl-base <file>)");
     const std::string dir = hub::resolve_model(spec, hub::FileRole::Model, source_options()).dir.string();
     if (model_kind(dir) != ModelKind::Language) fail("perplexity scores a language model; '", dir, "' is not one");
-    const auto model = load_model(dir, LoadOptions{.vision = false, .batch = true});
-    if (model->batch_graph() == nullptr) {
-        fail("perplexity needs the logits of every row: ", model->info().arch, " builds no batch graph");
-    }
-
     std::unique_ptr<eval::BaseReader> base;
     if (a.has("kl-base")) base = std::make_unique<eval::BaseReader>(a.get("kl-base"));
     if (base && (a.has("ctx") || a.has("chunks"))) fail("--ctx and --chunks come from --kl-base's file");
@@ -1475,6 +1472,12 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
         }
     } else {
         chunks = base->chunks();
+    }
+    // The context bounds what the model builds (Qwen4 attends densely within its sparse attention's budget).
+    const auto model = load_model(
+        dir, LoadOptions{.vision = false, .batch = true, .max_context = static_cast<int64_t>(chunks.front().size())});
+    if (model->batch_graph() == nullptr) {
+        fail("perplexity needs the logits of every row: ", model->info().arch, " builds no batch graph");
     }
 
     SessionOptions so;

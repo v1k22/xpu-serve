@@ -66,25 +66,99 @@ void parse_loop(const nlohmann::json& root, Config& c) {
              end, ")");
 }
 
+// Qwen4's settings (qwen4_moe): the gated residual, the n-gram embedding, the sparse attention's indexer. Every key of
+// theirs is refused by name in a model of another type.
+void parse_qwen4(const nlohmann::json& t, const std::string& where, bool qwen4, Config& c) {
+    static const char* const keys[] = {
+        "hc_count",         "hc_lowrank",      "ple_layer_ids",         "ple_embed_dim",   "ple_conv_kernel_size",
+        "ngram_size",       "heads_per_ngram", "ngram_vocab_size_base", "indexer_n_heads", "indexer_kv_heads",
+        "indexer_head_dim", "indexer_budget",  "indexer_compress_ratio"};
+    if (!qwen4) {
+        for (const char* k : keys) {
+            if (t.contains(k) && !t.at(k).is_null()) fail(where, ": ", k, " is Qwen4's (model_type qwen4_moe)");
+        }
+        return;
+    }
+    c.residual.streams = cfg::get_int(t, "hc_count", where);
+    c.residual.rank = cfg::get_int(t, "hc_lowrank", where);
+    XS_CHECK(c.residual.streams >= 1 && c.residual.rank >= 1, where, ": hc_count ", c.residual.streams,
+             " and hc_lowrank ", c.residual.rank, " must be positive");
+    c.final_norm = false;
+
+    if (t.contains("ple_layer_ids") && !t.at("ple_layer_ids").is_null() && !t.at("ple_layer_ids").empty()) {
+        const std::vector<int32_t> ids = cfg::get_int_list(t, "ple_layer_ids", where);
+        if (ids.size() != 1) fail(where, ": ple_layer_ids lists ", ids.size(), " layers; one is supported");
+        Ngram& n = c.ngram;
+        n.layer = ids[0] - 1;  // one-indexed
+        XS_CHECK(n.layer >= 0 && n.layer < c.num_layers, where, ": ple_layer_ids [", ids[0], "] is not a layer of ",
+                 c.num_layers);
+        n.size = cfg::get_int(t, "ngram_size", where);
+        n.heads_per_ngram = cfg::get_int(t, "heads_per_ngram", where);
+        n.embed_dim = cfg::get_int_or(t, "ple_embed_dim", c.hidden_size, where);
+        n.conv_kernel = cfg::get_int(t, "ple_conv_kernel_size", where);
+        n.vocab_base = cfg::get_int(t, "ngram_vocab_size_base", where);
+        n.divisible_by = cfg::get_int_or(t, "make_ngram_vocab_size_divisible_by", 128, where);
+        n.shards = cfg::get_int_or(t, "split_ngram_parts", 512, where);
+        n.seed = static_cast<uint64_t>(cfg::get_int_or(t, "seed", 1234, where));
+        const std::vector<int32_t> eos = cfg::get_int_list(t, "eos_token_id", where);
+        XS_CHECK(!eos.empty(), where, ": the n-gram embedding needs eos_token_id (where a segment ends)");
+        n.eos = eos[0];
+        XS_CHECK(n.size >= 2 && n.heads_per_ngram >= 1 && n.conv_kernel >= 1 && n.vocab_base > 1 &&
+                     n.divisible_by >= 1 && n.shards >= 1,
+                 where, ": ngram_size ", n.size, ", heads_per_ngram ", n.heads_per_ngram, ", ple_conv_kernel_size ",
+                 n.conv_kernel, ", ngram_vocab_size_base ", n.vocab_base, " or split_ngram_parts ", n.shards,
+                 " out of range");
+        XS_CHECK(n.embed_dim % n.heads() == 0, where, ": ple_embed_dim ", n.embed_dim, " is not a multiple of the ",
+                 n.heads(), " n-gram heads");
+    }
+
+    if (t.contains("indexer_n_heads") && !t.at("indexer_n_heads").is_null()) {
+        Qsa& q = c.qsa;
+        q.heads = cfg::get_int(t, "indexer_n_heads", where);
+        if (cfg::get_int_or(t, "indexer_kv_heads", 1, where) != 1) fail(where, ": indexer_kv_heads must be 1");
+        q.head_dim = cfg::get_int(t, "indexer_head_dim", where);
+        q.budget = cfg::get_int(t, "indexer_budget", where);
+        q.group = cfg::get_int(t, "indexer_compress_ratio", where);
+        XS_CHECK(q.heads >= 1 && q.group >= 1 && q.budget >= q.group && q.budget % q.group == 0, where,
+                 ": indexer_n_heads ", q.heads, ", indexer_budget ", q.budget, " and indexer_compress_ratio ", q.group,
+                 " do not fit (the budget a whole number of groups)");
+        XS_CHECK(q.head_dim >= c.rotary_dim && q.head_dim % 2 == 0, where, ": indexer_head_dim ", q.head_dim,
+                 " is smaller than the rotary dims ", c.rotary_dim);
+    }
+    if (t.contains("mamba_ssm_dtype") && cfg::get_string(t, "mamba_ssm_dtype", where) != "float32") {
+        fail(where, ": mamba_ssm_dtype '", cfg::get_string(t, "mamba_ssm_dtype", where), "' (the state is float32)");
+    }
+}
+
 }  // namespace
 
 Config parse_config(const nlohmann::json& config_json) {
     const bool nested = config_json.contains("text_config");
     const nlohmann::json& t = nested ? config_json.at("text_config") : config_json;
     const std::string where = nested ? "config.json text_config" : "config.json";
+    const auto type_of = [](const nlohmann::json& j) {
+        return j.contains("model_type") && j.at("model_type").is_string() ? j.at("model_type").get<std::string>() : "";
+    };
+    const bool qwen4 = type_of(config_json).rfind("qwen4_moe", 0) == 0 || type_of(t).rfind("qwen4_moe", 0) == 0;
 
     if (t.contains("num_local_experts")) fail(where, ": num_local_experts is not a Qwen3.5 MoE key");
     if (cfg::get_bool_or(t, "attention_bias", false, where)) fail(where, ": attention_bias is not supported");
     const std::string act = cfg::get_string(t, "hidden_act", where);
     if (act != "silu") fail(where, ": hidden_act '", act, "' is not supported");
-    // The gate of linear attention's output norm (Qwen3.8 names it; earlier checkpoints imply it): SiLU.
-    const std::string gate = t.contains("output_gate_type") ? cfg::get_string(t, "output_gate_type", where) : "swish";
-    if (gate != "swish") fail(where, ": output_gate_type '", gate, "' is not supported (supported: swish)");
+    // The gate of linear attention's output norm (Qwen3.8 names it; earlier checkpoints imply it): SiLU; Qwen4's a
+    // sigmoid.
+    const std::string gate = t.contains("output_gate_type") && !t.at("output_gate_type").is_null()
+                                 ? cfg::get_string(t, "output_gate_type", where)
+                                 : "swish";
+    if (gate != "swish" && gate != "silu" && gate != "sigmoid") {
+        fail(where, ": output_gate_type '", gate, "' is not supported (supported: swish, silu, sigmoid)");
+    }
     if (t.contains("mlp_only_layers") && t.at("mlp_only_layers").is_array() && !t.at("mlp_only_layers").empty()) {
         fail(where, ": mlp_only_layers is not supported");
     }
 
     Config c;
+    c.linear_gate = gate == "sigmoid" ? LinearGate::Sigmoid : LinearGate::Silu;
     c.vocab_size = cfg::get_int(t, "vocab_size", where);
     c.hidden_size = cfg::get_int(t, "hidden_size", where);
     if (t.contains("num_experts")) {
@@ -128,7 +202,9 @@ Config parse_config(const nlohmann::json& config_json) {
         const std::string s = lt.get<std::string>();
         if (s == "linear_attention") {
             c.layer_kinds.push_back(LayerKind::Linear);
-        } else if (s == "full_attention") {
+        } else if (s == "full_attention" || (qwen4 && s == "indexed_attention")) {
+            // Qwen4's sparse-attention layers: "full_attention" in the release, "indexed_attention" as transformers
+            // writes them.
             c.layer_kinds.push_back(LayerKind::Full);
         } else {
             fail(where, ": unknown layer type '", s, "'");
@@ -164,6 +240,8 @@ Config parse_config(const nlohmann::json& config_json) {
              c.rotary_dim, " does not fit head_dim ", c.head_dim);
     XS_CHECK(c.conv_kernel > 1, where, ": linear_conv_kernel_dim must be at least 2");
     parse_loop(config_json, c);
+    parse_qwen4(t, where, qwen4, c);
+    if (qwen4 && (c.looped() || c.mhc.streams > 0)) fail(where, ": Qwen4 with SenseNova Loop's loop or mhc");
     return c;
 }
 

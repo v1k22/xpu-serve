@@ -3,7 +3,10 @@
 // Qwen3.5 (Hugging Face model_type "qwen3_5" / "qwen3_5_text"). Reference: transformers models/qwen3_5/
 // modeling_qwen3_5.py (Qwen3_5TextModel, Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet, Qwen3_5Attention). Also SenseNova
 // Loop ("sensenova_loop", the checkpoint's modeling_sensenova_loop.py): the same decoder with a block of layers run
-// several times (loop_settings) and manifold-constrained hyper-connections inside it (mhc).
+// several times (loop_settings) and manifold-constrained hyper-connections inside it (mhc). And Qwen4 ("qwen4_moe",
+// transformers models/qwen4_moe/modeling_qwen4_moe.py; docs/decisions/0045): the MoE decoder inside gated residual
+// streams in every layer, an n-gram embedding added before one layer, a sigmoid gate on linear attention's output
+// norm, no final norm.
 //
 // A hybrid decoder: most layers are Gated DeltaNet linear attention (a causal depthwise conv over q, k, v, then the
 // gated delta rule with a fixed-size state per sequence), every `full_attention_interval`-th layer is gated full
@@ -46,6 +49,48 @@ struct Mhc {
     float pre_scale = 1.0f;  // multiplies what a branch reads
 };
 
+// Qwen4's gated residual (Qwen4MoeTextGatedResidual) around every layer's two branches: `streams` residual streams of
+// hidden_size. From the streams RMS-normed one by one (a weight per stream), a branch reads their mean weighted by
+// sigmoid(up(silu(down(normed) / streams))) (down to `rank`), and writes its output into stream s times
+// 2 sigmoid(inject(normed)_s / streams). The embedding enters as `streams` copies; a last mix without the write
+// (hyper_connection_mixer) gives the hidden state.
+struct GatedResidual {
+    int64_t streams = 0;  // 0: none
+    int64_t rank = 0;
+};
+
+// Qwen4's n-gram embedding (Qwen4MoeTextNGramEmbedding, Qwen4MoeTextPLELayer), added to the streams before layer
+// `layer`. Each token's bigram ... `size`-gram over the tokens before it (an `eos` token ends a segment; before a
+// segment's start the history reads as `eos`) is hashed per head (heads_per_ngram heads an n-gram order) to a row of
+// one table, read on the host (Model::prepare_step_inputs); the graph projects the rows to a value and a key per
+// stream, gates the value per stream and adds a dilated causal depthwise convolution of it.
+struct Ngram {
+    int64_t layer = -1;  // the decoder layer it is added before; -1: none
+    int64_t size = 0;    // the largest n-gram (3: bigrams and trigrams)
+    int64_t heads_per_ngram = 0;
+    int64_t embed_dim = 0;    // the heads' rows side by side
+    int64_t conv_kernel = 0;  // taps of the convolution, `size` apart
+    int64_t vocab_base = 0;   // each head's table is the next prime above the previous head's, from here
+    int64_t divisible_by = 0;
+    int64_t shards = 0;  // the table's tensors in the checkpoint (split_ngram_parts)
+    uint64_t seed = 1234;
+    int32_t eos = 0;
+    int64_t heads() const { return (size - 1) * heads_per_ngram; }
+};
+
+// Qwen Sparse Attention's indexer (Qwen4MoeTextQSAIndexer): with `heads` > 0 a full-attention layer's query attends to
+// the `budget` tokens of the complete groups of `group` tokens its indexer scores highest, and to its own unfinished
+// group. Up to `budget` tokens back nothing is dropped.
+struct Qsa {
+    int64_t heads = 0;  // 0: plain causal attention
+    int64_t head_dim = 0;
+    int64_t budget = 0;
+    int64_t group = 0;
+};
+
+// The gate of linear attention's output norm: SiLU (Qwen3.5) or a sigmoid (Qwen4's output_gate_type).
+enum class LinearGate : uint8_t { Silu, Sigmoid };
+
 struct Config {
     int64_t vocab_size = 0;
     int64_t hidden_size = 0;
@@ -82,7 +127,14 @@ struct Config {
     // once); every run of a layer has state of its own and the layer's weights. Empty: each layer once, in order.
     std::vector<int64_t> plan;
     Mhc mhc;
+    // Qwen4.
+    GatedResidual residual;
+    Ngram ngram;
+    Qsa qsa;
+    LinearGate linear_gate = LinearGate::Silu;
+    bool final_norm = true;  // false: the hidden state goes to the head as the last mix leaves it
     bool looped() const { return !plan.empty() && static_cast<int64_t>(plan.size()) != num_layers; }
+    bool qwen4() const { return residual.streams > 0; }
 };
 
 // Parses config.json (the text_config object of a multimodal config, or the root of a text-only one).

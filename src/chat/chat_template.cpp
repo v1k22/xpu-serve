@@ -9,6 +9,8 @@
 #include <runtime.h>
 #include <value.h>
 
+#include "chat/qwen4_template.h"
+#include "tokenizer/tokenizer.h"
 #include "util/error.h"
 
 namespace xs::chat {
@@ -140,8 +142,16 @@ private:
 
 }  // namespace
 
+std::vector<int32_t> ChatTemplate::tokens(const tok::Tokenizer& tokenizer, const ordered_json& messages,
+                                          const ordered_json& tools, bool add_generation_prompt,
+                                          const ordered_json& extra) const {
+    return tokenizer.encode(render(messages, tools, add_generation_prompt, extra), /*parse_special=*/true);
+}
+
 std::unique_ptr<ChatTemplate> ChatTemplate::load(const fs::path& model_dir) {
     const nlohmann::json tokenizer_config = read_tokenizer_config(model_dir / "tokenizer_config.json");
+    const auto tokenizer_class = tokenizer_config.find("tokenizer_class");
+    if (tokenizer_class != tokenizer_config.end() && *tokenizer_class == "Qwen4Tokenizer") return make_qwen4_template();
     std::string source = read_template_source(model_dir, tokenizer_config);
     try {
         jinja::lexer lexer;

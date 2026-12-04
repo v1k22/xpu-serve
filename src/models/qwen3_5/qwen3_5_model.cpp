@@ -9,6 +9,7 @@
 #include "models/drafters/dflash.h"
 #include "models/qwen3_5/qwen3_5.h"
 #include "models/qwen3_5/qwen3_5_decoder.h"
+#include "models/qwen3_5/qwen4_ngram.h"
 #include "models/qwen3_vision/qwen3_vision.h"
 #include "quant/quant.h"
 #include "util/error.h"
@@ -69,6 +70,11 @@ public:
             vision_ = qwen3_vision::make_encoder(vision->config, vision->processor, *weights_, vision->prefix,
                                                  vision->image_token);
         }
+        if (cfg_.ngram.layer >= 0) {
+            ngram_ = std::make_unique<NgramTable>(
+                cfg_.ngram, cfg_.vocab_size, *weights_,
+                dec_.prefix() + "layers." + std::to_string(cfg_.ngram.layer) + ".ple.ple_embedding.");
+        }
         // The block drafter first: with the vision tower every target program then takes its context positions.
         if (options.speculation && drafter) {
             if (cfg_.looped()) {
@@ -93,6 +99,10 @@ public:
             block_->build_block(draft_, dec_.embedding(draft_), dec_.lm_head(draft_));
             return;
         }
+        if (cfg_.qwen4()) {
+            log::warn("qwen4: its MTP head is not supported yet; speculative decoding is unavailable");
+            return;
+        }
         if (cfg_.mtp_layers == 0 || !weights_->contains("mtp.fc.weight")) {
             log::warn("qwen3_5: the checkpoint has no MTP head (mtp.*); speculative decoding is unavailable");
             return;
@@ -114,36 +124,33 @@ public:
     const Speculation* speculation() const override { return has_mtp_ || block_ ? this : nullptr; }
     const graph::Graph* batch_graph() const override { return batched_ ? &batch_ : nullptr; }
     const VisionEncoder* vision() const override { return vision_.get(); }
+    std::vector<std::string> host_tables() const override {
+        return ngram_ ? ngram_->tensors() : std::vector<std::string>{};
+    }
+    int64_t token_history() const override { return ngram_ ? cfg_.ngram.size - 1 : 0; }
 
+    // Qwen4's n-gram rows hash each token with the ones before it, which a step at a later position needs given.
+    void prepare_step_inputs(std::span<const int32_t> history, std::span<const int32_t> tokens, int64_t start,
+                             std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
+                             TensorMap& inputs) const override {
+        fill(tokens, start, positions, embeddings, inputs);
+        if (ngram_) inputs["ngram_rows"] = ngram_->rows(history, tokens, media_token_);
+    }
     void prepare_inputs(std::span<const int32_t> tokens, int64_t start_pos, std::span<const float* const> embeddings,
                         TensorMap& inputs) const override {
-        if (vision_) {
-            std::vector<RotaryPosition> positions(tokens.size());
-            for (size_t i = 0; i < positions.size(); ++i) {
-                const auto p = static_cast<int32_t>(start_pos + static_cast<int64_t>(i));
-                positions[i] = {p, p, p};
-            }
-            prepare_positioned_inputs(tokens, start_pos, positions, embeddings, inputs);
-            return;
+        std::vector<RotaryPosition> positions(tokens.size());
+        for (size_t i = 0; i < positions.size(); ++i) {
+            const auto p = static_cast<int32_t>(start_pos + static_cast<int64_t>(i));
+            positions[i] = {p, p, p};
         }
-        XS_CHECK(embeddings.empty(), "qwen3_5: image input needs the vision tower, which was not loaded");
-        dec_.token_inputs(tokens, start_pos, inputs);
+        prepare_positioned_inputs(tokens, start_pos, positions, embeddings, inputs);
     }
     void prepare_positioned_inputs(std::span<const int32_t> tokens, int64_t start,
                                    std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
                                    TensorMap& inputs) const override {
-        if (!vision_) {
-            Model::prepare_positioned_inputs(tokens, start, positions, embeddings, inputs);
-            return;
-        }
-        const auto n = static_cast<int64_t>(tokens.size());
-        dec_.token_inputs(tokens, positions, inputs);
-        blocks::media_inputs(embeddings, n, cfg_.hidden_size, inputs);
-        if (block_) {  // the block drafter's context at the tokens' cache positions, one a token
-            HostTensor at(DType::I32, {n});
-            for (int64_t i = 0; i < n; ++i) at.data<int32_t>()[i] = static_cast<int32_t>(start + i);
-            inputs["context_positions"] = std::move(at);
-        }
+        XS_CHECK(!ngram_ || start == 0, "qwen4: a step at position ", start, " needs the tokens before it ",
+                 "(Model::prepare_step_inputs)");
+        prepare_step_inputs({}, tokens, start, positions, embeddings, inputs);
     }
 
     const graph::Graph& prefill_graph() const override { return prefill_; }
@@ -184,6 +191,30 @@ public:
     }
 
 private:
+    // A step's inputs but the n-gram rows: the tokens at their positions (on three axes with the vision tower), an
+    // image's rows, a block drafter's context positions.
+    void fill(std::span<const int32_t> tokens, int64_t start, std::span<const RotaryPosition> positions,
+              std::span<const float* const> embeddings, TensorMap& inputs) const {
+        if (!vision_) {
+            XS_CHECK(embeddings.empty(), "qwen3_5: image input needs the vision tower, which was not loaded");
+            for (size_t i = 0; i < positions.size(); ++i) {
+                const auto p = static_cast<int32_t>(start + static_cast<int64_t>(i));
+                XS_CHECK(positions[i] == (RotaryPosition{p, p, p}), info_.id, " reads one position a token, but token ",
+                         i, " is at another on some axis");
+            }
+            dec_.token_inputs(tokens, start, inputs);
+            return;
+        }
+        const auto n = static_cast<int64_t>(tokens.size());
+        dec_.token_inputs(tokens, positions, inputs);
+        blocks::media_inputs(embeddings, n, cfg_.hidden_size, inputs);
+        if (block_) {  // the block drafter's context at the tokens' cache positions, one a token
+            HostTensor at(DType::I32, {n});
+            for (int64_t i = 0; i < n; ++i) at.data<int32_t>()[i] = static_cast<int32_t>(start + i);
+            inputs["context_positions"] = std::move(at);
+        }
+    }
+
     enum class Head {
         LastLogits,           // the step graph
         AllLogits,            // a decode step of several requests (batch_graph)
@@ -276,6 +307,8 @@ private:
     bool has_mtp_ = false;
     std::unique_ptr<dflash::Drafter> block_;  // a block drafter instead of the MTP head
     std::unique_ptr<VisionEncoder> vision_;
+    std::unique_ptr<NgramTable> ngram_;  // Qwen4's n-gram table, read on the host
+    int32_t media_token_ = 0;            // what a media row stands for in the n-gram hashes
 };
 
 }  // namespace
@@ -283,6 +316,13 @@ private:
 std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::json& config_json,
                             const LoadOptions& options) {
     Config cfg = parse_config(config_json);
+    // Within the indexer's budget (and a group unfinished) a query keeps every token before it: sparse attention is
+    // causal attention there, and sessions that never hold more run it as such (no indexer).
+    if (cfg.qsa.heads > 0 && options.max_context > 0 && options.max_context <= cfg.qsa.budget + cfg.qsa.group - 1) {
+        log::info("qwen4: a context of ", options.max_context, " tokens is within the sparse attention's budget (",
+                  cfg.qsa.budget, "): causal attention");
+        cfg.qsa.heads = 0;
+    }
     std::unique_ptr<SafetensorsWeights> checkpoint = SafetensorsWeights::open_dir(dir);
     std::optional<Qwen35Model::Vision> vision;
     if (options.vision && config_json.contains("vision_config") && !config_json.at("vision_config").is_null()) {
@@ -295,6 +335,8 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
                       "decoder only");
         } else if (cfg.looped() || cfg.mhc.streams > 0) {
             log::warn("qwen3_5: SenseNova Loop's vision tower is not supported yet; loading the text decoder only");
+        } else if (cfg.qwen4()) {
+            log::warn("qwen4: images are not supported yet; loading the text decoder only");
         } else {
             Qwen35Model::Vision v;
             v.config = qwen3_vision::parse_config(config_json.at("vision_config"), "qwen3_5 vision_config");
@@ -308,12 +350,12 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     }
 
     ModelInfo info;
-    info.arch = cfg.looped() || cfg.mhc.streams > 0 ? "sensenova_loop" : "qwen3_5";
+    info.arch = cfg.qwen4() ? "qwen4_moe" : cfg.looped() || cfg.mhc.streams > 0 ? "sensenova_loop" : "qwen3_5";
     info.id = cfg::model_id(dir);
     info.vocab_size = cfg.vocab_size;
     info.hidden_size = cfg.hidden_size;
     info.max_position = cfg.max_position;
-    info.dialect = "qwen3_5";
+    info.dialect = cfg.qwen4() ? "qwen4" : "qwen3_5";
 
     std::vector<int32_t> gen_eos;
     const bool has_generation_config = std::filesystem::exists(dir / "generation_config.json");

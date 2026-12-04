@@ -1,10 +1,16 @@
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <nlohmann/json.hpp>
+
+namespace xs::tok {
+class Tokenizer;
+}
 
 namespace xs::chat {
 
@@ -13,7 +19,9 @@ class ChatTemplate {
 public:
     // Reads <dir>/chat_template.json (a processor's {"chat_template": ...}), else chat_template.jinja, else the
     // "chat_template" field of tokenizer_config.json: the order in which transformers lets one win. Special-token
-    // strings (bos_token, eos_token, ...) come from tokenizer_config.json.
+    // strings (bos_token, eos_token, ...) come from tokenizer_config.json. A checkpoint whose tokenizer_config.json
+    // names "tokenizer_class": "Qwen4Tokenizer" gets Qwen4's chat encoding instead (qwen4_template.h): its tokenizer
+    // renders conversations in Python, and its Jinja file (tokenizer-compat/) cannot render OpenAI tool-call history.
     static std::unique_ptr<ChatTemplate> load(const std::filesystem::path& model_dir);
     virtual ~ChatTemplate() = default;
 
@@ -31,6 +39,13 @@ public:
                                const nlohmann::ordered_json& extra = nlohmann::ordered_json::object()) const {
         return render(nlohmann::json(messages), nlohmann::json(tools), add_generation_prompt, nlohmann::json(extra));
     }
+
+    // The prompt's token ids. The default encodes render()'s text with special tokens parsed, as Hugging Face's
+    // apply_chat_template(tokenize=True) does; Qwen4's encodes message text with no added token at all, so a user who
+    // types <think> or <|im_end|> gets ordinary tokens, as its reference tokenizer does.
+    virtual std::vector<int32_t> tokens(const tok::Tokenizer& tokenizer, const nlohmann::ordered_json& messages,
+                                        const nlohmann::ordered_json& tools, bool add_generation_prompt,
+                                        const nlohmann::ordered_json& extra = nlohmann::ordered_json::object()) const;
 };
 
 }  // namespace xs::chat

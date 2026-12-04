@@ -47,6 +47,30 @@ LONG_TEXT = " ".join(
 )
 
 
+def build_qwen4_prompts(tok):
+    """Qwen4: the prompts through the reference chat encoding (the checkpoint's tokenization_qwen4.py, which needs
+    tiktoken): protocol tokens as ids, message text without special tokens; thinking at its default effort (high).
+    One raw case carries an <|endoftext|> in the middle, where the n-gram embedding starts a new segment."""
+    def flat(ids):  # the reference returns a batch of one
+        ids = ids.tolist() if hasattr(ids, "tolist") else list(ids)
+        return [int(i) for i in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+
+    def chat(messages):
+        return flat(tok.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                            return_dict=True)["input_ids"])
+
+    def raw(text):
+        return flat(tok(text, add_special_tokens=False)["input_ids"])
+
+    prompts = {name: chat(messages) for name, messages in CHAT_PROMPTS.items()}
+    long_text = LONG_TEXT + "\n\nSummarize the text above in one sentence."
+    prompts["chat_long"] = chat([{"role": "user", "content": long_text}])
+    prompts["raw_text"] = raw("The theory of relativity")
+    eos = tok.convert_tokens_to_ids("<|endoftext|>")
+    prompts["raw_segments"] = raw("A first document ends here.") + [eos] + raw(" A second one starts and runs on")
+    return prompts
+
+
 def build_prompts(tok):
     prompts = {}
     for name, messages in CHAT_PROMPTS.items():
@@ -67,6 +91,8 @@ def load_mtp(model, model_dir):
     import torch.nn as nn
     from safetensors import safe_open
 
+    if model.config.model_type.startswith("qwen4"):
+        return None  # Qwen4's MTP head is its own (transformers has none); its reference is llama.cpp's
     index = os.path.join(model_dir, "model.safetensors.index.json")
     if os.path.exists(index):
         with open(index) as f:
@@ -213,7 +239,8 @@ def main():
     args.out = args.out or os.path.join("tests", "fixtures", "generated", model_type)
     os.makedirs(args.out, exist_ok=True)
 
-    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=False)
+    qwen4 = model_type.startswith("qwen4")  # its reference tokenizer is the checkpoint's code
+    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=qwen4)
     if args.assistant:
         patch_assistant_configs()  # before the target, whose layers read it
     auto = AutoModelForImageTextToText if "vision_config" in config else AutoModelForCausalLM  # text-only: tiny models
@@ -231,7 +258,7 @@ def main():
     if args.assistant:
         assistant = load_assistant(args.assistant)
     manifest = {"model_dir": os.path.abspath(args.model_dir), "model_type": model_type, "dtype": "float32", "cases": []}
-    for name, ids in build_prompts(tok).items():
+    for name, ids in (build_qwen4_prompts(tok) if qwen4 else build_prompts(tok)).items():
         input_ids = torch.tensor([ids])
         with torch.no_grad():
             logits = suppressed(model, model(input_ids=input_ids).logits[0].float())

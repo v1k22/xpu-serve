@@ -156,6 +156,9 @@ struct AttentionSpec {
     // the rows before the step's, static [P, kv_heads, head_dim] (invalid: none). The step's rows attend causally to
     // them and to each other, one attention a row; AttentionOut::kv holds them with the step's (the next step's).
     std::pair<graph::Value, graph::Value> prior_kv;
+    // (q, k, v) -> [T, heads, head_dim]: the attention itself in place of Graph::attention, over the rotated queries
+    // and the slot's keys and values (Qwen4's sparse attention); empty: Graph::attention.
+    std::function<graph::Value(graph::Value, graph::Value, graph::Value)> attend;
 };
 
 struct AttentionParts {

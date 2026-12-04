@@ -56,6 +56,7 @@ enum class OpKind : uint8_t {
     Silu,       // x * sigmoid(x)
     Softplus,   // log(1 + exp(x))
     Clamp,      // min(max(x, lo), hi); either bound may be infinite
+    SignedSqrt, // sign(x) sqrt(max(|x|, eps)) (NormAttrs::eps): Qwen4's n-gram gate
     RmsNorm,    // (x [..., D] [, w [D]]) -> x * (mean(x^2) + eps)^-1/2 [* w], computed in f32. No "+1" offset.
                 // Over NormAttrs::axis when it is not the last: each vector along that axis (a map's channels).
     LayerNorm,  // (x [..., D], w [D], b [D]) -> (x - mean(x)) * (var(x) + eps)^-1/2 * w + b, over the last dim, f32
@@ -100,7 +101,18 @@ enum class OpKind : uint8_t {
                  // static size C): DAC's Snake activation (beta = 1 / (alpha + 1e-9) there), f32
     Sample,      // (logits [R, N] f32, draws [R, 4] f32) -> [R] i32: a token of each row drawn as the host's Sampler
                  // draws it, on the device (a decoding loop unrolled in one program); see below
+    SparseAttention,  // (q [T, Hq, D], k [L, Hkv, D], v [L, Hkv, D], iq [T, Hi, Di], ik [L, 1, Di/2], iv [L, 1, Di/2],
+                      //  key_norm [Di], inv_freq [R/2]) -> [T, Hq, D]: Qwen Sparse Attention (Qwen4); see below
 };
+
+// SparseAttention (A = SparseAttentionAttrs): the step's T queries are the last T of the L keys, query t at position
+// p = L - T + t. Row j's indexer key is [ik[j] | iv[j]] (Di values, unnormed, unrotated). Group g is rows
+// [A.group g, A.group (g + 1)); its key is rmsnorm(mean of its rows, A.eps) * key_norm, rotate-half RoPE over its first
+// R dims at position A.group g (inv_freq). Query t may pick the complete groups before it, g < (p + 1) / A.group; it
+// scores each sum over heads h of relu(iq[t, h] . key_g) / sqrt(Di), keeps the A.budget / A.group best (the higher
+// score first, the lower g on equal scores), and attends to their rows and to rows A.group ((p + 1) / A.group) .. p
+// (its unfinished group), in position order: softmax of q . k * A.scale, query head h reading KV head h / (Hq / Hkv).
+// When a query may pick at most A.budget / A.group groups it keeps them all: causal attention over rows 0 .. p.
 
 // Sample: row r's draw is (u, temperature, top_k, top_p), u in [0, 1) the uniform draw the host's Sampler would make
 // (Sampler::uniform); the token is the one Sampler::sample returns for those logits without penalties or min_p.
@@ -218,6 +230,13 @@ struct MhcRouteAttrs {
     int64_t streams = 2;
     int iterations = 1;
 };
+struct SparseAttentionAttrs {  // SparseAttention
+    float scale = 1.0f;     // of q . k
+    int64_t budget = 0;     // tokens of complete groups a query keeps
+    int64_t group = 0;      // tokens a group
+    float eps = 1e-6f;      // of the group keys' RMSNorm
+    int64_t rotary_dim = 0; // R: the group keys' rotated dims
+};
 struct L2ClipAttrs {
     float threshold = 0.0f;
     float eps = 1e-6f;
@@ -288,7 +307,7 @@ struct AttentionAttrs {
 using Attrs = std::variant<std::monostate, InputAttrs, WeightAttrs, ConstantAttrs, ScaleAttrs, SoftcapAttrs,
                            ClampAttrs, NormAttrs, ReshapeAttrs, SliceAttrs, TransposeAttrs, KvCacheAttrs,
                            RopeAttrs, StateAttrs, AttentionAttrs, TopKAttrs, AxisAttrs, MhcRouteAttrs, Conv2dAttrs,
-                           L2ClipAttrs, BufferAttrs>;
+                           L2ClipAttrs, BufferAttrs, SparseAttentionAttrs>;
 
 struct TensorType {
     DType dtype = DType::F32;
@@ -357,6 +376,7 @@ public:
     Value silu(Value x);
     Value softplus(Value x);
     Value clamp(Value x, float lo, float hi);
+    Value signed_sqrt(Value x, float eps);
     Value rms_norm(Value x, float eps);
     Value rms_norm(Value x, Value weight, float eps);
     // RmsNorm over `axis` (not the last) of x, weight [x's dim there]: e.g. each pixel's channels of [N, C, H, W].
@@ -412,6 +432,9 @@ public:
     Value snake(Value x, Value alpha, Value beta, int axis);
     // A token of each row of logits [R, N], draws [R, 4] (see Sample).
     Value sample(Value logits, Value draws);
+    // Qwen Sparse Attention over a KV slot's keys and values and the indexer keys of another slot (see above).
+    Value sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value ik, Value iv, Value key_norm,
+                           Value inv_freq, const SparseAttentionAttrs& attrs);
     Value stream_mix(Value m, Value x);
     // m @ x plus the outer product of a and y: out[..., p, :] += a[..., p] y[..., :].
     Value stream_mix(Value m, Value x, Value a, Value y);

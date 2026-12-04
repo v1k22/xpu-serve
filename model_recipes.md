@@ -26,6 +26,7 @@ APIs look; the numbers live here.
   - [Qwen3.6-35B-A3B](#qwen36-35b-a3b)
   - [Ornith-1.5-35B-A3B](#ornith-15-35b-a3b)
   - [Qwen3.8-27B](#qwen38-27b)
+  - [Qwen4-35B-A3B](#qwen4-35b-a3b)
   - [LFM3-1.7B](#lfm3-17b)
   - [Qwen3 (0.6B to 32B, 30B-A3B)](#qwen3-06b-to-32b-30b-a3b)
   - [Llama 3 (3.1, 3.2, 3.3)](#llama-3-31-32-33)
@@ -917,6 +918,58 @@ MMLU-Pro (25 questions): 76 %.
 
 Checked against Hugging Face on a tiny checkpoint (its head ratios and RoPE, its MTP head), and the DFlash, DFlash 2
 and DSpine drafters against their PyTorch code.
+
+### Qwen4-35B-A3B
+
+`Qwen/Qwen4-35B-A3B` (`qwen4_moe`, Apache 2.0): Qwen3.6-35B-A3B's decoder with a gated residual of 4 streams in
+place of its norms, an n-gram embedding read from a 160M-row table, and sparse attention in its full-attention
+layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text. A reasoning model: thinking is on (effort high)
+unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head, contexts above 2,051 tokens on the
+GPU (the sparse attention's kernels), its GGUF files (`unsloth/Qwen4-35B-A3B-GGUF`).
+
+Optimized (the release's 114 GB do not fit; a q4 pack's 21.1 GB of device weights fit one 24 GB card):
+
+```bash
+xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4 --quant q4
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 2048
+```
+
+- **The n-gram table stays in host memory**: 21.8 GB at q8 in a pack (the release's is 41 GB of BF16), 16 rows of 128
+  read a token, as llama.cpp keeps it. Give the host that much free memory beside the pack's files.
+- **Context**: up to 2,051 tokens (the sparse attention's budget of 2,048 plus a group of 4, less one) every token
+  sees every earlier one, so attention is plain causal there and exact. Longer contexts are refused on the GPU by name
+  until the sparse attention's kernels land; cpu-ref runs any.
+- **Thinking**: `reasoning_effort` `xhigh`, `high` (the default), `low` or `off`, at the top level of the request or
+  in `chat_template_kwargs`; `enable_thinking: false` is `off`; any other effort is refused by name, as the
+  reference's tokenizer refuses it. History keeps its reasoning (`preserve_thinking`, default true).
+- **The prompt is the reference's**: the checkpoint renders conversations in Python (`encoding_qwen4.py`), which
+  xpu-serve ports (`chat/qwen4_encoding`), and message text is tokenized as text: a user who writes `<think>` or
+  `<|im_end|>` gets ordinary tokens. The Jinja template in `tokenizer-compat/` is not used (it cannot render OpenAI
+  tool-call history).
+- **Sampling** defaults from generation_config.json: temperature 1.0, top_k 20, top_p 0.95.
+
+Accuracy of the packs, against the checkpoint in fp32 (cpu-ref, the same logits as transformers) over wikitext-2's
+test split, 8 windows of 512 tokens (2,040 positions):
+
+| Pack | Device weights | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token | Decode | Prefill (512 / 1,900 tokens) |
+|---|---|---|---|---|---|---|
+| q8 | 38 GB (two cards) | 6.92 | 0.024 | 93.6 % | | |
+| q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.089 | 86.7 % | 62 tok/s | 965 / 1,360 tok/s |
+| q4 (GPTQ, the default) | 21.1 GB | 6.93 | 0.097 | 86.9 % | 64 tok/s | 950 / 1,360 tok/s |
+| q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % | 64 tok/s | |
+
+- The model is more sensitive to rounding than its predecessors: q8 moves it 40 times as far as Qwen3-8B (KL 0.024
+  against 0.0006), and transformers with the same rounding applied to its weights moves as far, so it is the model,
+  not the engine. A KV cache of i8, turbo4 or turbo3 adds little at this length (KL 0.096, 0.100, 0.112 with the GPTQ
+  pack).
+- `--method awq-gptq` is the closest q4 pack for 2 % of decode speed; GPTQ took 17 minutes on the B60, AWQ-GPTQ 18.
+- 1.5 GiB of the card is left at `--ctx 2048` with the q4 pack.
+
+Checked against transformers (its `qwen4_moe` on main, fp32): tiny checkpoints (`make_tiny.py --arch qwen4_moe`)
+dense and with a sparse budget of 16 tokens, logits within 3.6e-7 and every greedy token equal, on cpu-ref and the
+B60 at f32; the real checkpoint on cpu-ref at f32 on 7 prompts (up to 1,703 tokens), logits at cosine 1 and every
+greedy token (32 a prompt) equal. The tokenizer and chat prompts against the reference's own (`tests/fixtures/
+tokenizer/qwen4_cases.json`, `tests/fixtures/chat/qwen4_*`).
 
 ### LFM3-1.7B
 

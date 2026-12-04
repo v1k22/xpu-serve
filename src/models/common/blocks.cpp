@@ -256,6 +256,8 @@ AttentionOut attention(Graph& g, const AttentionSpec& s, const AttentionParts& p
         graph::AttentionAttrs reaching = s.attrs;
         reaching.reaching = true;
         o = g.attention_reaching(q, r.kv.first, r.kv.second, s.reach, reaching);
+    } else if (s.attend) {
+        o = s.attend(q, r.kv.first, r.kv.second);
     } else {
         o = g.attention(q, r.kv.first, r.kv.second, s.attrs);
     }
