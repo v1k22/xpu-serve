@@ -1785,6 +1785,8 @@ runs; KL: `xpu-serve perplexity --kl-base` over wikitext-2, 8 windows of 512 tok
 | UD-IQ4_XS | 18.9 GB (3.6 GiB left) | IQ4_NL 11.5 GB | 7.00 | 0.064 | 89.9 % | 51 tok/s | 1,295 tok/s |
 | UD-IQ4_XS, Q8_0 table (`--ple`) | 18.9 GB | Q8_0 21.8 GB | 7.00 | 0.061 | 90.1 % | | |
 | Q8_0 (cpu-ref) | 37 GB, not one card | Q8_0 21.8 GB | 7.03 | 0.022 | 93.8 % | | |
+| Q8_0 on two B60s (`--devices GPU.0,GPU.1`), 4,096-token windows | 37 GB | Q8_0 21.8 GB | 7.16 (fp32: 7.20) | 0.017 | 94.4 % | 39 tok/s at 30k | 1,013 tok/s at 30k |
+| UD-IQ4_XS, `--ctx 32768` (sparse attention) | 18.9 GB (2.9 GiB left) | IQ4_NL 11.5 GB | | | | 39 tok/s at 30k | 1,491 tok/s at 30k |
 | our q4 pack (GPTQ) | 21.1 GB | q8 21.8 GB | 6.93 | 0.097 | 86.9 % | 64 tok/s | 950 tok/s |
 
 Every tensor the import makes from the Q8_0 file is the release's within Q8_0's rounding (relative RMS error 0.0066
