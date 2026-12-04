@@ -362,10 +362,9 @@ Plan plan(std::span<const Graph* const> programs, std::span<const Graph* const> 
     }
     for (size_t d = 1; d < asked.size(); ++d) {
         if (!cut_allowed(h, asked[d])) {
-            fail("split: ", request.devices[d], " cannot start at layer ", asked[d],
-                 ": a layer from it on reads the KV "
-                 "cache of a layer before it (layers that share a KV cache run on one device); a device may start at ",
-                 "layers ", allowed_cuts(h));
+            fail("split: ", request.devices[d], " cannot start at layer ", asked[d], ": a layer from it on reads the ",
+                 "KV cache of a layer before it (layers that share a KV cache run on one device); a device may start ",
+                 "at layers ", allowed_cuts(h));
         }
     }
     // Each choice of the head's device and the encoders': its cuts, and the bills they give.
