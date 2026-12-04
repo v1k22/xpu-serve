@@ -58,6 +58,8 @@ optimized one) and what was measured**; this page says what is supported and how
   (Inkling 2 in mainline llama.cpp's layout and Unsloth's, with its DSpark drafter's file in either format and its
   vision tower's), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19 of GGUF's block formats and
   Unsloth's NVFP4, MXFP4 and Q2_0 (expert banks included), kept as the file stores them
+- ✅ **Two GPUs for one model**: a language model's layers split across devices (`--devices GPU.0,GPU.1`), for
+  models that do not fit one card
 - ✅ **Speculative decoding**: Qwen's MTP heads, Gemma 4's assistants, DFlash 2 and DSpine block drafters
   (Qwen3.8-27B), a DFlash block drafter (Ornith-1.5-35B-A3B), Inkling 2's DSpark drafter, and prompt lookup
   (`--spec ngram`: drafts copied from the text itself, for any language model); drafts per round chosen by measured
@@ -338,6 +340,21 @@ A model's sliding attention layers (Gemma 4's) keep only their window in the cac
 default): the cache then grows with the context only in its full-attention layers, and a prompt's prefix is reused
 from where the last chat's messages ended. `--sliding-kv full` keeps every key, so that any prefix a prompt shares
 with the last one is reused, at the cost of context ([docs/decisions/0037](docs/decisions/0037-sliding-window-kv.md)).
+
+### Two GPUs for one model
+
+A model whose weights do not fit one card runs with its layers split across several, `--devices GPU.0,GPU.1` (on
+`serve`, `run`, `bench` and `perplexity`): the first card holds layers [0, k) with their KV cache, the next the rest,
+and the hidden state goes from one to the next once a step. One card works at a time, so this buys memory, not speed
+(a hand-over costs well under a millisecond of a decode step), and the output is the same as on one card. The cuts
+leave the most room on the card with the least, the weights and each layer's KV cache at `--ctx` counted; `--split
+3,1` (shares of the layers) or `--split-layers 20` set them, for instance when another process holds part of a card.
+Each card's share of `--ctx` is reserved at load and refused by name when it does not fit
+([docs/decisions/0046](docs/decisions/0046-pipeline-split.md)).
+
+```bash
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1 --ctx 65536
+```
 
 ## APIs
 

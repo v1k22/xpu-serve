@@ -4,7 +4,7 @@
 // [k, N) on the next, and the values crossing a cut (the residual stream, and whatever else a later layer reads of an
 // earlier one) go from one device to the next through the host, once a step. One device works at a time: a split buys
 // memory, not speed. The session it makes is a session per device behind one Session that behaves as a session on one
-// device does (backend.h), so the engine needs no change. docs/decisions/0045-pipeline-split.md.
+// device does (backend.h), so the engine needs no change. docs/decisions/0046-pipeline-split.md.
 //
 // Which device runs a node of a program (`place`): a node labelled "layers.<i>" (Graph::Scope in model code) runs where
 // layer i does; a node before a program's first layer node runs with that layer, one between two layers with the

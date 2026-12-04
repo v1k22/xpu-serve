@@ -268,7 +268,10 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       Qwen3.8-27B step 4.0 to 1.3 ms, device time unchanged (45 ms, device-bound; a dependent small kernel costs the
       GPU under 1 us). Not adopted; revisit for small models or if the host becomes the bound
 - [x] Tiny + real parity on SYCL: op suites at f32 and f16; Gemma 4 E2B and Qwen3.5-4B match HF (f32 cosine 1.0, greedy exact)
-- [ ] Multi-GPU: layer split and tensor split across two Arc Pro B60s in one process
+- [x] Multi-GPU, layer split: a language model's layers across devices in one process (`--devices`, a pipeline: a
+      session per device behind one Session; logits bit-identical to one device on two B60s; docs/decisions/0045)
+- [ ] Multi-GPU, tensor split (both cards on every layer); the pipeline's hand-over through pinned host memory or a
+      direct copy (one context of both cards), and its stages overlapped across requests
 - [x] End-to-end comparison with OpenVINO 2026.4.1 (docs/decisions/0007); per-op profile with `XS_SYCL_PROFILE=1`
 - [ ] Tree drafts end to end (capability only SYCL has at first)
 - **Done when:** every contract and parity test passes on SYCL, and the per-op comparison is published.
