@@ -462,17 +462,31 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       from fp32, 50 tok/s
 - [ ] Qwen4: the quants past 24 GB (Q8_0's 38 GB trunk) on two cards; `--ple` with the quant's own table part
       absent (a split model opened without its last part, `-hf` fetching the first part alone)
-- [ ] Qwen4: images (Qwen3-VL's tower; image tokens in the n-gram history)
+- [x] Qwen4: images (Qwen3-VL's tower from the release, a pack, or the GGUF repository's mmproj file; an image's rows
+      as the image token in the n-gram history; sparse attention's group keys rotated at their first rows' positions
+      on three axes, kept in a slot beside the indexer's keys: SparseAttention's `at` and `pair_axes`). Against
+      transformers fp32: a tiny one past the sparse budget within 4e-7 (cpu-ref) and on the B60; the release on
+      cpu-ref at cosine 1 to 431 tokens, 0.988 at 2,783 (transformers' own drift there: 0.987; 0.9996 against its
+      token-by-token gated delta rule). Served on one B60
+      from the q4 pack (`--image-max-pixels 409600 --kv-dtype i8`, 24k context) and from UD-IQ4_XS (91k)
 - [x] Qwen4: its MTP head drafts (`--spec mtp`; `Decoder::mtp_streams`, llama.cpp's `graph_mtp` with #33778's
       hidden norm over the whole row): the target's last-layer streams as its input, its own sparse attention and
       final mix, chained drafts from its own streams; from the release, a pack (`convert` quantizes it) or a GGUF
       import (`mtp.fc` whole). Checked against a reference on transformers' Qwen4 classes (tiny on cpu-ref and the
       B60; the release on cpu-ref: cosine 1, the drafts equal) and llama.cpp's acceptance (within a point at k = 1 to
-      4). q4 pack on one B60: 68 → 92 tok/s at k = 2 (97 with `--spec-adaptive`), 53 → 74 at 16k
+      4). q4 pack on one B60: 68 → 92 tok/s at k = 2 (97 with `--spec-adaptive`), 66 → 90 at 16k
 - [ ] Qwen4 drafting: a prompt step costs about 15 % more (the head over every pair of the chunk, and the streams,
       8,192 values a row, through the host); greedy text at f16 departs from plain decoding at this model's near ties
       because a verify's rows take other matmul paths than a decode step's (`gemv=vector`: 5 of 6 replies equal
       instead of 1)
+- [ ] A vision tower's memory on a full card: the encoder's warm-up image (768 x 768) sets what the load bill counts
+      of it (Qwen4's tower: 852 MiB of weights and 1.1 GiB of arena and scratch), a larger image needs more than the
+      bill, and with Qwen4's q4 pack at its longest `--ctx` the first prompt step needed 41 MiB beyond the bill. Warm
+      up at the processor's bound (or bill it), and free the encoder's arena between images
+- [ ] `--image-max-pixels` for the Qwen3.5 family: its loader reads the bound, the registry refuses it but for
+      qwen3_omni_moe and qwen4_moe
+- [ ] The vision tower's attention past a few thousand patches: a 2048 x 1365 photo (11,008 patches) takes 4.0 s on
+      the B60 through the GEMM path
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)

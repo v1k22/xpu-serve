@@ -926,9 +926,9 @@ and DSpine drafters against their PyTorch code.
 
 `Qwen/Qwen4-35B-A3B` (`qwen4_moe`, Apache 2.0): Qwen3.6-35B-A3B's decoder with a gated residual of 4 streams in
 place of its norms, an n-gram embedding read from a 160M-row table, and sparse attention in its full-attention
-layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text. A reasoning model: thinking is on (effort high)
-unless a request turns it off. Its MTP head drafts (`--spec mtp`). Not yet: images (its Qwen3-VL tower). Its GGUF
-files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
+layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text and images (its Qwen3-VL tower). A reasoning
+model: thinking is on (effort high) unless a request turns it off. Its MTP head drafts (`--spec mtp`). Not yet:
+video. Its GGUF files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts take 10 seconds):
@@ -969,6 +969,29 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
   `<|im_end|>` gets ordinary tokens. The Jinja template in `tokenizer-compat/` is not used (it cannot render OpenAI
   tool-call history).
 - **Sampling** defaults from generation_config.json: temperature 1.0, top_k 20, top_p 0.95.
+
+Images (`image_url` parts) on one B60 with the q4 pack: the tower is 852 MiB of f16 weights on the card, and its
+warm-up (a 768 x 768 image, 576 tokens) holds about 1.1 GiB more for the largest image it has seen, so beside the
+pack's 21.1 GB a smaller pixel bound and an i8 cache leave room for a context:
+
+```bash
+xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU.0 --ctx 24576 --kv-dtype i8 --prefill-chunk 256 \
+  --image-max-pixels 409600
+```
+
+- **An image's tokens**: one per 32 x 32 pixels after Qwen2-VL's resize within the processor's bounds (65,536 to
+  16,777,216 pixels): a 640 x 480 photo is 300 tokens, an 800 x 520 receipt 400, a 2048 x 1365 photo 2,752 (400
+  under `--image-max-pixels 409600`). The tower takes 80 to 175 ms an image of 260 to 400 tokens on the B60, 4.0 s
+  for 2,752.
+- **What fits** beside the q4 pack (`--prefill-chunk 256`, the longest `--ctx` the load accepts): the default pixel
+  bound 3,072 tokens with an f16 cache or 6,144 with i8 (and a first prompt step needs about 40 MiB more than that
+  bill: keep `--ctx` below it); `--image-max-pixels 409600` 27,648 with i8; `262144` 48,128 with i8. An image larger
+  than the warm-up's needs more of the card than the bill counts. `--no-vision` leaves the tower out (the text
+  contexts above). UD-IQ4_XS with its mmproj file has more room ([Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf)).
+- **Answers** (thinking off, greedy): two cats and two remotes counted; the four people on a baseball field named
+  (pitcher, batter, catcher, umpire); every item, price and the total of a receipt read; a skier and a woman with
+  her dog on a beach described; with the receipt after 3,300 tokens of notes (3,661 tokens, past the sparse budget)
+  its total and a line item read back. Prefill 440 to 1,200 tok/s and decode 34 to 47 tok/s for those prompts.
 
 Accuracy of the packs, against the checkpoint in fp32 (cpu-ref, the same logits as transformers) over wikitext-2's
 test split, 8 windows of 512 tokens (2,040 positions):
@@ -1064,6 +1087,19 @@ chunks (the f32 summation order alone; an fp64 indexer in transformers changes n
 against cpu-ref's fp64 op: within 4e-8 over an f16 cache, 1.5e-4 over int8 (`device_sparse_attention.cpp`). The
 tokenizer and chat prompts against the reference's own (`tests/fixtures/
 tokenizer/qwen4_cases.json`, `tests/fixtures/chat/qwen4_*`).
+
+Images, against transformers fp32 (`hf_media_reference.py`, `media_parity.cpp`): a tiny checkpoint with a tower
+(`make_tiny.py --arch qwen4_moe_vl`, a sparse budget of 16 tokens, so every image prompt is past it) on cpu-ref,
+patches, tower rows and logits within 4e-7 and every greedy token equal (with the group keys rotated at the token
+index instead of their positions on three axes: cosine 0.9967, 3 of 32 greedy tokens); the same with a dense budget
+on the B60 at f32 and f16 (cosine 1, 32 of 32). The release on cpu-ref at f32 on three photos and a receipt (291 to
+431 tokens): tower rows and last logits at cosine 1, every greedy token (16 a prompt) equal; a 2048 x 1365 photo
+(2,783 tokens, sparse): tower rows at cosine 1 (2e-4), last logits at cosine 0.988 with the same top token and every
+greedy token equal, where transformers moves from itself by cosine 0.987 when its gated delta rule runs token by
+token instead of in chunks (its indexer in fp64 changes nothing); against that token-by-token run cpu-ref is at
+cosine 0.9996. On the B60 at f16 with the q4 GPTQ pack the tower's
+rows are at cosine 0.99999 (its weights stay bf16 in the pack) and the last logits at 0.60 to 0.89, the same top
+token: the q4 rounding (text prompts on a q4 pack: 0.74 to 0.97).
 
 ### LFM3-1.7B
 
@@ -1812,12 +1848,14 @@ xpu-serve serve -hf unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --device GPU --kv-dtyp
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`qwen4exp`): every quant is two
 files, the trunk (UD-IQ1_S 9.8 GB to Q8_0 38.2 GB) and the n-gram table alone (IQ4_NL 11.5 GB for most quants, Q5_1
 15.4 GB for the Q5 ones, Q8_0 21.8 GB for Q6 and Q8). `-hf` fetches both parts of the quant asked for (UD-Q4_K_M by
-default) and imports them once into a pack (25 s for UD-IQ4_XS); the MTP file, the projectors and the `engram/`
-tables are not fetched. The table stays in host memory as the file stores it; only the trunk goes to the GPU, so the
-quants up to UD-Q4_K_XL fit one 24 GB card; the larger ones run on two (`--devices GPU.0,GPU.1`).
+default) and the bf16 projector (`mmproj-BF16.gguf`, the vision tower, 0.9 GB), and imports them once into a pack
+(about 60 s for UD-IQ4_XS with the tower); the MTP file and the `engram/` tables are not fetched. The table stays in
+host memory as the file stores it; only the trunk goes to the GPU, so the quants up to UD-Q4_K_XL fit one 24 GB card;
+the larger ones run on two (`--devices GPU.0,GPU.1`).
 
 ```bash
 xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU --ctx 2048
+xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU.0 --ctx 16384   # images up to 2,752 tokens
 ```
 
 - **Another table** (`--ple`, llama.cpp's option): a file of the table alone, such as the repository's
@@ -1826,7 +1864,13 @@ xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU --ctx 2048
 - Thinking, tools and sampling as in [Qwen4-35B-A3B](#qwen4-35b-a3b): the pack's tokenizer_config.json names
   `Qwen4Tokenizer`, so prompts are the reference's encoding (the file's Jinja template is kept but not used).
 - The MTP block in the file drafts (`--spec mtp --spec-k 2`: 57 → 82 tok/s, measured with the q4 pack in
-  [Qwen4-35B-A3B](#qwen4-35b-a3b)); images (the `mmproj-*.gguf` files) are not read.
+  [Qwen4-35B-A3B](#qwen4-35b-a3b)).
+- **Images**: the projector is Qwen3.5's tower file, every one of its 334 tensors the release's bit for bit, read
+  into the pack as the release's (`model.visual.*`, its processor file). With UD-IQ4_XS's 18.9 GB beside it one B60
+  takes `--ctx` up to 91,136 tokens with an f16 cache and 160,768 with i8 (the warm-up's 576-token image held); at
+  `--ctx 16384` (1.6 GiB left) a 2048 x 1365 photo at full size (2,752 tokens, a 2,784-token prompt past the sparse
+  budget) encoded in 4.0 s and was described correctly, and the photos and receipt above read as with the q4 pack.
+  `--mmproj <file>` names another projector; `--no-vision` leaves it out.
 
 Measured on one Arc Pro B60 (decode and prefill: `xpu-serve bench --ctx 2048 --prompt-tokens 512`, the last of three
 runs; KL: `xpu-serve perplexity --kl-base` over wikitext-2, 8 windows of 512 tokens, against the release in fp32):
