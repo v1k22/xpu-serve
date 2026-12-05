@@ -209,6 +209,8 @@ struct KvBuffers {
     int64_t heads = 0;
     int64_t row = 0;       // elements per token: heads * head_dim
     DType dtype = DType::F16;  // F16, F32 or kKvCodes
+    // A sparse attention indexer's slot: each complete group's key, f16 [capacity / group, 2 row] (SharedKv::keyed)
+    DeviceBuffer group_keys;
 };
 
 // A scratch buffer that grows on demand (sycl_be::Scratch).
@@ -330,6 +332,9 @@ struct SharedKv {
     int64_t base = 0;
     bool typed = false;  // a writing program has set buf.dtype
     bool attention_only = true;  // every program reads the slot as attention's keys and values and nothing else
+    // An indexer's slot: buf.group_keys holds the group keys of its tokens [0, keyed) (whole groups), kept from step
+    // to step (SyclProgram::sparse_attention). Never past len once a step is done; lowered where rows below it change.
+    int64_t keyed = 0;
 };
 struct SharedFixed {  // a conv or recurrent slot
     bool conv = false;
@@ -431,7 +436,7 @@ public:
     }
 
     void reset() {
-        for (SharedKv& k : kv) k.len = k.base = 0;
+        for (SharedKv& k : kv) k.len = k.base = k.keyed = 0;
         for (SharedFixed& f : fixed) {
             q.memset(f.state.buf[f.state.cur].get(), 0, f.state.bytes);
             f.tokens = 0;
@@ -512,6 +517,12 @@ public:
             }
         }
         for (const graph::KvSlot& k : graph_.kv_slots()) kv_slot_.push_back(shared_kv(k));
+        keyed_group_.assign(kv_slot_.size(), 0);
+        for (const Node& n : graph_.nodes()) {  // an indexer's slot keeps its group keys (sparse_attention)
+            if (n.kind != OpKind::SparseAttention) continue;
+            const int slot = std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[4]).attrs).slot;
+            keyed_group_[static_cast<size_t>(slot)] = std::get<graph::SparseAttentionAttrs>(n.attrs).group;
+        }
         for (const graph::ConvSlot& c : graph_.conv_slots()) {
             fixed_slot_.push_back(shared_fixed(true, c.label, static_cast<size_t>((c.kernel - 1) * c.channels)));
         }
@@ -533,7 +544,8 @@ public:
         for (size_t i = 0; i < graph_.nodes().size(); ++i) {
             const Node& n = graph_.nodes()[i];
             if (n.kind != OpKind::KvCache) continue;
-            SharedKv& slot = shared_.kv[kv_slot_[static_cast<size_t>(std::get<graph::KvCacheAttrs>(n.attrs).slot)]];
+            const auto j = static_cast<size_t>(std::get<graph::KvCacheAttrs>(n.attrs).slot);
+            SharedKv& slot = shared_.kv[kv_slot_[j]];
             XS_CHECK(!slot.typed || slot.buf.dtype == dtype_[i][0], "sycl: kv slot '", slot.spec.label,
                      "' is written in two dtypes by two programs");
             if (slot.typed) continue;
@@ -547,6 +559,7 @@ public:
             }
             const KvTokenBytes bytes = kv_token_bytes(slot.buf);
             token_bytes += bytes.k + bytes.k_scale + bytes.v + bytes.v_scale;
+            if (keyed_group_[j] > 0) token_bytes += group_key_bytes(j, slot, keyed_group_[j]) / keyed_group_[j];
         }
         if (fresh > 0) {
             log::info("sycl: KV cache of ", token_bytes, " bytes a token in ", fresh - windowed, " slots",
@@ -957,11 +970,11 @@ public:
     Need need(int64_t step, int64_t context) {
         Need n;
         if (!reads_kv_) {
-            for (const size_t slot : kv_slot_) {
-                const SharedKv& kv = shared_.kv[slot];
+            for (size_t j = 0; j < kv_slot_.size(); ++j) {
+                const SharedKv& kv = shared_.kv[kv_slot_[j]];
                 const KvTokenBytes b = kv_token_bytes(kv.buf);
-                const int64_t per_token = b.k + b.v + b.k_scale + b.v_scale;
-                n.slots[slot] = {kv_capacity(kv, step, context) * per_token, !keeps_window(kv)};
+                const int64_t per_token = b.k + b.v + b.k_scale + b.v_scale, cap = kv_capacity(kv, step, context);
+                n.slots[kv_slot_[j]] = {cap * per_token + group_key_bytes(j, kv, cap), !keeps_window(kv)};
             }
         }
         const int64_t tokens = std::min(step, context);
@@ -995,8 +1008,8 @@ public:
     // The KV slots this program writes at the capacity need() bills (no slot holds anything yet).
     void reserve_kv(int64_t step) {
         if (reads_kv_) return;
-        for (const size_t slot : kv_slot_) {
-            SharedKv& kv = shared_.kv[slot];
+        for (size_t j = 0; j < kv_slot_.size(); ++j) {
+            SharedKv& kv = shared_.kv[kv_slot_[j]];
             KvBuffers& b = kv.buf;
             const int64_t cap = kv_capacity(kv, step, max_context_);
             if (b.capacity >= cap) continue;
@@ -1005,8 +1018,9 @@ public:
             b.v = DeviceBuffer(q_, static_cast<size_t>(cap * bytes.v));
             b.k_scale = DeviceBuffer(q_, static_cast<size_t>(cap * bytes.k_scale));
             b.v_scale = DeviceBuffer(q_, static_cast<size_t>(cap * bytes.v_scale));
+            b.group_keys = DeviceBuffer(q_, static_cast<size_t>(group_key_bytes(j, kv, cap)));
             b.capacity = cap;
-            kv.base = 0;
+            kv.base = kv.keyed = 0;
         }
     }
 
@@ -1035,6 +1049,7 @@ public:
             }
             for (size_t k : kv_slot_) {
                 shared_.kv[k].len = n;
+                shared_.kv[k].keyed = std::min(shared_.kv[k].keyed, n);
                 if (n == 0) shared_.kv[k].base = 0;
             }
         }
@@ -1086,6 +1101,7 @@ public:
             SharedKv& d = shared_.kv[k];
             d.len = keeps_window(d) ? tokens : 0;
             d.base = d.len;
+            d.keyed = 0;  // the rows change: the group keys are made again from the copy
         }
         ensure_kv_capacity(tokens);
         for (size_t k : kv_slot_) {
@@ -1141,6 +1157,7 @@ public:
         for (size_t j = 0; j < kvs; ++j) {  // a windowed slot holds the snapshot's rows, from its buffers' start
             SharedKv& kv = shared_.kv[kv_slot_[j]];
             kv.len = s.tokens;
+            kv.keyed = std::min(kv.keyed, s.tokens);
             if (keeps_window(kv)) kv.base = s.tokens - window_rows(j);
         }
         ensure_kv_capacity(s.tokens);
@@ -1304,6 +1321,12 @@ private:
     // A slot's capacity at its largest: the context, or its window, a step of `step` tokens and kWindowSlack.
     int64_t kv_capacity(const SharedKv& s, int64_t step, int64_t context) const {
         return keeps_window(s) ? std::min(context, s.spec.sliding_window + step + kWindowSlack) : context;
+    }
+    // The bytes of the group keys program slot j keeps for `tokens` tokens: an indexer's slot (keyed_group_), f16 keys
+    // of 2 row values a group of keyed_group_[j] tokens; 0 for any other slot.
+    int64_t group_key_bytes(size_t j, const SharedKv& s, int64_t tokens) const {
+        const int64_t g = keyed_group_[j];
+        return g > 0 ? (tokens + g - 1) / g * 2 * s.buf.row * static_cast<int64_t>(sizeof(half)) : 0;
     }
 
     // Bytes a token takes in each buffer of a slot.
@@ -2845,8 +2868,8 @@ private:
     // when they hold it and the step (as kv_capacity sized them for the steps reserved: memory stays as billed), else
     // into buffers kWindowSlack rows larger than they need, so it moves again only that many tokens later.
     void ensure_kv_capacity(int64_t tokens) {
-        for (size_t slot : kv_slot_) {
-            SharedKv& s = shared_.kv[slot];
+        for (size_t j = 0; j < kv_slot_.size(); ++j) {
+            SharedKv& s = shared_.kv[kv_slot_[j]];
             KvBuffers& b = s.buf;
             if (tokens - s.base <= b.capacity) continue;
             const int64_t window = keeps_window(s) ? s.spec.sliding_window : 0;
@@ -2876,8 +2899,11 @@ private:
             b.v = std::move(v);
             b.k_scale = std::move(ks);
             b.v_scale = std::move(vs);
+            b.group_keys = DeviceBuffer();  // freed first; its keys are made again at the next step
+            b.group_keys = DeviceBuffer(q_, static_cast<size_t>(group_key_bytes(j, s, cap)));
             b.capacity = cap;
             s.base = base;
+            s.keyed = 0;
         }
     }
 
@@ -2893,6 +2919,7 @@ private:
             }
         });
         s.base = base;
+        s.keyed = 0;
     }
 
     Dims resolve(const Dims& dims, const Step& step) const {
@@ -4000,18 +4027,16 @@ private:
         }
     }
 
-    // What SparseAttention node i takes of the session's scratch for `tokens` queries over `keys` keys.
+    // What SparseAttention node i takes of the session's scratch for `tokens` queries over `keys` keys (its group keys
+    // are its indexer slot's, SharedKv::keyed).
     struct QsaScratch {
-        size_t group_keys = 0, positions = 0, choices = 0, kernel = 0;
-        size_t total() const { return group_keys + positions + choices + kernel; }
+        size_t positions = 0, choices = 0, kernel = 0;
+        size_t total() const { return positions + choices + kernel; }
     };
     QsaScratch sparse_attention_scratch(size_t i, int64_t tokens, int64_t keys) const {
-        const Node& n = graph_.nodes()[i];
-        const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
-        const int64_t index_slot = std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[4]).attrs).slot;
-        const int64_t groups = keys / a.group, half_dim = kv_buffers(index_slot).row;  // one head, half of a key
+        const auto& a = std::get<graph::SparseAttentionAttrs>(graph_.nodes()[i].attrs);
+        const int64_t groups = keys / a.group;
         QsaScratch b;
-        b.group_keys = align_up(static_cast<size_t>(groups * 2 * half_dim) * sizeof(half));
         b.positions = align_up(static_cast<size_t>(tokens) * sizeof(int32_t));
         b.choices = align_up(static_cast<size_t>(tokens * sycl_be::QsaDims::kBudgetGroups) * sizeof(int32_t));
         b.kernel =
@@ -4019,39 +4044,52 @@ private:
         return b;
     }
 
-    // SparseAttention node i over its sequence's caches: every complete group's indexer key, the queries' choice of
-    // groups, attention over them (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's.
+    // SparseAttention node i over its sequence's caches: the indexer keys of the groups completed since the last step
+    // (the others kept in its indexer slot, SharedKv::keyed), the queries' choice of groups, attention over them
+    // (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's.
     void sparse_attention(size_t i, const float* qp, const float* iq, const float* key_norm, const float* inv_freq,
                           int64_t tokens, const Step& step, float* out) {
         const Node& n = graph_.nodes()[i];
         const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
         const auto slot = [&](size_t k) { return std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[k]).attrs).slot; };
         const KvBuffers& kv = kv_buffers(slot(1));
-        const KvBuffers& index = kv_buffers(slot(4));
+        SharedKv& indexer = shared_.kv[kv_slot_[static_cast<size_t>(slot(4))]];
+        KvBuffers& index = indexer.buf;
         const int64_t keys = step.kv_len - kv_base(n.inputs[1]);
         XS_CHECK(kv_base(n.inputs[1]) == 0 && kv_base(n.inputs[4]) == 0 && tokens <= keys, where(i),
                  ": sparse attention reads a whole cache");
         const int64_t groups = keys / a.group, half_dim = index.row;  // a slot of one head, half of a key a row
         const QsaScratch b = sparse_attention_scratch(i, tokens, keys);
-        const size_t kg_bytes = b.group_keys, pos_bytes = b.positions, sel_bytes = b.choices;
+        const size_t pos_bytes = b.positions, sel_bytes = b.choices;
+        // The group keys: those of whole groups of the rows the slot held before this step are still there (rows below
+        // `keyed` have not changed since they were made); the rest, at most the step's, are made now.
+        const auto kg_bytes = static_cast<size_t>(groups * 2 * half_dim) * sizeof(half);
+        if (index.group_keys.bytes() < kg_bytes) {  // a slot another program grew (its own keys are made on growth)
+            index.group_keys = DeviceBuffer();
+            index.group_keys = DeviceBuffer(q_, static_cast<size_t>((index.capacity + a.group - 1) / a.group * 2 *
+                                                                    half_dim) * sizeof(half));
+            indexer.keyed = 0;
+        }
+        const int64_t first = std::min(indexer.keyed, indexer.len) / a.group;
         if (log::level() <= log::Level::Debug) {
-            log::debug("sycl: sparse attention T=", tokens, " L=", keys, ": scratch ", kg_bytes, " + ", pos_bytes,
-                       " + ", sel_bytes, " + ", b.kernel, " bytes");
+            log::debug("sycl: sparse attention T=", tokens, " L=", keys, ": group keys ", first, " to ", groups,
+                       ", scratch ", pos_bytes, " + ", sel_bytes, " + ", b.kernel, " bytes");
         }
         char* base = static_cast<char*>(get(b.total()));
-        auto* kg = reinterpret_cast<half*>(base);
-        auto* pos = reinterpret_cast<int32_t*>(base + kg_bytes);
-        auto* sel = reinterpret_cast<int32_t*>(base + kg_bytes + pos_bytes);
-        void* scratch = base + kg_bytes + pos_bytes + sel_bytes;
+        auto* kg = reinterpret_cast<half*>(index.group_keys.get());
+        auto* pos = reinterpret_cast<int32_t*>(base);
+        auto* sel = reinterpret_cast<int32_t*>(base + pos_bytes);
+        void* scratch = base + pos_bytes + sel_bytes;
         if (index.dtype == DType::F16) {
             sycl_be::qsa_group_keys(q_, reinterpret_cast<const half*>(index.k.get()),
-                                    reinterpret_cast<const half*>(index.v.get()), key_norm, inv_freq, kg, groups,
-                                    half_dim, a.group, a.rotary_dim, a.eps);
+                                    reinterpret_cast<const half*>(index.v.get()), key_norm, inv_freq, kg, first,
+                                    groups, half_dim, a.group, a.rotary_dim, a.eps);
         } else {
             sycl_be::qsa_group_keys(q_, reinterpret_cast<const float*>(index.k.get()),
-                                    reinterpret_cast<const float*>(index.v.get()), key_norm, inv_freq, kg, groups,
-                                    half_dim, a.group, a.rotary_dim, a.eps);
+                                    reinterpret_cast<const float*>(index.v.get()), key_norm, inv_freq, kg, first,
+                                    groups, half_dim, a.group, a.rotary_dim, a.eps);
         }
+        indexer.keyed = groups * a.group;
         sycl_be::qsa_positions(q_, pos, tokens, keys - tokens);
         sycl_be::qsa_select(q_, iq, kg, pos, sel, tokens, groups, scratch);
         if (kv.dtype == kKvCodes) {
@@ -4396,6 +4434,7 @@ private:
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)
     std::vector<char*> leaf_ptr_;  // by node index, weights and constants
     std::vector<sycl_be::QuantWeight> leaf_quant_;  // by node index, quantized weights
+    std::vector<int64_t> keyed_group_;  // by graph slot: a SparseAttention's group size where it is its indexer's
     std::vector<size_t> kv_slot_;     // the shared KV slot of each of the graph's
     std::vector<size_t> fixed_slot_;  // the shared slot of each conv slot, then each recurrent slot
     size_t conv_states_ = 0;

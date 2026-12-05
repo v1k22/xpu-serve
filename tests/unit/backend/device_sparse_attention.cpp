@@ -11,6 +11,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "device_test_support.h"
@@ -135,6 +136,32 @@ HostTensor concat_rows(const HostTensor& a, const HostTensor& b) {
     return out;
 }
 
+// Rows [first, first + count) of every tensor of `in`.
+TensorMap rows_of(const TensorMap& in, int64_t first, int64_t count) {
+    TensorMap out;
+    for (const auto& [name, t] : in) {
+        Dims shape = t.shape();
+        const int64_t row = t.numel() / shape[0];
+        shape[0] = count;
+        HostTensor r(DType::F32, shape);
+        std::memcpy(r.data<float>(), t.data<float>() + first * row, static_cast<size_t>(count * row) * sizeof(float));
+        out[name] = std::move(r);
+    }
+    return out;
+}
+
+// The outputs of a fresh GPU session run through `steps` (rows [first, first + count) of a tensor map each).
+std::vector<HostTensor> fresh_run(const std::vector<std::tuple<const TensorMap*, int64_t, int64_t>>& steps) {
+    const auto session = dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, dev::options(4096));
+    std::vector<HostTensor> outs;
+    for (const auto& [in, first, count] : steps) {
+        TensorMap out;
+        session->run(rows_of(*in, first, count), out);
+        outs.push_back(out.at("out"));
+    }
+    return outs;
+}
+
 // One sequence through kSteps on the GPU and on cpu-ref (over the values the GPU's cache keeps).
 void one_sequence(quant::KvFormats kv, uint32_t seed) {
     SessionOptions o = dev::options(4096);
@@ -179,6 +206,45 @@ TEST_SUITE("device sparse attention" * doctest::skip(!dev::enabled())) {
             CHECK_THROWS_WITH_AS(dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, dev::options()),
                                  doctest::Contains("an f16 or i8 KV cache"), Error);
         }
+    }
+    TEST_CASE("group keys kept from step to step: a cut sequence and a copied prefix equal fresh runs") {
+        // The GPU keeps each complete group's indexer key in the slot and makes only the new ones a step; rows cut
+        // back and written again (inside a group), or a prefix copied over a longer sequence, must make theirs again.
+        if (!dev::is_f16()) return;
+        SessionOptions o = dev::options(4096);
+        o.sequences = 2;
+        const auto kept = dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, o);
+        TensorMap unused;
+        Inputs ia(11, 4096), ib(12, 4096), ic(13, 4096);  // different indexer keys at the same positions
+        const TensorMap a = ia.step(0, 3000, {}, &unused), b = ib.step(0, 3000, {}, &unused);
+        const TensorMap c = ic.step(0, 3000, {}, &unused);
+        const auto run = [&](const TensorMap& in, int64_t first, int64_t count) {
+            TensorMap out;
+            kept->run(rows_of(in, first, count), out);
+            return out.at("out");
+        };
+        kept->use(0);
+        for (const auto& [first, count] : std::vector<std::pair<int64_t, int64_t>>{
+                 {0, 1024}, {1024, 1024}, {2048, 552}, {2600, 1}, {2601, 2}}) {
+            run(a, first, count);
+        }
+        kept->truncate(2590);  // inside group 647: its key and the next two are made again from b's rows
+        const HostTensor refill = run(b, 2590, 10), next = run(b, 2600, 1);
+        const std::vector<HostTensor> want =
+            fresh_run({{&a, 0, 1024}, {&a, 1024, 1024}, {&a, 2048, 542}, {&b, 2590, 10}, {&b, 2600, 1}});
+        CHECK(rows_equal(refill, 0, want[3]));
+        CHECK(rows_equal(next, 0, want[4]));
+
+        kept->use(1);  // a longer sequence of c's rows, then sequence 0's first 2,400 copied over it
+        const std::vector<std::pair<int64_t, int64_t>> longer{{0, 1024}, {1024, 1024}, {2048, 952}};
+        for (const auto& [first, count] : longer) {
+            run(c, first, count);
+        }
+        kept->copy_prefix(0, 0, 2400);
+        const HostTensor after = run(c, 2400, 10);
+        const std::vector<HostTensor> want_copy =
+            fresh_run({{&a, 0, 1024}, {&a, 1024, 1024}, {&a, 2048, 352}, {&c, 2400, 10}});
+        CHECK(rows_equal(after, 0, want_copy[3]));
     }
     TEST_CASE("two sequences stepped together equal each stepped alone") {
         if (!dev::is_f16()) return;

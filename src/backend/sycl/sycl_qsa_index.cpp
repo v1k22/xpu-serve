@@ -6,17 +6,18 @@ namespace xs::sycl_be {
 
 template <typename T>
 void qsa_group_keys(sycl::queue& q, const T* ik, const T* iv, const float* key_norm, const float* inv_freq,
-                    sycl::half* kg, int64_t groups, int64_t half, int64_t group, int64_t rotary_dim, float eps) {
-    if (groups == 0) return;
+                    sycl::half* kg, int64_t first, int64_t groups, int64_t half, int64_t group, int64_t rotary_dim,
+                    float eps) {
+    if (groups <= first) return;
     const int64_t dim = 2 * half, pairs = rotary_dim / 2;
     XS_CHECK(dim % 16 == 0 && dim <= 1024 && rotary_dim <= dim && rotary_dim % 2 == 0, "qsa_group_keys: a key of ", dim,
              " values with ", rotary_dim, " rotary dims");
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> row(sycl::range<1>(static_cast<size_t>(dim)), h);
-        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(groups * dim)),
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>((groups - first) * dim)),
                                          sycl::range<1>(static_cast<size_t>(dim))),
                        [=](sycl::nd_item<1> it) {
-                           const int64_t g = static_cast<int64_t>(it.get_group(0));
+                           const int64_t g = first + static_cast<int64_t>(it.get_group(0));
                            const int64_t c = static_cast<int64_t>(it.get_local_id(0));
                            const T* src = c < half ? ik : iv;
                            const int64_t col = c < half ? c : c - half;
@@ -42,9 +43,9 @@ void qsa_group_keys(sycl::queue& q, const T* ik, const T* iv, const float* key_n
 }
 
 template void qsa_group_keys<sycl::half>(sycl::queue&, const sycl::half*, const sycl::half*, const float*, const float*,
-                                         sycl::half*, int64_t, int64_t, int64_t, int64_t, float);
+                                         sycl::half*, int64_t, int64_t, int64_t, int64_t, int64_t, float);
 template void qsa_group_keys<float>(sycl::queue&, const float*, const float*, const float*, const float*, sycl::half*,
-                                    int64_t, int64_t, int64_t, int64_t, float);
+                                    int64_t, int64_t, int64_t, int64_t, int64_t, float);
 
 void qsa_positions(sycl::queue& q, int32_t* pos, int64_t tokens, int64_t first) {
     if (tokens == 0) return;

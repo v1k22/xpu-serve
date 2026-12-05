@@ -957,9 +957,9 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
 - **Context**: sparse attention lets a token attend to the 2,048 tokens its indexer picks (512 groups of 4) and its
   own unfinished group. Up to 2,051 tokens that is every earlier token, so `--ctx 2051` or less builds plain causal
   attention (exact, and the fastest decode); a longer `--ctx` builds the sparse kernels. The model's positions go to
-  1M tokens; one 24 GB card holds 65,536 with an f16 cache and 116,736 with `--kv-dtype i8` beside the q4 pack (23,040
-  and 12,960 bytes a token with the indexer's keys). The sparse kernels read f16 and i8 caches; the TurboQuant
-  formats are refused by name.
+  1M tokens; one 24 GB card holds 63,488 with an f16 cache and 111,616 with `--kv-dtype i8` beside the q4 pack (23,680
+  and 13,600 bytes a token with the indexer's keys and group keys). The sparse kernels read f16 and i8 caches; the
+  TurboQuant formats are refused by name.
 - **Thinking**: `reasoning_effort` `xhigh`, `high` (the default), `low` or `off`, at the top level of the request or
   in `chat_template_kwargs`; `enable_thinking: false` is `off`; any other effort is refused by name, as the
   reference's tokenizer refuses it. History keeps its reasoning (`preserve_thinking`, default true).
@@ -995,9 +995,9 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
 | `--kv-dtype` | `--ctx` | Prompt | Prefill | Decode after it | Needles found |
 |---|---|---|---|---|---|
 | f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 2,240 / 2,390 tok/s | 66 tok/s | |
-| f16 (auto) | 16,384 | 16,000 | 2,280 tok/s | 66 tok/s | |
-| f16 (auto) | 65,536 | 64,000 | 2,230 tok/s | 58 tok/s | 3 of 3 (64,512-token prompt) |
-| i8 | 116,736 | 115,000 | 2,115 tok/s | 51 tok/s | 3 of 3 (116,291-token prompt) |
+| f16 (auto) | 16,384 | 16,000 | 2,280 tok/s | 65 tok/s | |
+| f16 (auto) | 63,488 | 62,000 | 2,235 tok/s | 65 tok/s | 3 of 3 (62,434-token prompt) |
+| i8 | 111,616 | 110,000 | 2,125 tok/s | 62 tok/s | 2 of 3 (111,116-token prompt) |
 
 | q8 on two B60s, f16 (auto) | 32,768 | 32,000 | 1,975 tok/s | 42 tok/s | |
 | q8 on two B60s, i8 | 131,072 | 130,000 | 1,174 tok/s | 33 tok/s | |
@@ -1005,14 +1005,18 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
 
 - **Best accuracy: the q8 pack on two B60s with an f16 cache, 262,144 tokens tested** (KL from fp32 0.018 at
   4,096-token windows, the same top token 94.4 %; each card holds 16.8 GiB of weights and 11,520 bytes a token).
-- **On one B60: an f16 cache up to 65,536 tokens, or (the best balance) an i8 cache up to 116,736**: at 4,096-token
+- **On one B60: an f16 cache up to 63,488 tokens, or (the best balance) an i8 cache up to 111,616**: at 4,096-token
   windows (sparse attention past 2,051) the i8 cache moves the pack's KL from fp32 from 0.0816 to 0.0824 and the same
   top token from 87.1 to 87.5 % (wikitext-2, 2 windows, 4,094 positions; perplexity 7.25 and 7.27, fp32 7.20).
 - A needle is one line of thousands like `Note 17: entry 19 links to entry 37.`, asked for by number at the start, the
-  middle and the end of the prompt (thinking off); every answer was the line, word for word.
-- Past 2,051 tokens decode holds about 66 tok/s at 16k and drops to 58 at 64k and 51 at 115k: the sparse attention
-  grows with the context (2.0 ms of a 12.9 ms step on the device at 16k, 6.2 of 17.2 at 116k). Prefill holds about
-  2,100 to 2,280 tok/s out to 116k tokens.
+  middle and the end of the prompt (thinking off); every answer was the line, word for word, but the middle one at
+  111k with the i8 cache (another note's line; builds before the group keys were kept answer the same, and with
+  7,150 notes, 116k tokens, all three were right).
+- Past 2,051 tokens decode holds about 65 tok/s to 63k and 62 at 110k: each complete group's indexer key is kept in
+  the indexer's slot and a step makes only its new ones (the sparse attention is 1.6 ms of a 12.5 ms step on the
+  device at 16k, 2.6 of 14.2 at 111k; making every key each step took 2.0 of 12.9 and 6.2 of 17.2 at 116k). Keeping
+  them takes 64 bytes a token in each of the 10 full-attention layers. Prefill holds about 2,100 to 2,280 tok/s out
+  to 111k tokens.
 - The server reserves the KV cache, a prompt step's memory and its scratch (the expert matmuls', the sparse
   attention's) at load; a larger `--ctx` is refused at load with the largest that fits.
 

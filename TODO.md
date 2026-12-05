@@ -448,8 +448,9 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       prompt step 758 to 622 ms on the B60, decode at 16k 46 to 52 tok/s, KL from fp32 unchanged)
 - [x] Qwen4 decode past 2,051 tokens: a SYCL plan per step length, not per cache length, with SparseAttention (a
       new plan was built at every decode step): 56 to 66 tok/s at 16k, 58 at 64k
-- [ ] Qwen4 decode at long contexts: the sparse attention is 6.2 ms of a 17.2 ms device step at 116k (51 tok/s);
-      keep the group keys in a slot instead of recomputing every one each step
+- [x] Qwen4 decode at long contexts: each group's indexer key kept in the indexer's slot from step to step, made
+      again past a cut or a copied prefix (`SharedKv::keyed`): 51 to 62 tok/s at 110k with an i8 cache, 58 to 65 at
+      63k; 640 bytes a token more (one B60: 63,488 tokens with f16, 111,616 with i8)
 - [ ] Qwen4's sparse attention over the TurboQuant caches (refused by name now) and at other shapes than
       Qwen4-35B-A3B's (a tiny checkpoint at those shapes for the GPU parity test)
 - [x] The load-time reservation bills a step's expert-matmul and sparse-attention scratch and the arena's slack
