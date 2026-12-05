@@ -113,6 +113,15 @@ public:
             build_mtp(draft_batch_, options.draft_shortlist, /*every_row=*/true);
         }
         has_mtp_ = true;
+        // A pack converted before the model ran its head (Qwen4's) holds the head as the checkpoint does.
+        const auto quantized = [this](const std::string& name) {
+            const DType t = weights_->get(name).dtype;
+            return t == DType::Q4 || t == DType::Q8 || t == DType::Block;
+        };
+        if (quantized(dec_.lm_head_name()) && !quantized("mtp.layers.0.self_attn.q_proj.weight")) {
+            log::warn("qwen3_5: the MTP head of this pack is not quantized (a pack converted before the head ran): it ",
+                      "takes its checkpoint's size on the device; convert the checkpoint again for a quantized head");
+        }
     }
 
     const ModelInfo& info() const override { return info_; }
