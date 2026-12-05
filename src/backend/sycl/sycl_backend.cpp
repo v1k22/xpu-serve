@@ -497,7 +497,8 @@ public:
           sync_(env_flag("XS_SYCL_SYNC")),
           trace_(env_flag("XS_SYCL_TRACE")) {
         // Plans are cached per T. They depend on L too when anything but a KvCache op makes an L-long value or
-        // anything but Attention reads one; otherwise L only reaches Attention (and outputs), resolved per run.
+        // anything but Attention or SparseAttention reads one; otherwise L only reaches those (and outputs), resolved
+        // per run (a plan per L would be built again at every decode step).
         const auto has_l = [](const Dims& d) { return std::find(d.begin(), d.end(), kL) != d.end(); };
         for (const Node& n : graph_.nodes()) {
             reads_kv_ |= n.kind == OpKind::KvRead;
@@ -505,7 +506,7 @@ public:
                 for (const auto& t : n.outputs)
                     l_dependent_ |= has_l(t.shape);
             }
-            if (n.kind != OpKind::Attention) {
+            if (n.kind != OpKind::Attention && n.kind != OpKind::SparseAttention) {
                 for (const Value& in : n.inputs)
                     l_dependent_ |= has_l(graph_.type(in).shape);
             }

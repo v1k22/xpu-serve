@@ -995,11 +995,9 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
 | `--kv-dtype` | `--ctx` | Prompt | Prefill | Decode after it | Needles found |
 |---|---|---|---|---|---|
 | f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 2,240 / 2,390 tok/s | 66 tok/s | |
-| f16 (auto) | 16,384 | 16,000 | 2,260 tok/s | 56 tok/s | |
-| f16 (auto) | 53,248 | 52,000 | 2,225 tok/s | 50 tok/s | |
-| f16 (auto) | 65,536 | 64,000 | 2,215 tok/s | 49 tok/s | 3 of 3 (64,512-token prompt) |
-| i8 | 98,304 | 97,000 | 2,134 tok/s | 46 tok/s | |
-| i8 | 116,736 | 116,291 | 2,090 tok/s | | 3 of 3 |
+| f16 (auto) | 16,384 | 16,000 | 2,280 tok/s | 66 tok/s | |
+| f16 (auto) | 65,536 | 64,000 | 2,230 tok/s | 58 tok/s | 3 of 3 (64,512-token prompt) |
+| i8 | 116,736 | 115,000 | 2,115 tok/s | 51 tok/s | 3 of 3 (116,291-token prompt) |
 
 | q8 on two B60s, f16 (auto) | 32,768 | 32,000 | 1,975 tok/s | 42 tok/s | |
 | q8 on two B60s, i8 | 131,072 | 130,000 | 1,174 tok/s | 33 tok/s | |
@@ -1012,9 +1010,9 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
   top token from 87.1 to 87.5 % (wikitext-2, 2 windows, 4,094 positions; perplexity 7.25 and 7.27, fp32 7.20).
 - A needle is one line of thousands like `Note 17: entry 19 links to entry 37.`, asked for by number at the start, the
   middle and the end of the prompt (thinking off); every answer was the line, word for word.
-- Past 2,051 tokens decode drops from about 66 to 56 tok/s at 16k and 46 at 97k: the sparse attention recomputes
-  every group key each step (2.0 ms of a 12.9 ms step on the device at 16k). Prefill holds about 2,100 to 2,260 tok/s
-  out to 116k tokens.
+- Past 2,051 tokens decode holds about 66 tok/s at 16k and drops to 58 at 64k and 51 at 115k: the sparse attention
+  grows with the context (2.0 ms of a 12.9 ms step on the device at 16k, 6.2 of 17.2 at 116k). Prefill holds about
+  2,100 to 2,280 tok/s out to 116k tokens.
 - The server reserves the KV cache, a prompt step's memory and its scratch (the expert matmuls', the sparse
   attention's) at load; a larger `--ctx` is refused at load with the largest that fits.
 
@@ -1800,7 +1798,7 @@ runs; KL: `xpu-serve perplexity --kl-base` over wikitext-2, 8 windows of 512 tok
 | Q8_0 (cpu-ref) | 37 GB, not one card | Q8_0 21.8 GB | 7.03 | 0.022 | 93.8 % | | |
 | Q8_0 on two B60s (`--devices GPU.0,GPU.1`), 4,096-token windows | 37 GB | Q8_0 21.8 GB | 7.16 (fp32: 7.20) | 0.017 | 94.4 % | 39 tok/s at 30k | 1,013 tok/s at 30k |
 | UD-IQ4_XS, `--ctx 32768` (sparse attention) | 18.9 GB (2.9 GiB left) | IQ4_NL 11.5 GB | | | | 39 tok/s at 30k | 1,491 tok/s at 30k |
-| our q4 pack (GPTQ) | 21.1 GB | q8 21.8 GB | 6.93 | 0.097 | 86.9 % | 64 tok/s | 950 tok/s |
+| our q4 pack (GPTQ) | 21.1 GB | q8 21.8 GB | 6.96 | 0.096 | 86.4 % | 66 tok/s | 2,240 tok/s |
 
 Every tensor the import makes from the Q8_0 file is the release's within Q8_0's rounding (relative RMS error 0.0066
 on average, 0.011 at worst), its BF16 tensors exactly; UD-IQ4_XS's IQ4_XS expert banks are within 0.086, its IQ4_NL
