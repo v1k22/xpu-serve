@@ -86,6 +86,10 @@ template <typename I>
 void expert_matmul_bank(sycl::queue& q, Scratch& scratch, const float* x, bool per_slot, const QuantWeight& w,
                         const I* idx, float* out, int64_t tokens, int64_t slots, int64_t experts, int64_t n,
                         int64_t k, const QuantMatmulPlan& plan);
+// The bytes of scratch expert_matmul_bank takes for `pairs` (token, slot) pairs along that path (x 16-byte aligned, as
+// the arena's values are), so a session can bill them before a step runs.
+size_t expert_matmul_bank_scratch(const QuantWeight& w, int64_t pairs, int64_t experts, int64_t n, int64_t k,
+                                  const QuantMatmulPlan& plan);
 // The grouped GEMM over a float bank w [E, N, K] (expert_matmul's contract) whose type is the GEMM's (f16, or f32 in
 // f32 precision): its rows are read where they are.
 template <typename W, typename I>

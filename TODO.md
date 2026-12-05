@@ -161,8 +161,9 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       end, restored when the next prompt shares the tokens up to it (decision 0029)
 - [x] A prefix and its snapshot copied from another sequence (decision 0029)
 - [ ] Paged KV blocks shared between sequences (DESIGN.md 9.4): deferred while memory is not the limit (decision 0029)
-- [x] Memory bill at load; refuse by name when it does not fit (the weights, the KV cache, the largest step; scratch
-      that grows with a kernel's needs is not billed)
+- [x] Memory bill at load; refuse by name when it does not fit (the weights, the KV cache, the largest step and its
+      scratch for the expert matmuls and sparse attention; other scratch that grows with a kernel's needs is not
+      billed)
 - [x] Sampling: temperature, top-k, top-p, min-p, penalties, seed; device-side argmax / top-k
 - [x] OpenAI API: `/v1/chat/completions` (stream + non-stream, tools, reasoning), `/v1/completions`, `/v1/models`,
       `/health`
@@ -247,8 +248,12 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       30 ms of a 512-token Qwen3.8 prefill on the B60 (the f32 traffic of SwiGLU's Mul, the adds, conv and slices)
 - [x] MoE expert matmuls over q8 / q4 banks: one GEMV per (token, expert) up to 64 pairs (decode, verify), pairs grouped by
       expert up to 256, grouped oneMKL GEMMs on dequantized banks beyond (prefill)
-- [ ] MoE prefill without the f16 copy of each expert bank (a GEMM that dequantizes in registers); the expert union
-      at verify width k+1
+- [x] MoE prefill without the f16 copy of each expert bank: past 64 pairs a pack's q8 / q4 bank on the matrix
+      engines, codes read in place (`sycl_expert_gemm.cpp`; Qwen4-35B-A3B q4 on the B60: 242 to 86 ms of a
+      1,024-token step); a router's top-k a sub-group a row (15.4 to 3.8 us)
+- [ ] MoE: the expert union at verify width k+1; the decode expert GEMVs to their floor (Qwen4-35B-A3B gate_up 31
+      us a layer against about 23, down 20 against 11.5); the router's softmax, top-k and renormalization as one
+      launch (about 0.2 ms of a decode step; a graph op or a backend pattern, ask first)
 - [ ] Paged decode attention: head dims 256 / 512, GQA, sliding window, chain and **tree** masks
 - [x] Prefill: oneMKL GEMM (f16 x f16 -> f32); prefill attention through two batched GEMMs per query chunk
 - [ ] Prefill attention on XMX without the score matrix (flash attention, e.g. SYCL*TLA)
@@ -441,13 +446,12 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       language model's checkpoint is converted by itself
 - [x] Qwen4's gated residual fused: GatedStreamRead, GatedStreamWrite, RmsNorm with a weight a stream (a 1,024-token
       prompt step 758 to 622 ms on the B60, decode at 16k 46 to 52 tok/s, KL from fp32 unchanged)
-- [ ] Qwen4 decode past 2,051 tokens: 46 tok/s against 64 with plain attention; the sparse attention is 2.0 ms of a
-      13.9 ms device step at 16k (keep the group keys in a slot instead of recomputing every one each step) and the
-      step waits about 8 ms on the host
+- [ ] Qwen4 decode past 2,051 tokens: 56 tok/s at 16k against 66 with plain attention; the sparse attention is 2.0
+      ms of a 12.9 ms device step at 16k (keep the group keys in a slot instead of recomputing every one each step)
 - [ ] Qwen4's sparse attention over the TurboQuant caches (refused by name now) and at other shapes than
       Qwen4-35B-A3B's (a tiny checkpoint at those shapes for the GPU parity test)
-- [ ] The load-time reservation leaves out ExpertMatMul's scratch at a prompt step (400 MiB at 1,024 tokens on
-      Qwen4-35B-A3B): a `--ctx` that loads can fail at its first prompt step; bill it with the step's memory
+- [x] The load-time reservation bills a step's expert-matmul and sparse-attention scratch and the arena's slack
+      (Qwen4-35B-A3B q4 on one B60: 65,536 tokens with an f16 cache, 116,736 with i8; it was 49,152 and 90,112)
 - [x] Qwen4: its GGUF files (`qwen4exp`, `unsloth/Qwen4-35B-A3B-GGUF`, `convert/gguf/qwen4.cpp`): the release's
       layout, the n-gram table one shard in its format from the quant's second part or a table file (`--ple`), the
       hash constants as the release's buffers, merged rows cut back, the indexer's projection apart (the model reads

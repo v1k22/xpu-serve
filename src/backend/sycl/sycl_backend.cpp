@@ -951,6 +951,7 @@ public:
     struct Need {
         std::map<size_t, std::pair<int64_t, bool>> slots;  // shared slot -> (bytes, grows with the context)
         size_t arena = 0;
+        size_t scratch = 0;  // the most one launch of the step takes of the session's scratch (scratch_need)
     };
     Need need(int64_t step, int64_t context) {
         Need n;
@@ -962,8 +963,33 @@ public:
                 n.slots[slot] = {kv_capacity(kv, step, context) * per_token, !keeps_window(kv)};
             }
         }
-        n.arena = plan_for(Step{std::min(step, context), context}).arena_bytes;
+        const int64_t tokens = std::min(step, context);
+        const Plan& plan = plan_for(Step{tokens, context});
+        n.arena = plan.arena_bytes;
+        n.scratch = scratch_need(plan, tokens, context);
         return n;
+    }
+    // The most one launch of a step of `tokens` over `context` keys takes of the session's scratch, for the ops that
+    // take much of it: an expert bank's grouping and gathered rows, sparse attention's group keys and choices.
+    size_t scratch_need(const Plan& p, int64_t tokens, int64_t context) const {
+        const auto shape = [&](const Value& v) -> const Dims& {
+            return p.shapes[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
+        };
+        size_t most = 0;
+        for (size_t i = 0; i < graph_.nodes().size(); ++i) {
+            const Node& n = graph_.nodes()[i];
+            if (p.alias[i] != 0) continue;
+            if (n.kind == OpKind::ExpertMatMul && device_quantized(dt(n.inputs[1]))) {
+                const Dims& ws = shape(n.inputs[1]);
+                const Dims& is = shape(n.inputs[2]);
+                most = std::max(most, sycl_be::expert_matmul_bank_scratch(
+                                          leaf_quant_[static_cast<size_t>(n.inputs[1].node)], is[0] * is[1], ws[0],
+                                          ws[1], ws[2], quant_));
+            } else if (n.kind == OpKind::SparseAttention) {
+                most = std::max(most, sparse_attention_scratch(i, tokens, context).total());
+            }
+        }
+        return most;
     }
     // The KV slots this program writes at the capacity need() bills (no slot holds anything yet).
     void reserve_kv(int64_t step) {
@@ -3973,11 +3999,29 @@ private:
         }
     }
 
+    // What SparseAttention node i takes of the session's scratch for `tokens` queries over `keys` keys.
+    struct QsaScratch {
+        size_t group_keys = 0, positions = 0, choices = 0, kernel = 0;
+        size_t total() const { return group_keys + positions + choices + kernel; }
+    };
+    QsaScratch sparse_attention_scratch(size_t i, int64_t tokens, int64_t keys) const {
+        const Node& n = graph_.nodes()[i];
+        const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
+        const int64_t index_slot = std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[4]).attrs).slot;
+        const int64_t groups = keys / a.group, half_dim = kv_buffers(index_slot).row;  // one head, half of a key
+        QsaScratch b;
+        b.group_keys = align_up(static_cast<size_t>(groups * 2 * half_dim) * sizeof(half));
+        b.positions = align_up(static_cast<size_t>(tokens) * sizeof(int32_t));
+        b.choices = align_up(static_cast<size_t>(tokens * sycl_be::QsaDims::kBudgetGroups) * sizeof(int32_t));
+        b.kernel =
+            std::max(sycl_be::qsa_select_scratch_bytes(tokens, groups), sycl_be::qsa_attention_scratch_bytes(tokens));
+        return b;
+    }
+
     // SparseAttention node i over its sequence's caches: every complete group's indexer key, the queries' choice of
     // groups, attention over them (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's.
     void sparse_attention(size_t i, const float* qp, const float* iq, const float* key_norm, const float* inv_freq,
                           int64_t tokens, const Step& step, float* out) {
-        using D = sycl_be::QsaDims;
         const Node& n = graph_.nodes()[i];
         const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
         const auto slot = [&](size_t k) { return std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[k]).attrs).slot; };
@@ -3987,16 +4031,13 @@ private:
         XS_CHECK(kv_base(n.inputs[1]) == 0 && kv_base(n.inputs[4]) == 0 && tokens <= keys, where(i),
                  ": sparse attention reads a whole cache");
         const int64_t groups = keys / a.group, half_dim = index.row;  // a slot of one head, half of a key a row
-        const size_t kg_bytes = align_up(static_cast<size_t>(groups * 2 * half_dim) * sizeof(half));
-        const size_t pos_bytes = align_up(static_cast<size_t>(tokens) * sizeof(int32_t));
-        const size_t sel_bytes = align_up(static_cast<size_t>(tokens * D::kBudgetGroups) * sizeof(int32_t));
-        const size_t kernel_bytes =
-            std::max(sycl_be::qsa_select_scratch_bytes(tokens, groups), sycl_be::qsa_attention_scratch_bytes(tokens));
+        const QsaScratch b = sparse_attention_scratch(i, tokens, keys);
+        const size_t kg_bytes = b.group_keys, pos_bytes = b.positions, sel_bytes = b.choices;
         if (log::level() <= log::Level::Debug) {
             log::debug("sycl: sparse attention T=", tokens, " L=", keys, ": scratch ", kg_bytes, " + ", pos_bytes,
-                       " + ", sel_bytes, " + ", kernel_bytes, " bytes");
+                       " + ", sel_bytes, " + ", b.kernel, " bytes");
         }
-        char* base = static_cast<char*>(get(kg_bytes + pos_bytes + sel_bytes + kernel_bytes));
+        char* base = static_cast<char*>(get(b.total()));
         auto* kg = reinterpret_cast<half*>(base);
         auto* pos = reinterpret_cast<int32_t*>(base + kg_bytes);
         auto* sel = reinterpret_cast<int32_t*>(base + kg_bytes + pos_bytes);
@@ -4399,8 +4440,12 @@ public:
         const auto sequences = static_cast<int64_t>(shared_->stored.size());
         struct Bill {
             // A sequence's KV slots that grow with the context, and the others; a step; the sequences.
-            int64_t growing = 0, fixed = 0, arena = 0, sequences = 1;
-            int64_t total() const { return sequences * (growing + fixed) + arena; }
+            // scratch: SyclShared::get's allocation for the largest request, `request`
+            int64_t growing = 0, fixed = 0, arena = 0, scratch = 0, request = 0, sequences = 1;
+            int64_t total() const {  // the arena as SyclShared::ensure_arena allocates it
+                const auto a = static_cast<size_t>(arena);
+                return sequences * (growing + fixed) + static_cast<int64_t>(a > 0 ? align_up(a + a / 8) : 0) + scratch;
+            }
         };
         const auto bill = [&](int64_t context) {
             std::map<size_t, std::pair<int64_t, bool>> slots;
@@ -4414,8 +4459,11 @@ public:
                     if (!fresh) it->second.first = std::max(it->second.first, need.first);
                 }
                 b.arena = std::max(b.arena, static_cast<int64_t>(n.arena));
+                b.request = std::max(b.request, static_cast<int64_t>(n.scratch));
             }
             for (const auto& [slot, need] : slots) (need.second ? b.growing : b.fixed) += need.first;
+            const auto request = static_cast<size_t>(b.request);
+            b.scratch = b.request > 0 ? static_cast<int64_t>(align_up(request + request / 4)) : 0;
             return b;
         };
         const int64_t context = shared_->max_context;
@@ -4441,7 +4489,7 @@ public:
                  " GiB in use (weights, media encoders), the KV cache ", gib(sequences * (b.growing + b.fixed)),
                  " GiB (",
                  b.growing / context, " bytes a token), a step of ", std::min(largest, context), " tokens over it ",
-                 gib(b.arena), " GiB", why, "; at most ", lo * 1024,
+                 gib(b.arena + b.scratch), " GiB", why, "; at most ", lo * 1024,
                  " tokens fit (or fewer bytes a token, --kv-dtype i8 or turbo4, or a smaller step, --prefill-chunk)");
         };
         if (held + b.total() > total) refuse("");
@@ -4454,13 +4502,14 @@ public:
             }
             shared_->use(0);
             shared_->ensure_arena(static_cast<size_t>(b.arena));
+            if (b.request > 0) shared_->get(static_cast<size_t>(b.request));
         } catch (const Error& e) {
             refuse(str_cat(" (", e.what(), ")"));
         }
         log::info("sycl: reserved the KV cache of ", context, " tokens", sequences > 1 ? str_cat(" for each of ",
                   sequences, " sequences") : "", " (", gib(sequences * (b.growing + b.fixed)),
-                  " GiB) and a step's ", gib(b.arena), " GiB; ", gib(total - static_cast<int64_t>(t.bytes.load())),
-                  " GiB of ", device, " left");
+                  " GiB) and a step's ", gib(b.arena + b.scratch), " GiB; ",
+                  gib(total - static_cast<int64_t>(t.bytes.load())), " GiB of ", device, " left");
     }
 
     void run(size_t program, const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) override {

@@ -957,7 +957,7 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
 - **Context**: sparse attention lets a token attend to the 2,048 tokens its indexer picks (512 groups of 4) and its
   own unfinished group. Up to 2,051 tokens that is every earlier token, so `--ctx 2051` or less builds plain causal
   attention (exact, and the fastest decode); a longer `--ctx` builds the sparse kernels. The model's positions go to
-  1M tokens; one 24 GB card holds 49,152 with an f16 cache and 90,112 with `--kv-dtype i8` beside the q4 pack (23,040
+  1M tokens; one 24 GB card holds 65,536 with an f16 cache and 116,736 with `--kv-dtype i8` beside the q4 pack (23,040
   and 12,960 bytes a token with the indexer's keys). The sparse kernels read f16 and i8 caches; the TurboQuant
   formats are refused by name.
 - **Thinking**: `reasoning_effort` `xhigh`, `high` (the default), `low` or `off`, at the top level of the request or
@@ -974,10 +974,10 @@ test split, 8 windows of 512 tokens (2,040 positions):
 
 | Pack | Device weights | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token | Decode | Prefill (512 / 1,900 tokens) |
 |---|---|---|---|---|---|---|
-| q8, two cards (`--devices`) | 33.6 GiB | 6.93 | 0.023 | 93.1 % | 48 tok/s | |
-| q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.089 | 86.7 % | 62 tok/s | 965 / 1,360 tok/s |
-| q4 (GPTQ, the default) | 21.1 GB | 6.92 | 0.097 | 86.6 % | 64 tok/s | 950 / 1,510 tok/s |
-| q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % | 64 tok/s | |
+| q8, two cards (`--devices`) | 33.6 GiB | 6.95 | 0.025 | 93.6 % | 49 tok/s | |
+| q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.087 | 86.7 % | 64 tok/s | 2,220 / 2,400 tok/s |
+| q4 (GPTQ, the default) | 21.1 GB | 6.96 | 0.096 | 86.4 % | 66 tok/s | 2,240 / 2,390 tok/s |
+| q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % | 67 tok/s | - / 2,240 tok/s |
 
 - The model is more sensitive to rounding than its predecessors: q8 moves it 40 times as far as Qwen3-8B (KL 0.024
   against 0.0006), and transformers with the same rounding applied to its weights moves as far, so it is the model,
@@ -985,35 +985,38 @@ test split, 8 windows of 512 tokens (2,040 positions):
   pack).
 - `--method awq-gptq` is the closest q4 pack for 2 % of decode speed; GPTQ took 17 minutes on the B60, AWQ-GPTQ 18.
 - 1.5 GiB of the card is left at `--ctx 2048` with the q4 pack.
+- Decode moves by a few tok/s from run to run on the B60 (63 to 68 tok/s for the GPTQ pack); a 64-token prompt
+  prefills at 1,040 tok/s. The expert matmuls of a prompt read the pack's q4 codes in place on the matrix engines
+  (`sycl_expert_gemm.cpp`): 86 of 448 ms of a 1,024-token step, where dequantizing every expert to f16 for oneMKL
+  took 242 of 622.
 
 Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in steps of 1,024 tokens):
 
 | `--kv-dtype` | `--ctx` | Prompt | Prefill | Decode after it | Needles found |
 |---|---|---|---|---|---|
-| f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 950 / 1,510 tok/s | 64 tok/s | |
-| f16 (auto) | 16,384 | 16,000 | 1,445 tok/s | 52 tok/s | |
-| f16 (auto) | 8,192 | 8,000 | 1,030 tok/s | 46 tok/s | |
-| f16 (auto) | 32,768 | 32,000 | 1,260 tok/s | 48 tok/s | |
-| f16 (auto) | 49,152 | 49,000 | 1,283 tok/s | 45 tok/s | 3 of 3 (49,092-token prompt) |
-| i8 | 90,112 | 90,000 | 1,306 tok/s | 43 tok/s | 3 of 3 (88,692-token prompt) |
+| f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 2,240 / 2,390 tok/s | 66 tok/s | |
+| f16 (auto) | 16,384 | 16,000 | 2,260 tok/s | 56 tok/s | |
+| f16 (auto) | 53,248 | 52,000 | 2,225 tok/s | 50 tok/s | |
+| f16 (auto) | 65,536 | 64,000 | 2,215 tok/s | 49 tok/s | 3 of 3 (64,512-token prompt) |
+| i8 | 98,304 | 97,000 | 2,134 tok/s | 46 tok/s | |
+| i8 | 116,736 | 116,291 | 2,090 tok/s | | 3 of 3 |
 
-| q8 on two B60s, f16 (auto) | 32,768 | 32,000 | 1,175 tok/s | 39 tok/s | |
+| q8 on two B60s, f16 (auto) | 32,768 | 32,000 | 1,975 tok/s | 42 tok/s | |
 | q8 on two B60s, i8 | 131,072 | 130,000 | 1,174 tok/s | 33 tok/s | |
 | q8 on two B60s, f16 (auto) | 262,144 | 260,492 | 1,040 tok/s | | 3 of 3 (2.6 GiB left on each card) |
 
 - **Best accuracy: the q8 pack on two B60s with an f16 cache, 262,144 tokens tested** (KL from fp32 0.018 at
   4,096-token windows, the same top token 94.4 %; each card holds 16.8 GiB of weights and 11,520 bytes a token).
-- **On one B60: an f16 cache up to 49,152 tokens, or (the best balance) an i8 cache up to 90,112**: at 4,096-token
+- **On one B60: an f16 cache up to 65,536 tokens, or (the best balance) an i8 cache up to 116,736**: at 4,096-token
   windows (sparse attention past 2,051) the i8 cache moves the pack's KL from fp32 from 0.0816 to 0.0824 and the same
   top token from 87.1 to 87.5 % (wikitext-2, 2 windows, 4,094 positions; perplexity 7.25 and 7.27, fp32 7.20).
 - A needle is one line of thousands like `Note 17: entry 19 links to entry 37.`, asked for by number at the start, the
   middle and the end of the prompt (thinking off); every answer was the line, word for word.
-- Past 2,051 tokens decode drops from 64 to about 45 tok/s: the sparse attention takes 2.0 ms of a 13.8 ms step on
-  the device at 16k (every group key is recomputed each step) and the step waits on the host for about 8 ms more
-  (the decode numbers above were taken with the host busy with other work; they move by a few tok/s with its load).
-  Prefill is the mixture of experts' (262 of 758 ms of a 1,024-token step).
-- A larger `--ctx` loads but fails at the first prompt step: the mixture of experts' scratch at a 1,024-token prompt
-  step (400 MiB) is not in what the server reserves at load.
+- Past 2,051 tokens decode drops from about 66 to 56 tok/s at 16k and 46 at 97k: the sparse attention recomputes
+  every group key each step (2.0 ms of a 12.9 ms step on the device at 16k). Prefill holds about 2,100 to 2,260 tok/s
+  out to 116k tokens.
+- The server reserves the KV cache, a prompt step's memory and its scratch (the expert matmuls', the sparse
+  attention's) at load; a larger `--ctx` is refused at load with the largest that fits.
 
 Checked against transformers (its `qwen4_moe` on main, fp32): tiny checkpoints (`make_tiny.py --arch qwen4_moe`)
 dense and with a sparse budget of 16 tokens, logits within 3.6e-7 and every greedy token equal, on cpu-ref and the

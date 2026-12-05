@@ -738,6 +738,27 @@ void expert_matmul_bank(sycl::queue& q, Scratch& scratch, const float* x, bool p
     }
 }
 
+size_t expert_matmul_bank_scratch(const QuantWeight& w, int64_t pairs, int64_t experts, int64_t n, int64_t k,
+                                  const QuantMatmulPlan& plan) {
+    const int64_t xmx_units = plan.xmx_block_rows > 0 ? plan.compute_units : 0;
+    if (pairs <= kExpertPairsDirect) return 0;
+    if (w.block != nullptr && xmx_units > 0 && expert_gemm_block_xmx_fits(*w.block, pairs, k)) {
+        return expert_gemm_block_xmx_scratch(pairs, experts, k);
+    }
+    if (xmx_units > 0 && expert_gemm_quant_fits(w, pairs, experts, n, k)) {
+        return expert_gemm_quant_scratch(pairs, experts, k, w.group);
+    }
+    if (pairs < kExpertPairsGemm) return expert_grouping_bytes(pairs, experts);
+    const auto rows = [&](auto value) {  // expert_gemm_t's
+        using CT = decltype(value);
+        const ExpertRows<CT> r{&w, nullptr, n, k};
+        return align_up(expert_grouping_bytes(pairs, experts)) +
+               align_up(static_cast<size_t>(pairs * k) * sizeof(CT)) +
+               align_up(static_cast<size_t>(pairs * n) * sizeof(float)) + r.scratch_bytes(experts);
+    };
+    return plan.f32 ? rows(float{}) : rows(half{});
+}
+
 template <typename W, typename I>
 void expert_matmul_gemm(sycl::queue& q, Scratch& scratch, const float* x, bool per_slot, const W* w, const I* idx,
                         float* out, int64_t tokens, int64_t slots, int64_t experts, int64_t n, int64_t k) {
