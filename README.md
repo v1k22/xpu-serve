@@ -311,7 +311,7 @@ output stays the model's own and sampling keeps its distribution (rejection samp
 
 | `--spec` | Drafter | Where it comes from |
 |---|---|---|
-| `mtp` | the MTP head of a Qwen3.5-family checkpoint | inside the model (and its pack) |
+| `mtp` | the MTP head of a Qwen3.5-family or Qwen4 checkpoint | inside the model (and its pack, its GGUF file) |
 | `mtp` | a Gemma 4 assistant | `--drafter <google/gemma-4-*-it-assistant>` |
 | `dflash` | a DFlash or DFlash 2 block drafter | `--drafter <z-lab/Qwen3.8-27B-DFlash2>`, `--drafter <ornith-ai/Ornith-1.5-35B-A3B-DFlash>` |
 | `dspine` | a DSpine block drafter | `--drafter <tencent/Qwen3.8-27B-DSpine-b16>` |

@@ -462,9 +462,17 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       from fp32, 50 tok/s
 - [ ] Qwen4: the quants past 24 GB (Q8_0's 38 GB trunk) on two cards; `--ple` with the quant's own table part
       absent (a split model opened without its last part, `-hf` fetching the first part alone)
-- [ ] Qwen4: images (Qwen3-VL's tower; image tokens in the n-gram history) and the MTP head (one sparse-attention MoE
-      layer with its own mix; llama.cpp is the only reference; a GGUF import holds it as `mtp.*`, its fc as one
-      `mtp.fc.weight` over [embedding; hidden])
+- [ ] Qwen4: images (Qwen3-VL's tower; image tokens in the n-gram history)
+- [x] Qwen4: its MTP head drafts (`--spec mtp`; `Decoder::mtp_streams`, llama.cpp's `graph_mtp` with #33778's
+      hidden norm over the whole row): the target's last-layer streams as its input, its own sparse attention and
+      final mix, chained drafts from its own streams; from the release, a pack (`convert` quantizes it) or a GGUF
+      import (`mtp.fc` whole). Checked against a reference on transformers' Qwen4 classes (tiny on cpu-ref and the
+      B60; the release on cpu-ref: cosine 1, the drafts equal) and llama.cpp's acceptance (within a point at k = 1 to
+      4). q4 pack on one B60: 68 → 92 tok/s at k = 2 (97 with `--spec-adaptive`), 53 → 74 at 16k
+- [ ] Qwen4 drafting: a prompt step costs about 15 % more (the head over every pair of the chunk, and the streams,
+      8,192 values a row, through the host); greedy text at f16 departs from plain decoding at this model's near ties
+      because a verify's rows take other matmul paths than a decode step's (`gemv=vector`: 5 of 6 replies equal
+      instead of 1)
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)

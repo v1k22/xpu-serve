@@ -927,8 +927,8 @@ and DSpine drafters against their PyTorch code.
 `Qwen/Qwen4-35B-A3B` (`qwen4_moe`, Apache 2.0): Qwen3.6-35B-A3B's decoder with a gated residual of 4 streams in
 place of its norms, an n-gram embedding read from a 160M-row table, and sparse attention in its full-attention
 layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text. A reasoning model: thinking is on (effort high)
-unless a request turns it off. Not yet: images (its Qwen3-VL tower), the MTP head. Its GGUF files:
-[Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
+unless a request turns it off. Its MTP head drafts (`--spec mtp`). Not yet: images (its Qwen3-VL tower). Its GGUF
+files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts take 10 seconds):
@@ -937,10 +937,11 @@ below in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts tak
 xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU
 ```
 
-Optimized (a q4 pack's 21.1 GB of device weights fit one 24 GB card):
+Optimized (a q4 pack's 21.1 GB of device weights fit one 24 GB card; its MTP head drafts, 0.5 GB more):
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4 --quant q4
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --spec mtp --spec-k 2              # the fastest decode
 xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 49152                  # the most accurate cache
 xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 90112 --kv-dtype i8    # the longest context
 ```
@@ -1019,6 +1020,36 @@ Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in step
   to 111k tokens.
 - The server reserves the KV cache, a prompt step's memory and its scratch (the expert matmuls', the sparse
   attention's) at load; a larger `--ctx` is refused at load with the largest that fits.
+
+**Its MTP head** (`--spec mtp`; one sparse-attention MoE layer inside gated residuals of its own, reading the last
+layer's streams, as llama.cpp's `qwen4exp` runs it; docs/decisions/0045). `convert` quantizes it (round to nearest,
+as every drafter): a pack made before keeps it in bf16 (1.7 GB), which does not fit one card beside the q4 trunk, and
+is refused at load with a warning to convert again. Greedy decode over 24 chat prompts (thinking off, up to 256 new
+tokens each, `bench --prompts`) at `--ctx 2048`, and over three prompts of 15.8k tokens of wikitext-2 (a long answer
+asked) at `--ctx 16384`; tok/s, with tokens a verify in parentheses, the second of two runs:
+
+| Arc Pro B60 | spec off | k = 1 | k = 2 | k = 3 | k = 4 | `--spec-adaptive`, k up to 4 |
+|---|---|---|---|---|---|---|
+| q4 pack (GPTQ), `--ctx 2048` | 68.5 | 89.8 (1.81) | **91.6** (2.21) | 89.6 (2.34) | 80.4 (2.38) | **96.8** (2.18) |
+| q4 pack (GPTQ), `--ctx 16384`, 15.8k-token prompts | 53.3 | 71.2 (1.80) | **73.7** (2.20) | 66.8 (2.35) | 61.3 (2.30) | |
+| GGUF UD-IQ4_XS, `--ctx 2048` | 57.2 | 80.0 (1.82) | **82.4** (2.24) | 76.1 (2.37) | 69.3 (2.45) | |
+| GGUF UD-IQ4_XS, `--ctx 16384`, 15.8k-token prompts | 47.4 | 65.6 (1.81) | **69.4** (2.28) | 66.0 (2.44) | 58.2 (2.40) | |
+
+- **Acceptance is llama.cpp's**: of the drafts at k = 1 to 4, 0.824 / 0.623 / 0.460 / 0.364 with the UD-IQ4_XS file,
+  where llama.cpp's master (`--spec-type draft-mtp`, CPU, the same file and prompts) accepts 0.816 / 0.632 / 0.465 /
+  0.358; the q4 pack 0.814 / 0.609 / 0.451 / 0.349. The first draft is right four times in five, a chained one far
+  less often (the one layer drafts from its own state), so k = 2 is best; `--spec-adaptive` learns the count a
+  request's text deserves.
+- **Served** (`serve`, the six prompts of the 24 first, `/v1/chat/completions`): the q4 pack decodes 65 → 93 tok/s at
+  temperature 0 and 60 → 82 with the model's sampling (temperature 1, top-k 20, top-p 0.95) at k = 2, `--ctx 2048`;
+  56 → 80 and 57 → 76 at `--ctx 16384`; UD-IQ4_XS 54 → 72 and 55 → 62.
+- **Greedy text** with drafting is the model's own on cpu-ref (f32, every row's sums apart: the same text with k = 0,
+  2 and 3). On the GPU at f16 a verify's rows take other matmul paths than a decode step's one row (the
+  matrix-engine GEMVs, x rounded to f16), and this model's synonyms are near ties: with k = 2, 1 of 6 replies equals
+  the plain one word for word (the first change at "splintered" / "broken", "Principle" / "Idea"); with
+  `--backend-opt gemv=vector` (every row on the vector GEMV) 5 of 6 do, at 92 tok/s.
+- Memory: the head and its shortlist take 0.5 GB of the card (q4 pack: 0.9 GiB left at `--ctx 2048`, 0.5 GiB at
+  16,384). A prompt step costs about 15 % more while drafting (the head runs over every pair of the chunk).
 
 Checked against transformers (its `qwen4_moe` on main, fp32): tiny checkpoints (`make_tiny.py --arch qwen4_moe`)
 dense and with a sparse budget of 16 tokens, logits within 3.6e-7 and every greedy token equal, on cpu-ref and the
@@ -1790,7 +1821,8 @@ xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU --ctx 2048
   split file is read whole). `xpu-serve serve <quant>-00001-of-00002.gguf --ple <table> --device GPU --ctx 2048`.
 - Thinking, tools and sampling as in [Qwen4-35B-A3B](#qwen4-35b-a3b): the pack's tokenizer_config.json names
   `Qwen4Tokenizer`, so prompts are the reference's encoding (the file's Jinja template is kept but not used).
-- The MTP block in the file is imported (`mtp.*`) but not run yet; images (the `mmproj-*.gguf` files) are not read.
+- The MTP block in the file drafts (`--spec mtp --spec-k 2`: 57 → 82 tok/s, measured with the q4 pack in
+  [Qwen4-35B-A3B](#qwen4-35b-a3b)); images (the `mmproj-*.gguf` files) are not read.
 
 Measured on one Arc Pro B60 (decode and prefill: `xpu-serve bench --ctx 2048 --prompt-tokens 512`, the last of three
 runs; KL: `xpu-serve perplexity --kl-base` over wikitext-2, 8 windows of 512 tokens, against the release in fp32):
@@ -1819,7 +1851,7 @@ output stays the model's own and sampling keeps its distribution (rejection samp
 
 | `--spec` | Drafter | Where it comes from |
 |---|---|---|
-| `mtp` | the MTP head of a Qwen3.5-family checkpoint | inside the model (and its pack) |
+| `mtp` | the MTP head of a Qwen3.5-family or Qwen4 checkpoint | inside the model (and its pack) |
 | `mtp` | a Gemma 4 assistant | `-hfd google/gemma-4-*-it-assistant` (or `--drafter <dir>`) |
 | `dflash` | a DFlash or DFlash 2 block drafter | `-hfd z-lab/Qwen3.8-27B-DFlash2` (or `--drafter <dir>`) |
 | `dspine` | a DSpine block drafter | `-hfd tencent/Qwen3.8-27B-DSpine-b16` (or `--drafter <dir>`) |
@@ -1840,6 +1872,8 @@ without → with that technique, and the `--spec-k` (drafts per round) that gave
 | Qwen3.5 9B | q4, Arc Pro B60 | 62 → 108, k = 4 | – | – | – |
 | SenseNova-Loop-9B | q4, Arc Pro B60 | 34 → 56, k = 2 | – | – | – |
 | Qwen3.6-35B-A3B | q4, Arc Pro B60 | 62 → 94, k = 3 | – | – | – |
+| Qwen4-35B-A3B | q4, Arc Pro B60 | 68 → 92, k = 2 (97 adaptive; 24 prompts) | – | – | – |
+| Qwen4-35B-A3B | GGUF UD-IQ4_XS, Arc Pro B60 | 57 → 82, k = 2 (24 prompts) | – | – | – |
 | Ornith-1.5-35B-A3B | q4, Arc Pro B60 | 61 → 83, k = 2 | 61 → 89, k = 3 | – | – |
 | Ornith-1.5-35B-A3B | q4, Arc B390 | 36 → 55, k = 2 | 36 → 48, k = 3 | – | – |
 | Ornith-1.5-35B-A3B | GGUF Q4_K_M, Arc Pro B60 | 55 → 71, k = 2 | 55 → 71, k = 3 | – | – |
