@@ -5,9 +5,14 @@
 #include <doctest/doctest.h>
 
 #include <filesystem>
+#include <fstream>
+#include <string>
+#include <tuple>
+#include <vector>
 
 #include "../model/tiny_checkpoints.h"
 #include "hub/fit_devices.h"
+#include "hub/model_source.h"
 #include "io/safetensors.h"
 
 namespace fs = std::filesystem;
@@ -52,5 +57,45 @@ TEST_SUITE("hub fit devices") {
         CHECK(xs::hub::fit_devices(pack, tiny_fit(1000), source).dir == packed.dir);
         xs::hub::ModelSource local{snapshot, "", "", ""};
         CHECK(xs::hub::fit_devices(local, tiny_fit(1000), source).dir == snapshot);
+    }
+}
+
+TEST_SUITE("hub commit packs") {
+    TEST_CASE("a commit that changes only documents is served from the pack the commit before it made") {
+        xs::test::TempDir work("xs_commit_pack");
+        const fs::path repo = work.path / "hub" / "models--org--tiny", cache = work.path / "cache";
+        const auto blob = [&](const std::string& name, const std::string& text) {
+            fs::create_directories(repo / "blobs");
+            std::ofstream(repo / "blobs" / name) << text;
+        };
+        const auto link = [&](const std::string& commit, const std::string& file, const std::string& name) {
+            fs::create_directories(repo / "snapshots" / commit);
+            fs::create_symlink(fs::path("../../blobs") / name, repo / "snapshots" / commit / file);
+        };
+        blob("w1", "weights");
+        blob("c1", "config");
+        blob("c2", "config, another");
+        blob("r1", "readme");
+        blob("r2", "readme, newer");
+        const std::string a = "aaaaaaaaaaaa1111", b = "bbbbbbbbbbbb2222", c = "cccccccccccc3333";
+        for (const auto& [commit, config, readme] : {std::tuple{a, "c1", "r1"}, std::tuple{b, "c1", "r2"},
+                                                    std::tuple{c, "c2", "r2"}}) {
+            link(commit, "model.safetensors", "w1");
+            link(commit, "config.json", config);
+            link(commit, "README.md", readme);
+        }
+        const fs::path made_a = cache / "packs" / "models--org--tiny" / "aaaaaaaaaaaa" / "q4";
+        fs::create_directories(made_a);
+        std::ofstream(made_a / "xpu_pack.json") << "{}";
+
+        const auto pack = [&](const std::string& commit) {
+            const fs::path snapshot = repo / "snapshots" / commit;
+            CHECK(xs::hub::pack_inputs(snapshot) == std::vector<fs::path>{"config.json", "model.safetensors"});
+            return xs::hub::commit_pack(cache, "models--org--tiny", commit, snapshot, "q4",
+                                        xs::hub::pack_inputs(snapshot), "xpu_pack.json");
+        };
+        CHECK(pack(a) == made_a);
+        CHECK(pack(b) == made_a);  // only its README changed
+        CHECK(pack(c) == cache / "packs" / "models--org--tiny" / "cccccccccccc" / "q4");  // its config changed
     }
 }

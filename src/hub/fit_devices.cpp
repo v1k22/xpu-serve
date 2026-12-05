@@ -43,9 +43,14 @@ DeviceFit device_fit(const fs::path& model_dir, const FitOptions& o) {
         const std::vector<std::string> wanted =
             o.devices.empty() && !devices.empty() ? std::vector<std::string>{devices.front().id} : o.devices;
         for (const std::string& id : wanted) {
+            const DeviceInfo* hit = nullptr;
             for (const DeviceInfo& d : devices) {
-                if (d.id == id) fit.memory_bytes += d.memory_bytes;
+                if (d.id == id) hit = &d;
             }
+            for (const DeviceInfo& d : devices) {  // a kind alone ("GPU"): its first device, the one a backend opens
+                if (hit == nullptr && d.id.rfind(id + ".", 0) == 0) hit = &d;
+            }
+            if (hit != nullptr) fit.memory_bytes += hit->memory_bytes;
         }
     }
     if (fit.memory_bytes == 0) return fit;
@@ -77,7 +82,8 @@ ModelSource fit_devices(const ModelSource& model, const FitOptions& o, const Sou
     const DeviceFit fit = device_fit(model.dir, o);
     if (fit.fits()) return model;
     ModelSource out = model;
-    out.dir = source.cache / "packs" / model.folder / model.commit.substr(0, 12) / "q4";
+    out.dir = commit_pack(source.cache, model.folder, model.commit, model.dir, "q4", pack_inputs(model.dir),
+                          kPackManifest);
     const std::string where = o.devices.empty() ? std::string("the device") : device_list(o.devices);
     build_once(
         out.dir, [&] { return fs::exists(out.dir / kPackManifest); },
@@ -100,7 +106,8 @@ ModelSource fit_devices(const ModelSource& model, const FitOptions& o, const Sou
     const DeviceFit packed = device_fit(out.dir, o);
     if (!packed.fits()) {
         log::warn(model.name, "'s q4 pack takes ", gb(packed.weight_bytes), " GB on ", where, " (",
-                  gb(static_cast<int64_t>(packed.memory_bytes)), " GB): more devices (--devices) may be needed");
+                  gb(static_cast<int64_t>(packed.memory_bytes)), " GB), which leaves little of it for the context ",
+                  "(more devices with --devices, or a smaller --ctx)");
     }
     log::info("serving ", model.name, " from its q4 pack ", out.dir.string());
     return out;

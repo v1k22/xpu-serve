@@ -80,5 +80,16 @@ ModelSource resolve_model(const ModelSpec& spec, FileRole role, const SourceOpti
 // again when `current` says it is not.
 void build_once(const std::filesystem::path& dir, const std::function<bool()>& current,
                 const std::function<void(const std::filesystem::path&)>& make);
+// A repository's pack, `cache/packs/<folder>/<commit[:12]>/<leaf>`, or, when that is not made (`made`, a file the
+// finished pack holds, is missing), one another commit's snapshot made from the same files: each of `files` (paths
+// relative to `snapshot`, this commit's) is the same file in the other commit's snapshot beside it, by canonical path
+// and size (the Hugging Face cache keeps one copy of a file a commit did not change). A commit that changes only the
+// repository's README is served from the pack the commit before it made, not made again.
+std::filesystem::path commit_pack(const std::filesystem::path& cache, const std::string& folder,
+                                  const std::string& commit, const std::filesystem::path& snapshot,
+                                  const std::string& leaf, const std::vector<std::filesystem::path>& files,
+                                  const std::string& made);
+// A snapshot's files a pack is made from: every file but its documents (README, LICENSE, *.md, pictures).
+std::vector<std::filesystem::path> pack_inputs(const std::filesystem::path& snapshot);
 
 }  // namespace xs::hub

@@ -204,7 +204,9 @@ smaller and faster; [model_recipes.md](model_recipes.md) has the combination to 
 - **A checkpoint larger than the GPU** (a language model's weights over 90 % of the card's memory, or of the cards'
   with `--devices`): `serve`, `run` and `bench` convert it once to a q4 pack in xpu-serve's cache, as `convert` writes
   it by default (GPTQ, calibrated on the device: about 24 minutes for Qwen4-35B-A3B on an Arc Pro B60), and serve the
-  pack; later starts read the pack at once. `-hf Qwen/Qwen4-35B-A3B` therefore serves on one 24 GB card.
+  pack; later starts read the pack at once, and so does a later commit of the repository that changes only its
+  documents (README, LICENSE: the same weight files in the Hugging Face cache; a GGUF import likewise).
+  `-hf Qwen/Qwen4-35B-A3B` therefore serves on one 24 GB card.
 - **Fast and resumable**: files come in ranges over eight connections, an interrupted download continues where it
   stopped, and every file is checked against its SHA-256 before it is used.
 - **Gated and private repositories** need `HF_TOKEN` (or the token file `hf auth login` writes) from an account that

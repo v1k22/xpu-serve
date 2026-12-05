@@ -292,6 +292,19 @@ fs::path gguf_pack(const SourceFiles& s, const SourceOptions& o) {
     if (!s.commit.empty()) {
         dir = o.cache / "packs" / s.folder / s.commit.substr(0, 12) / leaf;
         stamp = s.pipeline_sources;
+        fs::path snapshot = s.gguf.parent_path();
+        while (snapshot.has_parent_path() && snapshot.filename() != s.commit && snapshot != snapshot.parent_path())
+            snapshot = snapshot.parent_path();
+        if (!pipeline && snapshot.filename() == s.commit) {  // another commit's import of the same files serves
+            std::vector<fs::path> files;
+            for (const fs::path& f : {s.gguf, s.mtp, s.mmproj, s.ple}) {
+                if (f.empty()) continue;
+                const gguf::File file(f);
+                for (const gguf::File::Part& p : file.parts())
+                    files.push_back(p.path.lexically_relative(snapshot));
+            }
+            dir = commit_pack(o.cache, s.folder, s.commit, snapshot, leaf, files, kPackManifest);
+        }
     } else {
         stamp = identity({s.gguf, s.mtp, s.mmproj, s.ple, s.text_encoder}) + (pipeline ? folder_identity(s.base) : "");
         dir = o.cache / "packs" / "local" / sha256_hex(fs::canonical(s.gguf).string()).substr(0, 12) / leaf;
@@ -348,6 +361,51 @@ SourceFiles source_files(const ModelSpec& spec, FileRole role, const SourceOptio
         if (!gguf::has_gguf_magic(f)) fail("'", f.string(), "' is not a GGUF file");
     }
     return spec.hf.empty() ? local_files(spec, role, o) : hub_files(spec, role, o);
+}
+
+fs::path commit_pack(const fs::path& cache, const std::string& folder, const std::string& commit,
+                     const fs::path& snapshot, const std::string& leaf, const std::vector<fs::path>& files,
+                     const std::string& made) {
+    const fs::path ours = cache / "packs" / folder / commit.substr(0, 12) / leaf;
+    if (fs::exists(ours / made) || files.empty()) return ours;
+    const auto same = [&](const fs::path& other) {
+        for (const fs::path& f : files) {
+            std::error_code e1, e2;
+            const fs::path a = fs::canonical(snapshot / f, e1), b = fs::canonical(other / f, e2);
+            if (e1 || e2 || a != b || fs::file_size(a) != fs::file_size(b)) return false;
+        }
+        return true;
+    };
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(cache / "packs" / folder, ec)) {
+        const std::string other = e.path().filename().string();
+        if (other == commit.substr(0, 12) || !fs::exists(e.path() / leaf / made)) continue;
+        for (const auto& snap : fs::directory_iterator(snapshot.parent_path(), ec)) {
+            if (snap.path().filename().string().rfind(other, 0) != 0 || !same(snap.path())) continue;
+            log::info("commit ", commit.substr(0, 12), " has the files of commit ", other, ": its pack ",
+                      (e.path() / leaf).string());
+            return e.path() / leaf;
+        }
+    }
+    return ours;
+}
+
+std::vector<fs::path> pack_inputs(const fs::path& snapshot) {
+    std::vector<fs::path> files;
+    for (const auto& e : fs::recursive_directory_iterator(snapshot)) {
+        if (!fs::is_regular_file(e.path())) continue;  // follows the snapshot's links to the blobs
+        const fs::path rel = e.path().lexically_relative(snapshot);
+        std::string name = rel.filename().string(), ext = rel.extension().string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::tolower(c); });
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+        const bool document = name.rfind("readme", 0) == 0 || name.rfind("license", 0) == 0 ||
+                              name.rfind("notice", 0) == 0 || name == ".gitattributes" || ext == ".md" ||
+                              ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".svg" ||
+                              ext == ".webp";
+        if (!document) files.push_back(rel);
+    }
+    std::sort(files.begin(), files.end());
+    return files;
 }
 
 void build_once(const fs::path& dir, const std::function<bool()>& current,
