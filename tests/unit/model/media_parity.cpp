@@ -1,10 +1,11 @@
-// End-to-end parity of a model that reads audio or images (Qwen3-ASR, Qwen3-Omni's thinker) against Hugging Face
-// reference outputs (tests/parity/model/hf_media_reference.py), for whichever model XS_TEST_MODEL_DIR holds. Per clip:
-// the log-mel features and the audio encoder's rows; per image: the processor's patches and the vision tower's rows
-// (merged and deepstack); then the prompt (the case's messages through the chat template and tokenizer, a media token
-// per encoder row), the last prompt position's logits at the positions the engine gives (Qwen3-Omni's on three axes)
-// and the greedy continuation through the engine. Opt-in: needs XS_TEST_MODEL_DIR and the fixtures
-// (XS_PARITY_FIXTURES, ...: as model_parity.cpp).
+// End-to-end parity of a model that reads audio or images (Qwen3-ASR, Qwen3-Omni's thinker, the Qwen3.5 family and
+// Qwen4 with their vision tower) against Hugging Face reference outputs (tests/parity/model/hf_media_reference.py),
+// for whichever model XS_TEST_MODEL_DIR holds. Per clip: the log-mel features and the audio encoder's rows; per image:
+// the processor's patches and the vision tower's rows (merged and deepstack); then the prompt (the case's messages
+// through the chat template's tokens, a media token per encoder row), the last prompt position's logits at the
+// positions the engine gives (on three axes for a model with Qwen's multimodal RoPE) and the greedy continuation
+// through the engine. Opt-in: needs XS_TEST_MODEL_DIR and the fixtures (XS_PARITY_FIXTURES, ...: as model_parity.cpp;
+// XS_PARITY_MAX_CONTEXT is the model's LoadOptions::max_context).
 
 #include <doctest/doctest.h>
 
@@ -74,7 +75,7 @@ TEST_CASE("media input matches Hugging Face: features, encoder rows, prompt, log
     const size_t greedy_must_match = f32 ? 32 : 8;
 
     const std::filesystem::path dir = *xs::test::model_dir();
-    auto model = xs::load_model(dir);
+    auto model = xs::load_model(dir, {.max_context = parity_options().max_context});
     const auto tokenizer = xs::tok::Tokenizer::load(dir);
     const auto chat = xs::chat::ChatTemplate::load(dir);
     const auto backend = xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"));
@@ -192,8 +193,8 @@ TEST_CASE("media input matches Hugging Face: features, encoder rows, prompt, log
             CHECK(r.cosine >= min_cosine);
             p.media.push_back(std::move(m));
         }
-        const std::string text = chat->render(c["messages"], nullptr, true, nlohmann::json::object());
-        p.prompt = xs::expand_media_placeholders(tokenizer->encode(text), p.media, encoders);
+        const nlohmann::ordered_json messages = c["messages"];
+        p.prompt = xs::expand_media_placeholders(chat->tokens(*tokenizer, messages, nullptr, true), p.media, encoders);
         CHECK(p.prompt == c["input_ids"].get<std::vector<int32_t>>());
 
         // Prompt logits straight from the session: the encoder's rows at the media tokens, at the engine's positions.

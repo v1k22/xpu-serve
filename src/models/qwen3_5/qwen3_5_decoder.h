@@ -32,6 +32,9 @@ public:
         // "ngram_rows" [kT, Config::ngram.embed_dim] f32: each token's rows of Qwen4's n-gram table, read on the host
         // (ngram_rows()); invalid without an n-gram embedding.
         graph::Value ngram_rows;
+        // "row_positions" [kT, 1, 3] f32: the positions on three axes as values, which sparse attention keeps beside
+        // the indexer's keys (keeps_row_positions()); invalid otherwise.
+        graph::Value row_positions;
     };
     // `ngram_rows` false: no n-gram rows input, for a program that does not read the n-gram embedding (the MTP head).
     Inputs inputs(graph::Graph& g, bool ngram_rows = true) const;
@@ -41,10 +44,15 @@ public:
     void token_inputs(std::span<const int32_t> tokens, std::span<const RotaryPosition> positions,
                       TensorMap& inputs) const;
 
+    // Whether a step's inputs hold row_positions: positions on three axes with sparse attention, whose group keys
+    // rotate at the positions of their first rows (transformers keeps each group's first cos and sin).
+    bool keeps_row_positions() const;
+
     // The full-attention layers' rotary frequencies, and with three axes the axis each one reads.
     struct Rope {
         graph::Value freq;
         graph::Value axes;  // invalid without three axes
+        graph::Value rows;  // Inputs::row_positions, for sparse attention's group keys; invalid without them
     };
     Rope rope(graph::Graph& g) const;
 

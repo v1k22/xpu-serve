@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Reference outputs for models that read audio and images from Hugging Face transformers (test-only): Qwen3-ASR,
 Qwen3-Omni's thinker (text, audio and images in), the Qwen3.5 family with its vision tower (qwen3_5,
-qwen3_5_moe: text and images in), and Gemma 4 12B's audio (gemma4_unified: raw 640-sample frames, no tower; its
-images are hf_vision_reference.py's).
+qwen3_5_moe: text and images in), Qwen4 with its tower (qwen4_moe: the prompt from the checkpoint's own chat encoding,
+trust_remote_code), and Gemma 4 12B's audio (gemma4_unified: raw 640-sample frames, no tower; its images are
+hf_vision_reference.py's).
 
     python -I tests/parity/model/hf_media_reference.py --model-dir <checkpoint> --out <dir> [--audio a.wav ...]
         [--image a.png ...] [--gen 32] [--converted-out <dir>]
@@ -309,14 +310,14 @@ def main():
     ap.add_argument("--threads", type=int, default=min(32, os.cpu_count() or 1))
     args = ap.parse_args()
     torch.set_num_threads(args.threads)
-    import torchaudio
     from transformers import AutoTokenizer, Qwen3ASRFeatureExtractor, WhisperFeatureExtractor
 
     os.makedirs(args.out, exist_ok=True)
     with open(os.path.join(args.model_dir, "config.json")) as f:
         model_type = json.load(f)["model_type"]
     omni = model_type == "qwen3_omni_moe"
-    vl = model_type in ("qwen3_5", "qwen3_5_moe")  # images, no audio
+    qwen4 = model_type == "qwen4_moe"  # its reference tokenizer and chat encoding are the checkpoint's code
+    vl = model_type in ("qwen3_5", "qwen3_5_moe", "qwen4_moe")  # images, no audio
     if vl and args.audio:
         ap.error(f"{model_type} takes no audio")
     if model_type == "gemma4_unified":
@@ -325,7 +326,8 @@ def main():
     if vl:
         from transformers import AutoModelForImageTextToText
 
-        model = AutoModelForImageTextToText.from_pretrained(args.model_dir, dtype=torch.float32).eval()
+        model = AutoModelForImageTextToText.from_pretrained(
+            args.model_dir, dtype=torch.float32, **({"attn_implementation": "eager"} if qwen4 else {})).eval()
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves the script's directory out
         from hf_reference import load_mtp
 
@@ -333,7 +335,7 @@ def main():
         mtp = loaded[1] if loaded is not None else None
     else:
         model, config = load_omni(args.model_dir) if omni else load_model(args.model_dir, args.converted_out)
-    tok = AutoTokenizer.from_pretrained(args.model_dir)
+    tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=qwen4)
     # Qwen3-Omni's processor: the checkpoint's WhisperFeatureExtractor, clips as they are; Qwen3-ASR's package pads a
     # clip under half a second.
     extractor = WhisperFeatureExtractor.from_pretrained(args.model_dir) if omni else Qwen3ASRFeatureExtractor()
@@ -354,6 +356,14 @@ def main():
     def template(messages):
         return tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
                                        chat_template=chat_template)
+
+    def prompt_ids(messages):  # the chat template's ids, a media item's placeholder once
+        if qwen4:  # protocol tokens as ids, message text without special tokens (encoding_qwen4.py)
+            ids = tok.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
+                                          return_dict=True)["input_ids"]
+            ids = ids.tolist() if hasattr(ids, "tolist") else list(ids)
+            return [int(i) for i in (ids[0] if ids and isinstance(ids[0], list) else ids)]
+        return tok(template(messages), add_special_tokens=False)["input_ids"]
 
     def audio_turn():  # what the model is asked about a clip
         content = [{"type": "audio"}]
@@ -386,7 +396,7 @@ def main():
                 rows.numpy().astype(np.float32).tofile(os.path.join(args.out, f"{name}.image_rows.bin"))
                 messages = [{"role": "user", "content": [{"type": "image"},
                                                          {"type": "text", "text": "Describe the image in one line."}]}]
-                ids = tok(template(messages), add_special_tokens=False)["input_ids"]
+                ids = prompt_ids(messages)
                 at = ids.index(image_pad)
                 ids = ids[:at] + [image_pad] * rows.shape[0] + ids[at + 1:]
                 inputs = {"input_ids": torch.tensor([ids]), "attention_mask": torch.ones(1, len(ids), dtype=torch.long),
@@ -398,12 +408,14 @@ def main():
                              "grid": grid[0].tolist()})
             elif samples is None:
                 messages = [{"role": "user", "content": "Say hello in one word."}]
-                ids = tok(template(messages), add_special_tokens=False)["input_ids"]
+                ids = prompt_ids(messages)
                 inputs = {"input_ids": torch.tensor([ids]), "attention_mask": torch.ones(1, len(ids), dtype=torch.long)}
             else:
                 write_wav_f32(os.path.join(args.out, f"{name}.wav"), rate, samples)
                 pcm = torch.from_numpy(samples)
                 if rate != 16000:
+                    import torchaudio  # audio models only
+
                     pcm = torchaudio.functional.resample(pcm, rate, 16000)
                 feats = extractor(pcm.numpy(), sampling_rate=16000, padding=True, truncation=False,
                                   return_attention_mask=True, return_tensors="pt")
@@ -413,7 +425,7 @@ def main():
                 rows = model.get_audio_features(mel, mask, return_dict=True).pooler_output
                 rows.numpy().astype(np.float32).tofile(os.path.join(args.out, f"{name}.audio_rows.bin"))
                 messages = audio_turn()
-                ids = tok(template(messages), add_special_tokens=False)["input_ids"]
+                ids = prompt_ids(messages)
                 at = ids.index(pad)
                 ids = ids[:at] + [pad] * rows.shape[0] + ids[at + 1:]
                 inputs = {"input_ids": torch.tensor([ids]), "input_features": mel,

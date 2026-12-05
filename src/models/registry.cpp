@@ -91,7 +91,7 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOp
         fail("'", dir.string(), "' is a block drafter checkpoint: it drafts for the model it was trained with ",
              "(--drafter beside that model; convert --target)");
     }
-    if (options.image_max_pixels > 0 && type != "qwen3_omni_moe") {
+    if (options.image_max_pixels > 0 && type != "qwen3_omni_moe" && type != "qwen4_moe") {
         fail("--image-max-pixels: ", type, "'s images are not sized by a pixel budget (Qwen3-VL's processor is)");
     }
     if (type == "gemma4" || type == "gemma4_text" || type == "gemma4_unified") {

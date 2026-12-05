@@ -58,11 +58,16 @@ Decoder::Decoder(const Config& cfg, const WeightStore& weights, bool three_axes)
 
 Decoder::Inputs Decoder::inputs(Graph& g, bool ngram_rows) const {
     const Dims pos = three_axes_ ? Dims{kT, 3} : Dims{kT};
-    Inputs in{g.input("token_ids", DType::I32, {kT}), g.input("positions", DType::I32, pos), {}};
+    Inputs in{g.input("token_ids", DType::I32, {kT}), g.input("positions", DType::I32, pos), {}, {}};
     if (ngram_rows && cfg_.ngram.layer >= 0) {
         in.ngram_rows = g.input("ngram_rows", DType::F32, {kT, cfg_.ngram.embed_dim});
     }
+    if (keeps_row_positions()) in.row_positions = g.input("row_positions", DType::F32, {kT, 1, 3});
     return in;
+}
+
+bool Decoder::keeps_row_positions() const {
+    return three_axes_ && cfg_.qsa.heads > 0;
 }
 
 void Decoder::token_inputs(std::span<const int32_t> tokens, int64_t start_pos, TensorMap& inputs) const {
@@ -79,6 +84,11 @@ void Decoder::token_inputs(std::span<const int32_t> tokens, int64_t start_pos, T
         std::fill_n(pos.data<int32_t>() + axes * i, axes, static_cast<int32_t>(start_pos + i));
     }
     inputs["token_ids"] = std::move(ids);
+    if (keeps_row_positions()) {
+        HostTensor rows(DType::F32, {n, 1, 3});
+        for (int64_t i = 0; i < 3 * n; ++i) rows.data<float>()[i] = static_cast<float>(pos.data<int32_t>()[i]);
+        inputs["row_positions"] = std::move(rows);
+    }
     inputs["positions"] = std::move(pos);
 }
 
@@ -90,11 +100,15 @@ void Decoder::token_inputs(std::span<const int32_t> tokens, std::span<const Rota
     token_inputs(tokens, 0, inputs);
     int32_t* pos = inputs.at("positions").data<int32_t>();
     for (int64_t i = 0; i < n; ++i) std::copy_n(positions[static_cast<size_t>(i)].data(), 3, pos + 3 * i);
+    if (keeps_row_positions()) {
+        float* rows = inputs.at("row_positions").data<float>();
+        for (int64_t i = 0; i < 3 * n; ++i) rows[i] = static_cast<float>(pos[i]);
+    }
 }
 
 Decoder::Rope Decoder::rope(Graph& g) const {
     const int64_t pairs = cfg_.rotary_dim / 2;
-    Rope r{g.constant(blocks::rope_inv_freq(cfg_.rope_theta, cfg_.rotary_dim, pairs, pairs)), {}};
+    Rope r{g.constant(blocks::rope_inv_freq(cfg_.rope_theta, cfg_.rotary_dim, pairs, pairs)), {}, {}};
     if (three_axes_) r.axes = g.constant(HostTensor::from_vector(DType::I32, {pairs}, cfg_.mrope_axes));
     return r;
 }
@@ -104,7 +118,8 @@ std::vector<Value> Decoder::layers(Graph& g, const Inputs& in, Attention attenti
 }
 
 std::vector<Value> Decoder::layers(Graph& g, const Inputs& in, Value h, Attention attention) const {
-    const Rope r = rope(g);
+    Rope r = rope(g);
+    r.rows = in.row_positions;
     if (cfg_.qwen4()) return residual_layers(g, in, h, r, attention);
     std::vector<int64_t> plan = cfg_.plan;
     if (plan.empty()) {

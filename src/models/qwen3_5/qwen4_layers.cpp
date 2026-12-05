@@ -166,7 +166,14 @@ Value Decoder::sparse_attend(Graph& g, const std::string& L, const std::string& 
     attrs.group = a.group;
     attrs.eps = eps();
     attrs.rotary_dim = cfg_.rotary_dim;
-    return g.sparse_attention(q, k, v, iq, keys.first, keys.second, g.constant(std::move(key_norm)), rope.freq, attrs);
+    const Value key_norm_value = g.constant(std::move(key_norm));
+    if (!rope.rows.valid()) {
+        return g.sparse_attention(q, k, v, iq, keys.first, keys.second, key_norm_value, rope.freq, attrs);
+    }
+    // Positions on three axes (an image's rows among the tokens): each row's kept beside its keys, so a group's key
+    // rotates at its first row's, as transformers keeps the group's first cos and sin.
+    const Value at = g.kv_cache(g.add_kv_slot(1, 3, 0, label + ".indexer_at"), rope.rows, rope.rows).first;
+    return g.sparse_attention(q, k, v, iq, keys.first, keys.second, key_norm_value, rope.freq, attrs, at, rope.axes);
 }
 
 // Qwen4MoeTextPLELayer: a value and a key per stream from the rows; each stream's gate is the signed square root of its

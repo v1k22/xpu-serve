@@ -42,8 +42,8 @@ optimized one) and what was measured**; this page says what is supported and how
   SenseNova-Loop-9B (layers run in a loop inside hyper-connections), LFM3, Inkling 2 Mini (a looped mixture of
   experts without rotary positions)
 - ✅ **Image input** (Gemma 4 E2B / E4B / 12B / 26B-A4B / 31B, MedGemma 2 E4B / 26B-A4B, Qwen3.5 / Qwen3.6 /
-  Qwen3.8, Qwen3-Omni, Inkling 2 Mini), as base64 `data:` URLs; from a GGUF file with its vision tower's file
-  (`mmproj-*.gguf`) too
+  Qwen3.8, Qwen4-35B-A3B, Qwen3-Omni, Inkling 2 Mini), as base64 `data:` URLs; from a GGUF file with its vision
+  tower's file (`mmproj-*.gguf`) too
 - ✅ **Audio and images in chat**: Qwen3-Omni-30B-A3B's thinker and Gemma 4 12B (text, audio and images in, text
   and tool calls out), as `input_audio` and `image_url` parts
 - ✅ **Speech recognition** (Qwen3-ASR) behind `/v1/audio/transcriptions` (json, text or streamed), OpenAI's
@@ -114,7 +114,7 @@ Each model's recipe has its commands and numbers.
 | SenseNova-Loop-9B | language | `sensenova/SenseNova-Loop-9B` (gated), `-Preview` | original, q8 / q4 pack | [recipe](model_recipes.md#sensenova-loop-9b) |
 | Qwen3.6-35B-A3B | language, MoE | `Qwen/Qwen3.6-35B-A3B`, `Qwen/Qwen3.6-35B-A3B-FP8` | q4 pack | [recipe](model_recipes.md#qwen36-35b-a3b) |
 | Qwen3.8-27B | language | `Qwen/Qwen3.8-27B`, `Qwen/Qwen3.8-27B-FP8` | q4 pack, GGUF | [recipe](model_recipes.md#qwen38-27b), [GGUF](model_recipes.md#qwen38-27b-gguf) |
-| Qwen4-35B-A3B | language, MoE | `Qwen/Qwen4-35B-A3B`, `unsloth/Qwen4-35B-A3B-GGUF` | q4 / q8 pack, GGUF | [recipe](model_recipes.md#qwen4-35b-a3b), [GGUF](model_recipes.md#qwen4-35b-a3b-gguf) |
+| Qwen4-35B-A3B | language, images, MoE | `Qwen/Qwen4-35B-A3B`, `unsloth/Qwen4-35B-A3B-GGUF` | q4 / q8 pack, GGUF | [recipe](model_recipes.md#qwen4-35b-a3b), [GGUF](model_recipes.md#qwen4-35b-a3b-gguf) |
 | Ornith-1.5-35B-A3B | language, MoE | `ornith-ai/Ornith-1.5-35B-A3B`, `-FP8`, `-GGUF` | q4 pack, GGUF Q4_K_M | [recipe](model_recipes.md#ornith-15-35b-a3b), [GGUF](model_recipes.md#ornith-15-35b-a3b-gguf) |
 | LFM3-1.7B | language | `LiquidAI/LFM3-1.7B` | original, q8 / q4 pack | [recipe](model_recipes.md#lfm3-17b) |
 | Qwen3-0.6B to 32B, Qwen3-30B-A3B | language (30B-A3B: MoE) | `Qwen/Qwen3-8B`, `Qwen/Qwen3-30B-A3B`, ... | original, q8 / q4 pack | [recipe](model_recipes.md#qwen3-06b-to-32b-30b-a3b) |
@@ -399,7 +399,8 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   chat template (`{"enable_thinking": false}` turns thinking off where a model thinks by default), and so does
   `reasoning_effort` under its own name (Inkling 2's template reads it).
 - **Images**: `image_url` parts with a base64 `data:` URL (PNG, JPEG, BMP or GIF); the server does not fetch remote
-  URLs. `--image-max-pixels` bounds the size Qwen3-Omni's processor resizes an image to (its tokens and memory).
+  URLs. `--image-max-pixels` bounds the size Qwen3-Omni's and Qwen4's processor resizes an image to (its tokens and
+  memory).
 - **Audio**: `input_audio` parts (`{"data": <base64>, "format": "wav" | "mp3" | "flac"}`), for a model that takes
   audio (Qwen3-Omni; Qwen3-ASR, whose reply is `language <Name><asr_text><transcript>`).
 - **Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`,

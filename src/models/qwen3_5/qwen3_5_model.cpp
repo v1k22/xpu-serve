@@ -49,7 +49,8 @@ constexpr const char* kDrafterPrefix = "drafter.";
 // without deepstack rows), an image's rows replace its tokens' embeddings and the target's programs read positions on
 // three axes; so does the MTP head (SGLang's way: each pair at its row's position, an image's token as its row),
 // while a block drafter reads the cache's positions, one a token, an image's rows in its context as the target's
-// hidden states of them (vLLM's way).
+// hidden states of them (vLLM's way). Qwen4's n-gram embedding reads an image's rows as the image token, and its
+// sparse attention's group keys rotate at their first rows' positions on the three axes.
 class Qwen35Model final : public Model, public Speculation, public ChainDrafting {
 public:
     // The vision tower's settings, when it is loaded.
@@ -69,6 +70,7 @@ public:
         if (vision) {
             vision_ = qwen3_vision::make_encoder(vision->config, vision->processor, *weights_, vision->prefix,
                                                  vision->image_token);
+            media_token_ = vision->image_token;  // Qwen4's n-gram embedding reads an image's rows as its token
         }
         if (cfg_.ngram.layer >= 0) {
             ngram_ = std::make_unique<NgramTable>(
@@ -291,7 +293,8 @@ private:
         // With the vision tower an image's token takes the row the target read in its place, as the target does.
         Value embedded = g.gather(dec_.embedding(g), in.ids);
         if (vision_) embedded = blocks::splice_media(g, embedded, cfg_.hidden_size);
-        const Decoder::Rope rope = dec_.rope(g);
+        Decoder::Rope rope = dec_.rope(g);
+        rope.rows = in.row_positions;  // the head's sparse attention rotates its group keys as the target's do
         Value last, next;  // the rows the output layer reads, and what a chained draft reads
         if (cfg_.qwen4()) {
             const Value h = dec_.mtp_streams(g, embedded, hidden, in.pos, rope);
@@ -363,8 +366,6 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
                       "decoder only");
         } else if (cfg.looped() || cfg.mhc.streams > 0) {
             log::warn("qwen3_5: SenseNova Loop's vision tower is not supported yet; loading the text decoder only");
-        } else if (cfg.qwen4()) {
-            log::warn("qwen4: images are not supported yet; loading the text decoder only");
         } else {
             Qwen35Model::Vision v;
             v.config = qwen3_vision::parse_config(config_json.at("vision_config"), "qwen3_5 vision_config");

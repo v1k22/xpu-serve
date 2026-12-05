@@ -2,7 +2,7 @@
 """A tiny random checkpoint of a supported architecture, for parity tests (test-only).
 
     python -I tests/parity/model/make_tiny.py --arch llama|qwen3|qwen3_moe|qwen3_5|qwen3_5_moe|qwen3_5_vl|qwen3_5_moe_vl|gemma4_moe|gemma4_moe_vl|gemma4_unified|lfm3|
-        sensenova_loop|qwen3_asr|inkling2_loop|qwen4_moe --tokenizer-from <dir> --out <dir>
+        sensenova_loop|qwen3_asr|inkling2_loop|qwen4_moe|qwen4_moe_vl --tokenizer-from <dir> --out <dir>
     python -I tests/parity/model/make_tiny.py --arch bert|nomic_bert --tokenizer-from <dir> --out <dir>
         [--pooling mean|cls] [--normalize] [--max-seq-length N]
     python -I tests/parity/model/make_tiny.py --drafter dflash|dflash2|dspine --target <tiny dir> --dflash-repo <clone
@@ -117,16 +117,8 @@ def qwen3_5_moe(vocab_size, source):
     return decisive_routers(Qwen3_5MoeForCausalLM(Qwen3_5MoeTextConfig(**qwen3_5_moe_text(vocab_size))))
 
 
-def qwen4_moe(vocab_size, source):
-    """Qwen4-35B-A3B's layout (Qwen4MoeForCausalLM, transformers main): two rounds of three Gated DeltaNet layers and a
-    sparse-attention layer, 4 residual streams through gated residuals (rank 16), the n-gram embedding at layer 2
-    (one-indexed) over a small hashed table (8 heads a bigram and a trigram, 4 values each, saved in shards as the
-    release is), and an indexer whose budget (16 tokens, 4 groups of 4) is shorter than most prompts, so the sparse
-    selection is exercised. Linear attention's output gate is a sigmoid. Its MTP head (which transformers does not
-    read) is added in main(): qwen4_mtp_head."""
-    from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
-
-    text = dict(
+def qwen4_moe_text(vocab_size, budget=16):
+    return dict(
         vocab_size=vocab_size, hidden_size=64, num_hidden_layers=8,
         layer_types=["linear_attention"] * 3 + ["full_attention"] + ["linear_attention"] * 3 + ["full_attention"],
         full_attention_interval=4, num_attention_heads=4, num_key_value_heads=2, head_dim=32,
@@ -136,13 +128,18 @@ def qwen4_moe(vocab_size, source):
         rms_norm_eps=1e-6, initializer_range=0.05, output_gate_type="sigmoid", hidden_act="silu",
         hc_count=4, hc_lowrank=16, ple_layer_ids=[2], ple_embed_dim=64, ple_conv_kernel_size=4, ngram_size=3,
         heads_per_ngram=8, ngram_vocab_size_base=1009, make_ngram_vocab_size_divisible_by=512, split_ngram_parts=4,
-        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=16, indexer_compress_ratio=4,
+        indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=32, indexer_budget=budget, indexer_compress_ratio=4,
         eos_token_id=248044, bos_token_id=248044,
         rope_parameters={"rope_type": "default", "rope_theta": 10000000.0, "partial_rotary_factor": 0.25,
                          "mrope_section": [2, 1, 1], "mrope_interleaved": True})
-    model = Qwen4MoeForCausalLM(Qwen4MoeTextConfig(**text))
-    with torch.no_grad():  # norms (zero-centered) and the n-gram table away from their initial values
+
+
+def qwen4_weights(model):
+    """The decoder's norms (zero-centered) and the n-gram table away from their initial values."""
+    with torch.no_grad():
         for name, p in model.named_parameters():
+            if "visual" in name:
+                continue
             if p.dim() == 1 and "norm" in name:
                 p.uniform_(-0.5, 0.5)
             elif "ngram_embedding" in name:
@@ -150,10 +147,37 @@ def qwen4_moe(vocab_size, source):
     return decisive_routers(model)
 
 
-def released_qwen4_layout(out, source):
+def qwen4_moe(vocab_size, source, budget=16):
+    """Qwen4-35B-A3B's layout (Qwen4MoeForCausalLM, transformers main): two rounds of three Gated DeltaNet layers and a
+    sparse-attention layer, 4 residual streams through gated residuals (rank 16), the n-gram embedding at layer 2
+    (one-indexed) over a small hashed table (8 heads a bigram and a trigram, 4 values each, saved in shards as the
+    release is), and an indexer whose budget (16 tokens, 4 groups of 4) is shorter than most prompts, so the sparse
+    selection is exercised. Linear attention's output gate is a sigmoid. Its MTP head (which transformers does not
+    read) is added in main(): qwen4_mtp_head."""
+    from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
+
+    return qwen4_weights(Qwen4MoeForCausalLM(Qwen4MoeTextConfig(**qwen4_moe_text(vocab_size, budget))))
+
+
+def qwen4_moe_vl(vocab_size, source, budget=16):
+    """qwen4_moe's decoder in the release's layout (Qwen4MoeForConditionalGeneration: the decoder under
+    model.language_model.) with a tiny vision tower (model.visual.*: two blocks over the release's 16-pixel patches,
+    two frames and 2 x 2 merges, no deepstack rows) and the release's image and video tokens. An image prompt is past
+    the sparse budget, so the group keys rotate at positions on three axes."""
+    from transformers import Qwen4MoeConfig, Qwen4MoeForConditionalGeneration
+
+    text = qwen4_moe_text(vocab_size, budget)
+    vision = dict(tiny_tower(text["hidden_size"]), deepstack_visual_indexes=[])
+    config = Qwen4MoeConfig(text_config=text, vision_config=vision, tie_word_embeddings=False,
+                            **vision_token_ids(source))
+    return qwen3_5_vision(qwen4_weights(Qwen4MoeForConditionalGeneration(config)))
+
+
+def released_qwen4_layout(out, source, vision=False):
     """The release's files beside the tiny weights: the Hugging Face tokenizer under tokenizer-compat/ (where the
     release keeps it), the reference tokenizer's files (tiktoken.model, the root tokenizer_config.json, the Python) at
-    the root, and generation_config.json's stop tokens (<|im_end|>, <|endoftext|>)."""
+    the root, and generation_config.json's stop tokens (<|im_end|>, <|endoftext|>); with the tower, the image
+    processor's preprocessor_config.json (its pixel bounds, mean and std)."""
     release = os.path.dirname(os.path.abspath(source.rstrip("/")))
     compat = os.path.join(out, "tokenizer-compat")
     os.makedirs(compat, exist_ok=True)
@@ -163,7 +187,7 @@ def released_qwen4_layout(out, source):
         if os.path.exists(os.path.join(out, f)):
             os.remove(os.path.join(out, f))
     for f in ("tiktoken.model", "tokenizer_config.json", "tokenization_qwen4.py", "encoding_qwen4.py",
-              "qwen4_detector.py", "generation_config.json"):
+              "qwen4_detector.py", "generation_config.json") + (("preprocessor_config.json",) if vision else ()):
         if os.path.exists(os.path.join(release, f)):
             shutil.copy(os.path.join(release, f), os.path.join(out, f))
 
@@ -202,19 +226,27 @@ def qwen3_5_vision(model):
     return model
 
 
-def qwen3_5_vl_config(config_cls, text, source):
+def vision_token_ids(source):
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(source)
-    ids = {key: tok.convert_tokens_to_ids(token) for key, token in [
+    return {key: tok.convert_tokens_to_ids(token) for key, token in [
         ("image_token_id", "<|image_pad|>"), ("video_token_id", "<|video_pad|>"),
         ("vision_start_token_id", "<|vision_start|>"), ("vision_end_token_id", "<|vision_end|>")]}
+
+
+def tiny_tower(out_hidden):
+    """A two-block Qwen3-VL tower over the released patches (16 pixels, two frames, 2 x 2 merges), an 8 x 8 table."""
+    return dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=out_hidden,
+                patch_size=16, spatial_merge_size=2, temporal_patch_size=2, num_position_embeddings=64)
+
+
+def qwen3_5_vl_config(config_cls, text, source):
     # out_hidden_size is the decoder's width; the multimodal sections must cover the MoE's rotary pairs too.
     text = dict(text, rope_parameters=dict(text["rope_parameters"], mrope_interleaved=True,
                                            mrope_section=[2, 1, 1] if text["head_dim"] == 32 else [3, 3, 2]))
-    vision = dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=text["hidden_size"],
-                  patch_size=16, spatial_merge_size=2, temporal_patch_size=2, num_position_embeddings=64)
-    return config_cls(text_config=text, vision_config=vision, tie_word_embeddings=False, **ids)
+    return config_cls(text_config=text, vision_config=tiny_tower(text["hidden_size"]), tie_word_embeddings=False,
+                      **vision_token_ids(source))
 
 
 def qwen3_5_vl(vocab_size, source):
@@ -748,7 +780,7 @@ def perturbed(model):
 ARCHS = {"llama": llama, "qwen3": qwen3, "qwen3_moe": qwen3_moe, "qwen3_5": qwen3_5, "qwen3_5_moe": qwen3_5_moe, "qwen3_5_vl": qwen3_5_vl, "qwen3_5_moe_vl": qwen3_5_moe_vl,
          "gemma4_moe": gemma4_moe, "gemma4_moe_vl": gemma4_moe_vl, "gemma4_unified": gemma4_unified, "lfm3": lfm3, "sensenova_loop": sensenova_loop, "qwen3_asr": qwen3_asr,
          "qwen3_omni": qwen3_omni, "inkling2_loop": inkling2_loop, "bert": bert, "nomic_bert": nomic_bert,
-         "qwen4_moe": qwen4_moe}
+         "qwen4_moe": qwen4_moe, "qwen4_moe_vl": qwen4_moe_vl}
 ENCODERS = {"bert", "nomic_bert"}
 ENCODER_TOKENIZER_FILES = ["tokenizer.json", "tokenizer_config.json", "vocab.txt", "special_tokens_map.json"]
 
@@ -985,6 +1017,9 @@ def main():
     ap.add_argument("--pooling", choices=["mean", "cls"], default="mean", help="bert, nomic_bert: the Pooling mode")
     ap.add_argument("--normalize", action="store_true", help="bert, nomic_bert: a Normalize module after the pooling")
     ap.add_argument("--max-seq-length", type=int, help="bert, nomic_bert: the longest input")
+    ap.add_argument("--indexer-budget", type=int, default=16,
+                    help="qwen4_moe, qwen4_moe_vl: the sparse attention's budget in tokens (2048 keeps the GPU's "
+                    "causal attention within it)")
     args = ap.parse_args()
     torch.manual_seed(args.seed)
     if args.assistant_for:
@@ -1004,8 +1039,9 @@ def main():
     from transformers import AutoTokenizer
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer_from, trust_remote_code=False)
-    model = ARCHS[args.arch](len(tok), args.tokenizer_from)
-    if args.arch != "qwen4_moe":  # Qwen4's eos_token_id (<|endoftext|>) is where the n-gram hashing restarts
+    qwen4 = args.arch in ("qwen4_moe", "qwen4_moe_vl")
+    model = ARCHS[args.arch](len(tok), args.tokenizer_from, *([args.indexer_budget] if qwen4 else []))
+    if not qwen4:  # Qwen4's eos_token_id (<|endoftext|>) is where the n-gram hashing restarts
         model.config.eos_token_id = tok.eos_token_id
         model.generation_config.eos_token_id = tok.eos_token_id
     qwen = args.arch in ("qwen3_5", "qwen3_5_moe", "qwen3_5_vl", "qwen3_5_moe_vl", "sensenova_loop")  # an MTP head
@@ -1050,8 +1086,8 @@ def main():
         src = os.path.join(args.tokenizer_from, f)
         if os.path.exists(src):
             shutil.copy(src, os.path.join(args.out, f))
-    if args.arch == "qwen4_moe":
-        released_qwen4_layout(args.out, args.tokenizer_from)
+    if qwen4:
+        released_qwen4_layout(args.out, args.tokenizer_from, vision=args.arch == "qwen4_moe_vl")
     print(f"{args.arch}: {sum(p.numel() for p in model.parameters()) / 1e6:.1f} M parameters -> {args.out}")
 
 
