@@ -957,14 +957,14 @@ void gemv_quant_q(sycl::queue& q, const float* x, const QuantParts& parts, int64
     }
 }
 
-constexpr int64_t kShortGemvRow = 1024;  // columns
-
-// One work-group per (pair, block of kQSgPerWg * R rows).
-template <QuantCode QC, bool AWQ, int R, typename I>
+// One work-group per (pair, block of kQSgPerWg * kQRows rows). Four rows a sub-group, where the GEMV takes two at one
+// input: an expert's rows are short (Qwen3.5 and Qwen4: 2,048 and 512 columns), and the reductions and stores a
+// sub-group makes beside streaming its rows are shared by more of them.
+template <QuantCode QC, bool AWQ, typename I>
 void expert_quant_pairs_t(sycl::queue& q, const float* x, bool per_slot, QuantWeight w, const I* idx, float* out,
                           int64_t pairs, int64_t slots, int64_t experts, int64_t n, int64_t k) {
     using Shape = QuantGemvShape<quant_nibbles(QC), 1, AWQ>;
-    constexpr int kQRows = R;
+    constexpr int kQRows = 4;
     constexpr int64_t kRowsPerWg = kQSgPerWg * kQRows;
     const int64_t blocks = ceil_div(n, kRowsPerWg);
     syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(pairs * blocks * kQSgPerWg * kSubGroup),
@@ -2583,14 +2583,8 @@ void expert_matmul_quant(sycl::queue& q, const float* x, bool per_slot, const Qu
     }
     const int64_t pairs = tokens * slots;
     if (pairs <= kExpertPairsDirect || grouping == nullptr) {
-        // Short rows (a sub-group's lanes cover one in a load or two): more rows a sub-group, so that what a
-        // sub-group costs beside streaming its rows (the reductions, the stores) is shared by more of them.
         quant_dispatch(w, [&]<QuantCode QC, bool AWQ>() {
-            constexpr int kRows = QuantGemvShape<quant_nibbles(QC), 1, AWQ>::kRows;
-            k <= kShortGemvRow ? expert_quant_pairs_t<QC, AWQ, 4, I>(q, x, per_slot, w, idx, out, pairs, slots, experts,
-                                                                     n, k)
-                               : expert_quant_pairs_t<QC, AWQ, kRows, I>(q, x, per_slot, w, idx, out, pairs, slots,
-                                                                         experts, n, k);
+            expert_quant_pairs_t<QC, AWQ>(q, x, per_slot, w, idx, out, pairs, slots, experts, n, k);
         });
         return;
     }
