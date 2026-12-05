@@ -221,7 +221,7 @@ TEST_CASE("qwen35 --mmproj: refusals name what is wrong") {
     const std::vector<Case> cases = {
         {"another projector",
          [](GgufWriter& w) { w.drop_value("clip.projector_type").string("clip.projector_type", "qwen25vl_merger"); },
-         "is not a Qwen3.5-family vision tower"},
+         "is not a Qwen3-VL vision tower"},
         {"deepstack layers",
          [](GgufWriter& w) {
              w.drop_value("clip.vision.is_deepstack_layers").bools("clip.vision.is_deepstack_layers", {true, false});

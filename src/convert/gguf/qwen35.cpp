@@ -353,7 +353,6 @@ Layout layout(const Dimensions& d, int64_t layers, int64_t blocks, const std::ve
     return l;
 }
 
-// The language model of a file: its decoder, and its MTP head when the file, or a file of its own, holds one.
 // The vision tower's file (llama.cpp's mmproj): Qwen3-VL's tower without deepstack layers, as Qwen3.5, 3.6 and 3.8
 // have it.
 constexpr std::string_view kProjector = "clip";
@@ -377,9 +376,10 @@ VisionDimensions vision_dimensions(const gguf::File& f, std::string_view arch, i
     const std::string_view general = f.get_string("general.architecture");
     const gguf::Value* type = f.find("clip.projector_type");
     if (general != kProjector || type == nullptr || type->as_string() != kProjectorType) {
-        fail(arch, ": --mmproj: the file is not a Qwen3.5-family vision tower (general.architecture '", general,
-             "', clip.projector_type '", type != nullptr ? type->as_string() : std::string_view("none"),
-             "'; expected '", kProjector, "' and '", kProjectorType, "')");
+        fail(arch, ": --mmproj: the file is not a Qwen3-VL vision tower without deepstack layers, the Qwen3.5 ",
+             "family's and Qwen4's (general.architecture '", general, "', clip.projector_type '",
+             type != nullptr ? type->as_string() : std::string_view("none"), "'; expected '", kProjector, "' and '",
+             kProjectorType, "')");
     }
     refuse_unknown_keys(f, kProjector, kProjectorKeys);
     const auto positive_of = [&](std::string_view rest) { return positive(f, kProjector, str_cat("clip.", rest)); };
@@ -416,9 +416,9 @@ VisionDimensions vision_dimensions(const gguf::File& f, std::string_view arch, i
 }
 
 // vision_config as the release's config.json has it.
-nlohmann::ordered_json vision_config(const VisionDimensions& v, bool experts) {
+nlohmann::ordered_json vision_config(const VisionDimensions& v, std::string_view model_type) {
     nlohmann::ordered_json c;
-    c["model_type"] = experts ? "qwen3_5_moe" : "qwen3_5";
+    c["model_type"] = model_type;
     c["depth"] = v.layers;
     c["hidden_size"] = v.hidden;
     c["intermediate_size"] = v.width;
@@ -434,9 +434,9 @@ nlohmann::ordered_json vision_config(const VisionDimensions& v, bool experts) {
     return c;
 }
 
-// The release's image processor (preprocessor_config.json, the same for Qwen3.5, 3.6 and 3.8), which the file does
-// not hold: its patch and merge sizes are the file's.
-nlohmann::ordered_json preprocessor_config(const VisionDimensions& v) {
+// The release's image processor (preprocessor_config.json, the same for Qwen3.5, 3.6, 3.8 and Qwen4 but for the
+// processor's class), which the file does not hold: its patch and merge sizes are the file's.
+nlohmann::ordered_json preprocessor_config(const VisionDimensions& v, std::string_view processor_class) {
     nlohmann::ordered_json c;
     c["size"] = {{"longest_edge", 16777216}, {"shortest_edge", 65536}};
     c["patch_size"] = v.patch;
@@ -444,7 +444,7 @@ nlohmann::ordered_json preprocessor_config(const VisionDimensions& v) {
     c["merge_size"] = v.merge;
     c["image_mean"] = {0.5, 0.5, 0.5};
     c["image_std"] = {0.5, 0.5, 0.5};
-    c["processor_class"] = "Qwen3VLProcessor";
+    c["processor_class"] = processor_class;
     c["image_processor_type"] = "Qwen2VLImageProcessorFast";
     return c;
 }
@@ -484,6 +484,18 @@ Layout vision_layout(const VisionDimensions& v) {
     return l;
 }
 
+}  // namespace
+
+Qwen3VisionTower add_qwen3_vision_tower(ImportPlan& plan, const gguf::File& projector, std::string_view arch,
+                                        int64_t hidden, std::string_view model_type, std::string_view processor_class) {
+    const VisionDimensions v = vision_dimensions(projector, arch, hidden);
+    map_tensors(projector, kProjector, vision_layout(v), plan);
+    return {vision_config(v, model_type), preprocessor_config(v, processor_class)};
+}
+
+namespace {
+
+// The language model of a file: its decoder, and its MTP head when the file, or a file of its own, holds one.
 class Qwen35 final : public Architecture {
 public:
     Qwen35(std::string_view name, Qwen35Mlp mlp) : name_(name), mlp_(mlp) {}
@@ -505,17 +517,18 @@ public:
     // vision_config and the image token around it.
     void add_projector(ImportPlan& p, const gguf::File& f, const gguf::File& projector) const override {
         const bool experts = mlp_ == Qwen35Mlp::Experts;
-        const VisionDimensions v =
-            vision_dimensions(projector, name_, positive(f, name_, str_cat(name_, ".embedding_length")));
+        const std::string_view model_type = experts ? "qwen3_5_moe" : "qwen3_5";
+        Qwen3VisionTower tower =
+            add_qwen3_vision_tower(p, projector, name_, positive(f, name_, str_cat(name_, ".embedding_length")),
+                                   model_type, "Qwen3VLProcessor");
         nlohmann::ordered_json config;
         config["architectures"] = {experts ? "Qwen3_5MoeForConditionalGeneration" : "Qwen3_5ForConditionalGeneration"};
-        config["model_type"] = experts ? "qwen3_5_moe" : "qwen3_5";
+        config["model_type"] = model_type;
         config["image_token_id"] = token_id(f, name_, "<|image_pad|>");
         config["text_config"] = std::move(p.config);
-        config["vision_config"] = vision_config(v, experts);
+        config["vision_config"] = std::move(tower.config);
         p.config = std::move(config);
-        p.files["preprocessor_config.json"] = preprocessor_config(v);
-        map_tensors(projector, kProjector, vision_layout(v), p);
+        p.files["preprocessor_config.json"] = std::move(tower.preprocessor);
     }
 
 private:

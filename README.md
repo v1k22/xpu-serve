@@ -58,7 +58,7 @@ optimized one) and what was measured**; this page says what is supported and how
   files by their first part: `qwen35`, `qwen35moe`, `gemma4`, `gemma4-assistant`, `inkling2_loop` and `inkling2`
   (Inkling 2 in mainline llama.cpp's layout and Unsloth's, with its DSpark drafter's file in either format and its
   vision tower's), `qwen4exp` (Qwen4-35B-A3B, its n-gram table from the quant's second part or from a table file of
-  its own, `--ple`), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19 of GGUF's block formats and
+  its own, `--ple`, and its vision tower's file), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19 of GGUF's block formats and
   Unsloth's NVFP4, MXFP4 and Q2_0 (expert banks included), kept as the file stores them
 - ✅ **Two GPUs for one model**: a language model's layers split across devices (`--devices GPU.0,GPU.1`), for
   models that do not fit one card
@@ -287,7 +287,8 @@ xpu-serve convert ~/models/Qwen3.5-4B-Q4_K_M.gguf ~/models/Qwen3.5-4B-Q4_K_M   #
   fetched by `-hf`, and AtomicChat's LoRA adapter file with `--lora`; `inkling2`, the same model in Unsloth's earlier
   layout (the `Old_Support/` copies of its repository); `clef`, the Clef decision models; `modern-bert` with a
   Laya read-out, the files of Laya and Julia-1; and `qwen3` as Fish Audio S2 Pro's backbone, with its code predictor
-  and codec from its `mmproj-*.gguf` (fetched by `-hf`, needed). Others are refused by name.
+  and codec from its `mmproj-*.gguf` (fetched by `-hf`, needed); `qwen4exp`, Qwen4-35B-A3B (unsloth's quants in two
+  parts), with its vision tower's file (`mmproj-*.gguf`, fetched by `-hf`). Others are refused by name.
 - A file split into parts (llama.cpp's gguf-split: `*-00001-of-00003.gguf` and on) is named by its first part, the
   others found beside it; it gives the pack the whole file gives.
 - A Qwen3.5-family file that comes without its MTP head (the smallest files of Qwen3.8-27B) takes the head from its

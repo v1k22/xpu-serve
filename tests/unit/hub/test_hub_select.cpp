@@ -287,7 +287,8 @@ TEST_SUITE("hub select") {
 
     // unsloth/Qwen4-35B-A3B-GGUF (a part of its listing): every quant split in two, the second part the n-gram table
     // alone; the table at other precisions as engram/*.gguf_file; an MTP head and projectors.
-    TEST_CASE("Qwen4's GGUF repository: both parts of a quant, its tables and drafters not taken") {
+    TEST_CASE("Qwen4's GGUF repository: both parts of a quant and the bf16 projector, its tables and drafters not "
+              "taken") {
         std::vector<std::string> files = {".gitattributes", "LICENSE", "README.md", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
                                           "engram/Qwen4-35B-A3B-engram-BF16.gguf_file",
                                           "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file", "engram/README.md",
@@ -319,6 +320,8 @@ TEST_SUITE("hub select") {
                              doctest::Contains("has no GGUF file of quantization IQ4_NL"), Error);
         CHECK(select_files(qwen4, parse_hub_spec("unsloth/Qwen4-35B-A3B-GGUF"), FileRole::Drafter).gguf ==
               "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf");
+        // The vision tower: the bf16 projector of the three.
+        CHECK(select_projector(qwen4) == "mmproj-BF16.gguf");
     }
 
     TEST_CASE("the MTP head of a model file published apart: named after it, else the only one, else none") {

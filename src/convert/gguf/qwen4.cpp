@@ -39,12 +39,17 @@
 //   Its fc_embedding and fc_hidden are stored as one tensor of their columns (nextn.eh_proj), which a block format
 //   cannot be cut into: kept whole as mtp.fc.weight [hidden, 2 hidden] over [embedding; hidden], Qwen3.5's name for
 //   that projection, which the head reads in their place (qwen3_5::Decoder::mtp_streams).
+// - the vision tower is not in the file: llama.cpp writes it to a file of its own (mmproj, projector type
+//   qwen3vl_merger: Qwen3.5's tower file, qwen35.h), which `convert --mmproj` reads into the pack under the release's
+//   names (model.visual.*) with config.json's vision_config and image_token_id and the release's
+//   preprocessor_config.json.
 
 #include <algorithm>
 #include <cmath>
 
 #include "convert/gguf/architecture.h"
 #include "convert/gguf/layout.h"
+#include "convert/gguf/qwen35.h"
 #include "models/qwen3_5/qwen4_ngram.h"
 #include "util/error.h"
 
@@ -568,6 +573,22 @@ public:
         map_tensors(f, kArch, layout(m), p);
         if (m.ngram.layer >= 0) add_hash_buffers(p, m);
         return p;
+    }
+
+    bool reads_projector() const override { return true; }
+
+    // The tower's tensors under the release's names, its vision_config and the image token beside the text config.
+    void add_projector(ImportPlan& p, const gguf::File& f, const gguf::File& projector) const override {
+        Qwen3VisionTower tower = add_qwen3_vision_tower(p, projector, kArch, positive_of(f, "embedding_length"),
+                                                        "qwen4_moe_vision", "Qwen4VLProcessor");
+        const int32_t image = token_id(f, kArch, "<|image_pad|>");
+        if (p.config.contains("image_token_id") && p.config.at("image_token_id").get<int64_t>() != image) {
+            fail(kArch, ": ", key("ple.image_token_id"), " ", p.config.at("image_token_id").get<int64_t>(),
+                 " is not <|image_pad|> (", image, "), the image token of --mmproj's tower");
+        }
+        p.config["image_token_id"] = image;
+        p.config["vision_config"] = std::move(tower.config);
+        p.files["preprocessor_config.json"] = std::move(tower.preprocessor);
     }
 
     // `table`: a file of the n-gram table alone (unsloth's engram/ files: no metadata but the split numbering), of
