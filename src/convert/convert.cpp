@@ -494,6 +494,7 @@ ConvertReport convert_model(const ConvertOptions& o) {
     const auto config = cfg::read_json(o.source / "config.json");
     nlohmann::ordered_json manifest;
     manifest["pack_version"] = kPackVersion;
+    manifest["convert_revision"] = kConvertRevision;
     manifest["converter"] = o.converter;
     fs::path source_dir = fs::absolute(o.source).lexically_normal();
     if (source_dir.filename().empty()) source_dir = source_dir.parent_path();

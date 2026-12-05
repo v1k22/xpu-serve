@@ -42,6 +42,10 @@ enum class QuantScope : uint8_t {
     All,        // every matmul weight: the smallest pack
 };
 inline constexpr int64_t kBandwidthRows = 64;
+// What convert puts in a pack, raised when that changes for a model it already took, so that a pack it made for -hf
+// is made again (hub::fit_devices): 2, a Qwen4 pack's MTP head quantized (the model runs it). xpu_pack.json's
+// `convert_revision`; a pack without it is revision 1.
+inline constexpr int kConvertRevision = 2;
 
 struct ConvertOptions {
     std::filesystem::path source;

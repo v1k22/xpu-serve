@@ -13,6 +13,7 @@
 #include "../model/tiny_checkpoints.h"
 #include "hub/fit_devices.h"
 #include "hub/model_source.h"
+#include "models/config_util.h"
 #include "io/safetensors.h"
 
 namespace fs = std::filesystem;
@@ -48,6 +49,14 @@ TEST_SUITE("hub fit devices") {
         const auto made = fs::last_write_time(packed.dir / xs::kPackManifest);
         CHECK(xs::hub::fit_devices(model, tiny_fit(1000), source).dir == packed.dir);  // once
         CHECK(fs::last_write_time(packed.dir / xs::kPackManifest) == made);
+
+        // A pack an earlier convert made (no convert_revision: 1) is made again.
+        nlohmann::json manifest = xs::cfg::read_json(packed.dir / xs::kPackManifest);
+        CHECK(manifest.value("convert_revision", 0) == xs::kConvertRevision);
+        manifest.erase("convert_revision");
+        std::ofstream(packed.dir / xs::kPackManifest) << manifest.dump();
+        CHECK(xs::hub::fit_devices(model, tiny_fit(1000), source).dir == packed.dir);
+        CHECK(xs::cfg::read_json(packed.dir / xs::kPackManifest).value("convert_revision", 0) == xs::kConvertRevision);
 
         // Fits (2 GB), no memory known (cpu-ref's own report), a pack, a local directory: as they are.
         CHECK(xs::hub::fit_devices(model, tiny_fit(uint64_t{2} << 30), source).dir == snapshot);

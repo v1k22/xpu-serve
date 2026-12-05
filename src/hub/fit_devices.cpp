@@ -6,6 +6,7 @@
 #include "backend/backend.h"
 #include "backend/split/split.h"
 #include "io/safetensors.h"
+#include "models/config_util.h"
 #include "models/model.h"
 #include "models/policy.h"
 #include "util/error.h"
@@ -19,6 +20,12 @@ namespace {
 
 double gb(int64_t bytes) {
     return static_cast<double>(bytes) / 1e9;
+}
+
+// A pack convert made as it makes them now (kConvertRevision).
+bool current_pack(const fs::path& dir) {
+    return fs::exists(dir / kPackManifest) &&
+           cfg::read_json(dir / kPackManifest).value("convert_revision", 1) >= kConvertRevision;
 }
 
 std::string device_list(const std::vector<std::string>& devices) {
@@ -85,8 +92,13 @@ ModelSource fit_devices(const ModelSource& model, const FitOptions& o, const Sou
     out.dir = commit_pack(source.cache, model.folder, model.commit, model.dir, "q4", pack_inputs(model.dir),
                           kPackManifest);
     const std::string where = o.devices.empty() ? std::string("the device") : device_list(o.devices);
+    if (fs::exists(out.dir / kPackManifest) && !current_pack(out.dir)) {
+        log::info(model.name, "'s q4 pack in ", out.dir.string(), " was made by an earlier convert (revision ",
+                  cfg::read_json(out.dir / kPackManifest).value("convert_revision", 1), " of ", kConvertRevision,
+                  "): converting again");
+    }
     build_once(
-        out.dir, [&] { return fs::exists(out.dir / kPackManifest); },
+        out.dir, [&] { return current_pack(out.dir); },
         [&](const fs::path& partial) {
             log::info(model.name, "'s weights take ", gb(fit.weight_bytes), " GB on ", where, ", more than it holds (",
                       gb(static_cast<int64_t>(fit.memory_bytes)), " GB): converting them once to a q4 pack in ",
