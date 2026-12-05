@@ -604,6 +604,19 @@ template <typename I>
 void expert_matmul_quant(sycl::queue& q, const float* x, bool per_slot, const QuantWeight& w, const I* idx, float* out,
                          int64_t tokens, int64_t slots, int64_t experts, int64_t n, int64_t k, int32_t* grouping,
                          int64_t xmx_units);
+// The same for many pairs over a pack's q8 / q4 bank on the matrix engines (sycl_expert_gemm.cpp; needs xmx_device):
+// the pairs grouped by expert into passes of up to 32 of an expert's pairs, their rows of x gathered in f16, and each
+// work-group's lanes turning their features' codes straight into DPAS operands, so the bank is read once per pass and
+// never written out. x is read in f16; the codes, scales and biases exactly (a group's scale and bias apply to its
+// sums in f32). Groups 32, 64 and 128, K a multiple of 32, any E and N; x 16-byte aligned. `scratch`
+// (expert_gemm_quant_scratch bytes, 64-byte aligned) holds the grouping, the passes, x in f16 and its sums per group
+// while it runs: pairs * (2 K + 4 max(32, K / group) + 4) bytes and about 12 more a pass.
+// The same bits run to run, whatever the order the pairs are grouped in.
+bool expert_gemm_quant_fits(const QuantWeight& w, int64_t pairs, int64_t experts, int64_t n, int64_t k);
+size_t expert_gemm_quant_scratch(int64_t pairs, int64_t experts, int64_t k, int64_t group);
+template <typename I>
+void expert_gemm_quant(sycl::queue& q, const float* x, bool per_slot, const QuantWeight& w, const I* idx, float* out,
+                       int64_t tokens, int64_t slots, int64_t experts, int64_t n, int64_t k, void* scratch);
 // out [N, K] = dequant(w) as f16 or f32, for the GEMM path.
 template <typename T>
 void dequantize(sycl::queue& q, const QuantWeight& w, T* out, int64_t n, int64_t k);

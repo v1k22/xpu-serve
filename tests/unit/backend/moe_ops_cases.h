@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <vector>
@@ -219,6 +220,75 @@ inline void expert_matmul_quantized(const Env& env) {
             }
         }
     }
+    }
+}
+
+// Q8 / Q4 banks over many pairs (on SYCL at f16, past kExpertPairsDirect: the grouped GEMM on the matrix engines in
+// passes of up to 32 of an expert's pairs): experts with 5, 3, 12, 31, 33, 70 and 102 pairs, so passes of 1, 2 and 4
+// row tiles and experts over several; groups 32, 64 and 128, AWQ
+// input scales; K in whole steps of the codes and past them (2080: 65 groups; 96 at q8), a group over two steps (q8 at
+// 128); N past a work-group's 256 features and short of a tile of 16. A second run of the same
+// session gives the same bits (the pairs are grouped in no fixed order).
+struct PassCase {
+    DType format;
+    int64_t group, n, k;
+    bool awq;
+};
+
+inline void expert_matmul_quantized_passes(const Env& env) {
+    TensorRng rng(37);
+    const std::vector<int64_t> counts{5, 3, 12, 31, 33, 70, 102};
+    const auto experts = static_cast<int64_t>(counts.size());
+    const int64_t slots = 2;
+    std::vector<int32_t> idx;
+    for (int64_t e = 0; e < experts; ++e)
+        idx.insert(idx.end(), static_cast<size_t>(counts[static_cast<size_t>(e)]), static_cast<int32_t>(e));
+    for (size_t i = idx.size() - 1, state = 777; i > 0; --i) {  // any fixed order that mixes the experts
+        state = state * 1103515245u + 12345u;
+        std::swap(idx[i], idx[(state >> 8) % (i + 1)]);
+    }
+    const std::vector<int64_t> idx64(idx.begin(), idx.end());
+    const auto tokens = static_cast<int64_t>(idx.size()) / slots;
+    const HostTensor ids = ids_i32({tokens, slots}, idx);
+    for (const PassCase c : {PassCase{DType::Q4, 32, 272, 2080, false}, PassCase{DType::Q4, 64, 40, 512, true},
+                             PassCase{DType::Q4, 128, 24, 1024, true}, PassCase{DType::Q8, 32, 40, 512, false},
+                             PassCase{DType::Q8, 128, 40, 1024, false}, PassCase{DType::Q8, 32, 300, 96, true}}) {
+        CAPTURE(dtype_name(c.format));
+        CAPTURE(c.group);
+        CAPTURE(c.n);
+        CAPTURE(c.k);
+        CAPTURE(c.awq);
+        const HostTensor dense =
+            rng.uniform(DType::F32, {experts, c.n, c.k}, 1.0f / std::sqrt(static_cast<float>(c.k)));
+        quant::Quantized q = quant::quantize(dense.view(), c.format, c.group);
+        if (c.awq) {
+            q.input_scales.resize(static_cast<size_t>(c.k));
+            for (int64_t col = 0; col < c.k; ++col)
+                q.input_scales[static_cast<size_t>(col)] = 0.5f + static_cast<float>((col * 37) % 101) / 100.0f;
+        }
+        MemoryWeights w;
+        w.add_quantized("w", std::move(q));
+        const HostTensor x2 = rng.uniform(DType::F32, {tokens, c.k});
+        const HostTensor x3 = rng.uniform(DType::F32, {tokens, slots, c.k});
+        Graph g;
+        const Value i = g.input("idx", DType::I32, {kT, slots});
+        g.output("shared", g.expert_matmul(g.input("x2", DType::F32, {kT, c.k}), g.weight(w, "w"), i));
+        g.output("per_slot", g.expert_matmul(g.input("x3", DType::F32, {kT, slots, c.k}), g.weight(w, "w"), i));
+        const std::unique_ptr<Session> s = env.compile(g, w);
+        const TensorMap inputs{{"idx", ids}, {"x2", x2}, {"x3", x3}};
+        TensorMap out, again;
+        s->run(inputs, out);
+        s->run(inputs, again);
+        const Tensor64 w64 = to_f64(w.tensor("w"));
+        CHECK(all_close(out.at("shared"), ref::expert_matmul(to_f64(x2), w64, idx64, slots), env.mm_atol,
+                        env.mm_rtol));
+        CHECK(all_close(out.at("per_slot"), ref::expert_matmul(to_f64(x3), w64, idx64, slots), env.mm_atol,
+                        env.mm_rtol));
+        for (const char* name : {"shared", "per_slot"}) {
+            const HostTensor& a = out.at(name);
+            const HostTensor& b = again.at(name);
+            CHECK(std::memcmp(a.data<float>(), b.data<float>(), static_cast<size_t>(a.numel()) * sizeof(float)) == 0);
+        }
     }
 }
 

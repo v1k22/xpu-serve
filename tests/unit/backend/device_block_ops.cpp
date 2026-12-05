@@ -231,9 +231,9 @@ TEST_SUITE("device ops") {
                     o.extra["gemv"] = mode.gemv;
                     // up to 64 pairs: an expert's pairs as the rows of a GEMV on the matrix engines, 1, 2 or 4 at a
                     // time by the tokens (-3: every pair on one expert, more than the rows of a GEMV), or with
-                    // gemv=vector a GEMV a pair; 80 and 280: an expert's pairs in passes on the matrix engines, or
-                    // with gemv=vector (and for the formats a pack's kernels read) grouped by expert and a GEMM per
-                    // expert
+                    // gemv=vector a GEMV a pair; 80 and 280: an expert's pairs in passes on the matrix engines (the
+                    // formats a pack's kernels read: the pack's grouped GEMM), or with gemv=vector grouped by expert
+                    // and a GEMM per expert
                     for (const int64_t step : {1, 2, 3, -3, 8, 40, 140}) {
                         CAPTURE(step);
                         const int64_t tokens = std::abs(step);
@@ -254,8 +254,9 @@ TEST_SUITE("device ops") {
                             dev::run(g, w, {{"idx", test::make_tensor(DType::I32, {tokens, slots}, idx)}, {"x2", x2},
                                             {"x3", x3}}, o);
                         // the GEMVs read the exact values, and but for the one on the matrix engines x in f32; a
-                        // GEMM, or block=f16, the weight rounded to the session's precision
-                        const bool f16_x = mode.gemv == "auto" && !pack_kernels(f);
+                        // GEMM, or block=f16, the weight rounded to the session's precision; past 64 pairs the pack's
+                        // grouped GEMM the exact values and x in f16
+                        const bool f16_x = mode.gemv == "auto" && (!pack_kernels(f) || tokens * slots > 64);
                         const bool exact = mode.block == "auto" && tokens * slots < 256 && !f16_x;
                         const dev::Tolerance tol = exact ? dev::Tolerance{2e-5 * scale, 2e-5}
                                                          : dev::tolerance({2e-5 * scale, 2e-5}, {3e-3 * scale, 3e-3});

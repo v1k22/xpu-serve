@@ -724,6 +724,10 @@ void expert_matmul_bank(sycl::queue& q, Scratch& scratch, const float* x, bool p
     } else if (w.block != nullptr && xmx_units > 0 && expert_gemm_block_xmx_fits(*w.block, pairs, k)) {
         expert_gemm_block_xmx(q, x, per_slot, *w.block, idx, out, tokens, slots, experts, n, k, xmx_units,
                               scratch.get(expert_gemm_block_xmx_scratch(pairs, experts, k)));
+    } else if (xmx_units > 0 && expert_gemm_quant_fits(w, pairs, experts, n, k) &&
+               reinterpret_cast<uintptr_t>(x) % 16 == 0) {
+        expert_gemm_quant(q, x, per_slot, w, idx, out, tokens, slots, experts, n, k,
+                          scratch.get(expert_gemm_quant_scratch(pairs, experts, k, w.group)));
     } else if (pairs < kExpertPairsGemm) {
         auto* grouping = static_cast<int32_t*>(scratch.get(expert_grouping_bytes(pairs, experts)));
         expert_matmul_quant(q, x, per_slot, w, idx, out, tokens, slots, experts, n, k, grouping, xmx_units);

@@ -74,11 +74,12 @@ void matmul_quant_parts(sycl::queue& q, Scratch& scratch, const X* x, const Quan
                         int64_t k, const QuantMatmulPlan& plan);
 
 // ExpertMatMul over a quantized bank (expert_matmul_quant's contract) along the path its pairs take. Up to
-// kExpertPairsDirect: expert_matmul_quant's launch with no grouping before it. Beyond, a GGUF block format on the
-// matrix engines is read in passes of an expert's pairs (expert_gemm_block_xmx), whatever their number. Any other
-// bank: the grouped GEMV of expert_matmul_quant, or from kExpertPairsGemm pairs up oneMKL, each expert's input rows
-// gathered, the bank dequantized (to f16, or f32 in f32 precision) in runs of at most kExpertDequantBytes, and
-// every expert's GEMM in one grouped gemm_batch.
+// kExpertPairsDirect: expert_matmul_quant's launch with no grouping before it. Beyond, on the matrix engines, a GGUF
+// block format is read in passes of an expert's pairs (expert_gemm_block_xmx), and so is a pack's q8 / q4
+// (expert_gemm_quant), whatever their number. Any other bank (f32 precision, a shape those do not take): the
+// grouped GEMV of expert_matmul_quant, or from kExpertPairsGemm pairs up oneMKL, each expert's input rows gathered,
+// the bank dequantized (to f16, or f32 in f32 precision) in runs of at most kExpertDequantBytes, and every expert's
+// GEMM in one grouped gemm_batch.
 inline constexpr int64_t kExpertPairsGemm = 256;
 inline constexpr size_t kExpertDequantBytes = size_t{256} << 20;
 template <typename I>

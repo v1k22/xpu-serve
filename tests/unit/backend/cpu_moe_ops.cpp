@@ -24,6 +24,9 @@ TEST_SUITE("cpu-ref moe ops") {
     TEST_CASE("quantized expert banks (q8, q4): few pairs and pairs grouped by expert") {
         xs::test::moe::expert_matmul_quantized(cpu_env());
     }
+    TEST_CASE("quantized expert banks over many pairs: passes of every size, groups, AWQ, the same bits twice") {
+        xs::test::moe::expert_matmul_quantized_passes(cpu_env());
+    }
     TEST_CASE("moe block: softmax router, renormalized top-k") {
         xs::test::moe::moe_block(cpu_env(), xs::blocks::Router::Softmax, false);
     }
