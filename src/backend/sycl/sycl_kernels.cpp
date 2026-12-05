@@ -957,12 +957,14 @@ void gemv_quant_q(sycl::queue& q, const float* x, const QuantParts& parts, int64
     }
 }
 
+constexpr int64_t kShortGemvRow = 1024;  // columns
+
 // One work-group per (pair, block of kQSgPerWg * R rows).
-template <QuantCode QC, bool AWQ, typename I>
+template <QuantCode QC, bool AWQ, int R, typename I>
 void expert_quant_pairs_t(sycl::queue& q, const float* x, bool per_slot, QuantWeight w, const I* idx, float* out,
                           int64_t pairs, int64_t slots, int64_t experts, int64_t n, int64_t k) {
     using Shape = QuantGemvShape<quant_nibbles(QC), 1, AWQ>;
-    constexpr int kQRows = Shape::kRows;
+    constexpr int kQRows = R;
     constexpr int64_t kRowsPerWg = kQSgPerWg * kQRows;
     const int64_t blocks = ceil_div(n, kRowsPerWg);
     syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(pairs * blocks * kQSgPerWg * kSubGroup),
@@ -1288,6 +1290,178 @@ void topk_wide_rows(sycl::queue& q, const float* x, float* values, int32_t* indi
     });
 }
 
+// Rows up to kTopkLanesWidth wide: a sub-group a row, lane l holding elements l + 16 j in registers (PER of them). Each
+// of the k picks is every lane's best after the previous pick in the order (larger value first, lower index among
+// equals; a NaN counts as the lowest value), then the sub-group's: no local memory, no barrier.
+constexpr int64_t kTopkLanesWidth = 64 * kSubGroup;
+
+template <int PER>
+void topk_lanes_t(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width,
+                  int64_t k) {
+    syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(rows * kSubGroup), kSubGroup),
+                      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+        constexpr float kLowest = -std::numeric_limits<float>::infinity();
+        const sycl::sub_group sg = it.get_sub_group();
+        const auto r = static_cast<int64_t>(it.get_group(0));
+        const auto lane = static_cast<int32_t>(sg.get_local_linear_id());
+        const float* xr = x + r * width;
+        const auto w = static_cast<int32_t>(width);
+        // Every load made and every choice a select, no branch: the loads go out together.
+        float o[PER];  // the order's value: NaN as the lowest
+        #pragma unroll
+        for (int j = 0; j < PER; ++j) {
+            const int32_t i = lane + kSubGroup * j;
+            const float v = xr[sycl::min(i, w - 1)];
+            o[j] = (i < w) & (v == v) ? v : kLowest;
+        }
+        float prev_v = std::numeric_limits<float>::infinity();
+        int32_t prev_i = -1;
+        for (int64_t pick = 0; pick < k; ++pick) {
+            float best_v = kLowest;
+            int32_t best_i = w;
+            #pragma unroll
+            for (int j = 0; j < PER; ++j) {
+                const int32_t i = lane + kSubGroup * j;
+                const bool after_prev = (o[j] < prev_v) | ((o[j] == prev_v) & (i > prev_i));
+                const bool better = (best_i == w) | (o[j] > best_v);  // in index order: equals keep the first
+                const bool take = (i < w) & after_prev & better;
+                best_v = take ? o[j] : best_v;
+                best_i = take ? i : best_i;
+            }
+            const float v = sycl::reduce_over_group(sg, best_v, sycl::maximum<float>());
+            const int32_t i = sycl::reduce_over_group(sg, best_i < w && best_v == v ? best_i : w,
+                                                      sycl::minimum<int32_t>());
+            if (lane == 0) {
+                values[r * k + pick] = v > kLowest ? v : xr[i];  // a NaN or -inf as the row holds it
+                indices[r * k + pick] = i;
+            }
+            prev_v = v;
+            prev_i = i;
+        }
+    });
+}
+
+// The order of the picks on registers: a before b (the larger value, the lower index among equals).
+template <int N>
+inline bool topk_before(const float (&v)[N], const int32_t (&ix)[N], int a, int b) {
+    return (v[a] > v[b]) | ((v[a] == v[b]) & (ix[a] < ix[b]));
+}
+template <int N>
+inline void topk_order(float (&v)[N], int32_t (&ix)[N], int a, int b) {  // a before b afterwards
+    const bool swap = topk_before(v, ix, b, a);
+    const float va = v[a], vb = v[b];
+    const int32_t ia = ix[a], ib = ix[b];
+    v[a] = swap ? vb : va;
+    v[b] = swap ? va : vb;
+    ix[a] = swap ? ib : ia;
+    ix[b] = swap ? ia : ib;
+}
+// Bitonic: a whole sort of N, or (MERGE) a bitonic sequence of N into order.
+template <bool MERGE, int N>
+inline void topk_bitonic(float (&v)[N], int32_t (&ix)[N]) {
+    #pragma unroll
+    for (int size = MERGE ? N : 2; size <= N; size *= 2) {
+        #pragma unroll
+        for (int stride = size / 2; stride > 0; stride /= 2) {
+            #pragma unroll
+            for (int a = 0; a < N; ++a) {
+                const int b = a ^ stride;
+                if (b < a) continue;
+                if (MERGE || (a & size) == 0) {
+                    topk_order(v, ix, a, b);
+                } else {
+                    topk_order(v, ix, b, a);
+                }
+            }
+        }
+    }
+}
+
+// Rows up to 16 * PER wide and k <= L: a sub-group a row; each lane sorts its elements (l + 16 j) in registers and
+// keeps its first L, then four butterfly stages merge every lane's list with its partner's (the partner's reversed
+// beside it, the better of each pair, a bitonic merge), so that every lane ends with the row's first L. A handful of
+// shuffles where picking k one after another took two reductions each; every choice a select, no branch.
+template <int PER, int L>
+void topk_merge_t(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width,
+                  int64_t k) {
+    syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(rows * kSubGroup), kSubGroup),
+                      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+        constexpr int N = PER > L ? PER : L;
+        constexpr float kLowest = -std::numeric_limits<float>::infinity();
+        const sycl::sub_group sg = it.get_sub_group();
+        const auto r = static_cast<int64_t>(it.get_group(0));
+        const auto lane = static_cast<int32_t>(sg.get_local_linear_id());
+        const float* xr = x + r * width;
+        const auto w = static_cast<int32_t>(width);
+        float v[N];  // the order's value: NaN as the lowest
+        int32_t ix[N];
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const int32_t i = lane + kSubGroup * j;
+            const bool in = (j < PER) & (i < w);
+            const float e = xr[sycl::min(i, w - 1)];
+            v[j] = in & (e == e) ? e : kLowest;
+            ix[j] = in ? i : std::numeric_limits<int32_t>::max();
+        }
+        topk_bitonic<false>(v, ix);
+        float m[L];
+        int32_t mi[L];
+        #pragma unroll
+        for (int j = 0; j < L; ++j) {
+            m[j] = v[j];
+            mi[j] = ix[j];
+        }
+        #pragma unroll
+        for (int s = 1; s < kSubGroup; s *= 2) {
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                const float pv = sycl::permute_group_by_xor(sg, m[L - 1 - j], s);
+                const int32_t pi = sycl::permute_group_by_xor(sg, mi[L - 1 - j], s);
+                const bool keep = (m[j] > pv) | ((m[j] == pv) & (mi[j] < pi));
+                v[j] = keep ? m[j] : pv;
+                ix[j] = keep ? mi[j] : pi;
+            }
+            float c[L];
+            int32_t ci[L];
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                c[j] = v[j];
+                ci[j] = ix[j];
+            }
+            topk_bitonic<true>(c, ci);
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                m[j] = c[j];
+                mi[j] = ci[j];
+            }
+        }
+        if (lane == 0) {
+            #pragma unroll
+            for (int j = 0; j < L; ++j) {
+                if (j < k) {
+                    values[r * k + j] = m[j] > kLowest ? m[j] : xr[mi[j]];  // a NaN or -inf as the row holds it
+                    indices[r * k + j] = mi[j];
+                }
+            }
+        }
+    });
+}
+
+void topk_lanes(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width,
+                int64_t k) {
+    const int64_t per = ceil_div(width, kSubGroup);
+    if (per <= 16 && k <= 16) {
+        const auto run = [&]<int PER>() {
+            k <= 8 ? topk_merge_t<PER, 8>(q, x, values, indices, rows, width, k)
+                   : topk_merge_t<PER, 16>(q, x, values, indices, rows, width, k);
+        };
+        return per <= 4 ? run.template operator()<4>() : run.template operator()<16>();
+    }
+    if (per <= 4) return topk_lanes_t<4>(q, x, values, indices, rows, width, k);
+    if (per <= 16) return topk_lanes_t<16>(q, x, values, indices, rows, width, k);
+    return topk_lanes_t<64>(q, x, values, indices, rows, width, k);
+}
+
 size_t topk_scratch(int64_t rows, int64_t width) {
     if (!topk_wide(rows, width)) return 0;
     return static_cast<size_t>(rows * topk_blocks_per_lane(width) * kSubGroup) * (sizeof(float) + sizeof(int32_t));
@@ -1406,6 +1580,10 @@ void topk(sycl::queue& q, const float* x, float* values, int32_t* indices, int64
     if (topk_wide(rows, width)) {
         XS_CHECK(scratch != nullptr && reinterpret_cast<uintptr_t>(scratch) % 64 == 0, "sycl topk: no scratch");
         topk_wide_rows(q, x, values, indices, rows, width, k, scratch);
+        return;
+    }
+    if (width <= kTopkLanesWidth && k <= width) {
+        topk_lanes(q, x, values, indices, rows, width, k);
         return;
     }
     if (width >= kTopkGroupWidth && rows <= 64) {
@@ -2405,8 +2583,14 @@ void expert_matmul_quant(sycl::queue& q, const float* x, bool per_slot, const Qu
     }
     const int64_t pairs = tokens * slots;
     if (pairs <= kExpertPairsDirect || grouping == nullptr) {
+        // Short rows (a sub-group's lanes cover one in a load or two): more rows a sub-group, so that what a
+        // sub-group costs beside streaming its rows (the reductions, the stores) is shared by more of them.
         quant_dispatch(w, [&]<QuantCode QC, bool AWQ>() {
-            expert_quant_pairs_t<QC, AWQ>(q, x, per_slot, w, idx, out, pairs, slots, experts, n, k);
+            constexpr int kRows = QuantGemvShape<quant_nibbles(QC), 1, AWQ>::kRows;
+            k <= kShortGemvRow ? expert_quant_pairs_t<QC, AWQ, 4, I>(q, x, per_slot, w, idx, out, pairs, slots, experts,
+                                                                     n, k)
+                               : expert_quant_pairs_t<QC, AWQ, kRows, I>(q, x, per_slot, w, idx, out, pairs, slots,
+                                                                         experts, n, k);
         });
         return;
     }
