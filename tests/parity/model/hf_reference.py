@@ -11,8 +11,9 @@ config names one: auto_map) and writes, per prompt:
   * the top-5 token ids at every prompt position,
   * the greedy continuation (--gen tokens, stop tokens included if hit; plain argmax, whatever repetition penalty the
     checkpoint's generation config asks for),
-  * with an MTP head (Qwen3.5 mtp.*, wired as vLLM's Qwen3.5 MTP): its logits after the prompt's pairs and the first
-    greedy token (<name>.mtp_logits.bin) and the 3 drafts it chains from there;
+  * with an MTP head (Qwen3.5 mtp.*, wired as vLLM's Qwen3.5 MTP; Qwen4's as llama.cpp's qwen4exp graph_mtp): its
+    logits after the prompt's pairs and the first greedy token (<name>.mtp_logits.bin) and the 3 drafts it chains from
+    there;
   * with --assistant <dir> (a Gemma 4 assistant checkpoint): the same for the assistant, as transformers'
     SinglePositionMultiTokenCandidateGenerator drafts after the prompt.
 
@@ -86,16 +87,10 @@ def build_prompts(tok):
     return prompts
 
 
-def load_mtp(model, model_dir):
-    """vLLM's Qwen3.5 MTP head from the checkpoint's mtp.* weights, built from the target's own layer classes, as a
-    function (next tokens [T], target hidden [T, H], positions [T] or [3, T] on three axes, and optionally the
-    tokens' input rows [T, H] in place of their embeddings: an image's) -> (normed outputs [T, H], last-row logits);
-    None when the checkpoint has no head."""
-    import torch.nn as nn
+def read_mtp_weights(model_dir):
+    """The checkpoint's mtp.* tensors in float32, without the prefix."""
     from safetensors import safe_open
 
-    if model.config.model_type.startswith("qwen4"):
-        return None  # Qwen4's MTP head is its own (transformers has none); its reference is llama.cpp's
     index = os.path.join(model_dir, "model.safetensors.index.json")
     if os.path.exists(index):
         with open(index) as f:
@@ -108,8 +103,22 @@ def load_mtp(model, model_dir):
             for name in f.keys():
                 if name.startswith("mtp."):
                     sd[name[len("mtp."):]] = f.get_tensor(name).float()
+    return sd
+
+
+def load_mtp(model, model_dir):
+    """The checkpoint's MTP head as (target, forward): target(ids) gives the rows the head reads of the target for a
+    prompt [T, width]; forward(next tokens [T], those rows, positions [T] or [3, T] on three axes, and optionally the
+    tokens' input rows [T, H] in place of their embeddings: an image's) gives (the head's rows a chained draft reads
+    [T, width], last-row logits). Qwen3.5: vLLM's Qwen3.5 MTP, built from the target's own layer classes; Qwen4:
+    load_qwen4_mtp. None when the checkpoint has no head."""
+    import torch.nn as nn
+
+    sd = read_mtp_weights(model_dir)
     if not sd:
         return None
+    if model.config.model_type.startswith("qwen4"):
+        return load_qwen4_mtp(model, sd)
     lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
     cfg = model.config.text_config if hasattr(model.config, "text_config") else model.config
     hidden = cfg.hidden_size
@@ -136,13 +145,69 @@ def load_mtp(model, model_dir):
         out = head["norm"](x)[0]
         return out, model.lm_head(out[-1:]).float()[0]
 
-    return lm, forward
+    def target(ids):  # the state after the final norm
+        return lm(input_ids=torch.tensor([ids])).last_hidden_state[0]
+
+    return target, forward
 
 
-def mtp_case(lm, mtp, ids, first, k=3):
+def load_qwen4_mtp(model, sd):
+    """Qwen4's MTP head (transformers has none), op for op as llama.cpp's qwen4exp graph_mtp computes it (with #33778:
+    the hidden norm over the whole row, as vLLM's and SGLang's heads), on transformers' Qwen4 classes. It reads the
+    target's last-layer streams h (t_h_nextn: [T, streams * hidden], before the final mix). hn = rmsnorm(h) (1 + hnorm)
+    over the whole row, then per stream s: x_s = fc_embedding(rmsnorm(e) (1 + enorm)) + fc_hidden(hn_s), which is
+    eh_proj over [e_norm; hn_s]; then the layer mtp.layers.0 inside those streams (Qwen4MoeTextDecoderLayer: the gated
+    residual's two branches, sparse attention with its indexer, the experts), whose streams a chained draft reads as
+    its h; then the head's own final mix (mtp.hyper_connection_mixer, a gated residual without the write) into
+    lm_head. The layer runs over every pair of the sequence at once with transformers' compression mask, as the
+    target's layers do."""
+    import copy
+    import torch.nn as nn
+    from transformers.masking_utils import create_compression_mask
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
+
+    lm = model.model.language_model if hasattr(model.model, "language_model") else model.model
+    cfg = model.config.get_text_config()
+    layer = copy.deepcopy(cfg)  # the head's layer: sparse attention (mtp.layer_types), no n-gram embedding
+    layer.num_hidden_layers, layer.layer_types, layer.ple_layer_ids = 1, ["indexed_attention"], []
+    hidden, streams = cfg.hidden_size, cfg.hc_count
+    head = nn.ModuleDict({
+        "layers": nn.ModuleList([q4.Qwen4MoeTextDecoderLayer(layer, 0)]),
+        "fc_embedding": nn.Linear(hidden, hidden, bias=False),
+        "fc_hidden": nn.Linear(hidden, hidden, bias=False),
+        "pre_fc_norm_embedding": q4.Qwen4MoeTextRMSNorm(hidden, eps=cfg.rms_norm_eps),
+        "pre_fc_norm_hidden": q4.Qwen4MoeTextRMSNorm(streams * hidden, eps=cfg.rms_norm_eps),
+        "hyper_connection_mixer": q4.Qwen4MoeTextGatedResidual(layer, use_combine=False),
+    }).float().eval()
+    head.load_state_dict(sd, strict=True)
+
+    captured = {}
+    lm.hyper_connection_mixer.register_forward_pre_hook(lambda module, args: captured.update(streams=args[0]))
+
+    def target(ids):  # t_h_nextn: the streams the final mix reads
+        lm(input_ids=torch.tensor([ids]))
+        return captured["streams"][0]
+
+    def forward(tokens, hidden_rows, positions, embeds=None):
+        t = tokens.shape[0]
+        rows = lm.embed_tokens(tokens) if embeds is None else embeds
+        e = head["fc_embedding"](head["pre_fc_norm_embedding"](rows))
+        h = head["fc_hidden"](head["pre_fc_norm_hidden"](hidden_rows).view(t, streams, hidden))
+        x = (e[:, None, :] + h).reshape(1, t, streams * hidden)
+        axes = positions.view(1, 1, -1).expand(3, 1, -1) if positions.dim() == 1 else positions.view(3, 1, -1)
+        pe = lm.rotary_emb(x, axes)
+        mask = create_compression_mask(config=layer, inputs_embeds=x, attention_mask=None, cache=None)
+        x = head["layers"][0](x, position_embeddings=pe, attention_mask=mask)
+        mixed = head["hyper_connection_mixer"](x)[0]
+        return x[0], model.lm_head(mixed[-1:]).float()[0]
+
+    return target, forward
+
+
+def mtp_case(target, mtp, ids, first, k=3):
     """The head over the prompt's pairs (h_i, token i + 1) with the first greedy token, then k chained drafts."""
     with torch.no_grad():
-        hidden = lm(input_ids=torch.tensor([ids])).last_hidden_state[0]  # post-norm
+        hidden = target(ids)
         tokens = torch.tensor(ids[1:] + [first])
         positions = torch.arange(len(ids))
         drafts, logits0 = [], None

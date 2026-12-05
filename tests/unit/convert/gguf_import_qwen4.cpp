@@ -293,6 +293,13 @@ TEST_SUITE("gguf import qwen4") {
         MESSAGE("imported pack against its twin: largest logit difference " << gap << " of the largest logit");
         CHECK(gap < 1e-6);
         CHECK(greedy(*model, 8) == greedy(*twin, 8));
+        // The MTP head drafts alike: its input projection whole (mtp.fc, the file's eh_proj) and the twin's two.
+        const LoadOptions spec{.speculation = true, .draft_shortlist = 0};
+        const xs::test::Drafts drafted = xs::test::drafts(*load_model(pack, spec), kPrompt);
+        const xs::test::Drafts twin_drafts = xs::test::drafts(*load_model(work.path / "twin", spec), kPrompt);
+        MESSAGE("drafts: " << drafted.tokens[0] << " " << drafted.tokens[1] << " " << drafted.tokens[2]);
+        CHECK(relative_gap({drafted.logits}, {twin_drafts.logits}) < 1e-6);
+        CHECK(drafted.tokens == twin_drafts.tokens);
         // The prompt is long enough for the indexer's choice to matter: the twin read as causal attention differs.
         LoadOptions dense;
         dense.max_context = 19;

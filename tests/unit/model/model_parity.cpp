@@ -100,7 +100,8 @@ TEST_CASE("the drafter matches the reference (MTP head or assistant)" * doctest:
     auto model = xs::load_model(*xs::test::model_dir(), {.vision = false,
                                                          .speculation = true,
                                                          .drafter = env_or("XS_TEST_DRAFTER_DIR", ""),
-                                                         .draft_shortlist = 0});
+                                                         .draft_shortlist = 0,
+                                                         .max_context = parity_options().max_context});
     const xs::Speculation* spec = model->speculation();
     REQUIRE(spec != nullptr);
     xs::SessionOptions options = parity_options();
@@ -188,8 +189,11 @@ TEST_CASE("an MTP head's shortlist: the whole head's logits over its candidates"
     const bool f32 = env_or("XS_PARITY_PRECISION", "f32") == "f32";
     // One session at a time (a model's weights may fill the device): the whole head's logits first, then the shortlist.
     const auto draft_outputs = [&](int64_t shortlist) {
-        auto model = xs::load_model(*xs::test::model_dir(),
-                                    {.vision = false, .speculation = true, .drafter = "", .draft_shortlist = shortlist});
+        auto model = xs::load_model(*xs::test::model_dir(), {.vision = false,
+                                                             .speculation = true,
+                                                             .drafter = "",
+                                                             .draft_shortlist = shortlist,
+                                                             .max_context = parity_options().max_context});
         const xs::Speculation* spec = model->speculation();
         REQUIRE(spec != nullptr);
         xs::SessionOptions options = parity_options();

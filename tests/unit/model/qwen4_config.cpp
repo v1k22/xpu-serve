@@ -108,6 +108,41 @@ TEST_CASE("qwen4 config: its keys elsewhere, and what it does not implement, ref
     }
 }
 
+TEST_CASE("qwen4 config: the MTP head's settings in the release's spelling and transformers', refusals by name") {
+    json release = qwen4_config();
+    release["text_config"]["mtp"] = {{"hybrid", true},
+                                     {"layer_types", {"full_attention"}},
+                                     {"mtp_use_hidden_state_from_layer", nullptr},
+                                     {"num_hidden_layers", 1},
+                                     {"rope_theta", 10000000}};
+    CHECK(xs::qwen3_5::parse_config(release).mtp_layers == 1);
+    // transformers' Qwen4MoeTextConfig writes num_mtp_layers and mtp_layer_types (null without a head).
+    json saved = qwen4_config();
+    saved["text_config"].erase("mtp_num_hidden_layers");
+    saved["text_config"]["num_mtp_layers"] = nullptr;
+    saved["text_config"]["mtp_layer_types"] = nullptr;
+    CHECK(xs::qwen3_5::parse_config(saved).mtp_layers == 0);
+    saved["text_config"]["num_mtp_layers"] = 1;
+    saved["text_config"]["mtp_layer_types"] = {"indexed_attention"};
+    CHECK(xs::qwen3_5::parse_config(saved).mtp_layers == 1);
+    struct Case {
+        const char* key;
+        json value;
+        const char* error;
+    };
+    for (const Case& k : {Case{"hybrid", false, "hybrid"}, Case{"layer_types", {"linear_attention"}, "layer type"},
+                          Case{"mtp_use_hidden_state_from_layer", 20, "mtp_use_hidden_state_from_layer"},
+                          Case{"num_hidden_layers", 2, "num_hidden_layers"}, Case{"rope_theta", 10000, "rope_theta"},
+                          Case{"share_lm_head", true, "share_lm_head"}}) {
+        CAPTURE(k.key);
+        json config = release;
+        config["text_config"]["mtp"][k.key] = k.value;
+        CHECK_THROWS_WITH_AS(xs::qwen3_5::parse_config(config), doctest::Contains(k.error), xs::Error);
+    }
+    saved["text_config"]["mtp_layer_types"] = {"linear_attention"};
+    CHECK_THROWS_WITH_AS(xs::qwen3_5::parse_config(saved), doctest::Contains("mtp_layer_types"), xs::Error);
+}
+
 TEST_CASE("qwen4 n-gram hashing: transformers' constants and row ids, across an end-of-text and a history") {
     const xs::qwen3_5::Config c = xs::qwen3_5::parse_config(qwen4_config());
     const xs::qwen3_5::NgramHash hash(c.ngram, c.vocab_size);

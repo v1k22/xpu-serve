@@ -6,7 +6,7 @@
 // several times (loop_settings) and manifold-constrained hyper-connections inside it (mhc). And Qwen4 ("qwen4_moe",
 // transformers models/qwen4_moe/modeling_qwen4_moe.py; docs/decisions/0045): the MoE decoder inside gated residual
 // streams in every layer, an n-gram embedding added before one layer, a sigmoid gate on linear attention's output
-// norm, no final norm.
+// norm, no final norm; its MTP head (llama.cpp's qwen4exp graph_mtp) reads the last layer's streams.
 //
 // A hybrid decoder: most layers are Gated DeltaNet linear attention (a causal depthwise conv over q, k, v, then the
 // gated delta rule with a fixed-size state per sequence), every `full_attention_interval`-th layer is gated full

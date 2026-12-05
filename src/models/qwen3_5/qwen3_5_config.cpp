@@ -66,6 +66,58 @@ void parse_loop(const nlohmann::json& root, Config& c) {
              end, ")");
 }
 
+// The layer kinds of Qwen4's MTP head (`what`, an array of `layers` names): sparse attention, the only kind it has.
+void check_mtp_layer_types(const nlohmann::json& types, int64_t layers, const std::string& what) {
+    XS_CHECK(types.is_array() && static_cast<int64_t>(types.size()) == layers, what, " must list the ", layers,
+             " layers of the MTP head");
+    for (const auto& lt : types) {
+        const std::string s = lt.is_string() ? lt.get<std::string>() : lt.dump();
+        if (s != "full_attention" && s != "indexed_attention") {
+            fail(what, ": layer type '", s, "' is not supported (the MTP head's layers are sparse attention)");
+        }
+    }
+}
+
+// Qwen4's MTP head settings: its layer count (mtp_num_hidden_layers, the release's; num_mtp_layers, as transformers
+// writes it) and text_config's mtp (the release's) or mtp_layer_types (transformers'): layers of sparse attention
+// reading the last layer's streams, at the decoder's rotary base.
+void parse_qwen4_mtp(const nlohmann::json& t, const std::string& where, Config& c) {
+    const auto given = [&](const char* key) { return t.contains(key) && !t.at(key).is_null(); };
+    if (given("num_mtp_layers")) {
+        const int64_t n = cfg::get_int(t, "num_mtp_layers", where);
+        XS_CHECK(!given("mtp_num_hidden_layers") || n == c.mtp_layers, where, ": num_mtp_layers ", n,
+                 " but mtp_num_hidden_layers ", c.mtp_layers);
+        c.mtp_layers = n;
+    }
+    if (given("mtp_layer_types")) {
+        check_mtp_layer_types(t.at("mtp_layer_types"), c.mtp_layers, where + " mtp_layer_types");
+    }
+    if (!given("mtp")) return;
+    const nlohmann::json& m = t.at("mtp");
+    const std::string mw = where + " mtp";
+    XS_CHECK(m.is_object(), mw, " must be an object");
+    static const std::vector<std::string> known = {"hybrid", "layer_types", "mtp_use_hidden_state_from_layer",
+                                                   "num_hidden_layers", "rope_theta"};
+    for (const auto& [key, value] : m.items()) {
+        if (std::find(known.begin(), known.end(), key) == known.end()) fail(mw, ": unknown key '", key, "'");
+    }
+    if (!cfg::get_bool_or(m, "hybrid", true, mw)) fail(mw, ": hybrid false is not supported");
+    if (m.contains("mtp_use_hidden_state_from_layer") && !m.at("mtp_use_hidden_state_from_layer").is_null()) {
+        fail(mw, ": mtp_use_hidden_state_from_layer is not supported (the head reads the last layer's streams)");
+    }
+    const int64_t layers = cfg::get_int_or(m, "num_hidden_layers", c.mtp_layers, mw);
+    if (!given("mtp_num_hidden_layers") && !given("num_mtp_layers")) c.mtp_layers = layers;
+    XS_CHECK(layers == c.mtp_layers, mw, ": num_hidden_layers ", layers, " but the config's MTP layers ", c.mtp_layers);
+    if (m.contains("layer_types")) check_mtp_layer_types(m.at("layer_types"), layers, mw + " layer_types");
+    // llama.cpp's head and SGLang's rotate at the decoder's base.
+    const double theta = m.contains("rope_theta") && !m.at("rope_theta").is_null()
+                             ? cfg::get_float(m, "rope_theta", mw)
+                             : c.rope_theta;
+    if (theta != c.rope_theta) {
+        fail(mw, ": rope_theta ", theta, " is not the decoder's ", c.rope_theta, " (not supported)");
+    }
+}
+
 // Qwen4's settings (qwen4_moe): the gated residual, the n-gram embedding, the sparse attention's indexer. Every key of
 // theirs is refused by name in a model of another type.
 void parse_qwen4(const nlohmann::json& t, const std::string& where, bool qwen4, Config& c) {
@@ -128,7 +180,9 @@ void parse_qwen4(const nlohmann::json& t, const std::string& where, bool qwen4, 
     if (t.contains("mamba_ssm_dtype") && cfg::get_string(t, "mamba_ssm_dtype", where) != "float32") {
         fail(where, ": mamba_ssm_dtype '", cfg::get_string(t, "mamba_ssm_dtype", where), "' (the state is float32)");
     }
+    parse_qwen4_mtp(t, where, c);
 }
+
 
 }  // namespace
 

@@ -99,11 +99,8 @@ public:
             block_->build_block(draft_, dec_.embedding(draft_), dec_.lm_head(draft_));
             return;
         }
-        if (cfg_.qwen4()) {
-            log::warn("qwen4: its MTP head is not supported yet; speculative decoding is unavailable");
-            return;
-        }
-        if (cfg_.mtp_layers == 0 || !weights_->contains("mtp.fc.weight")) {
+        const bool head = weights_->contains("mtp.fc.weight") || weights_->contains("mtp.fc_hidden.weight");
+        if (cfg_.mtp_layers == 0 || !head) {
             log::warn("qwen3_5: the checkpoint has no MTP head (mtp.*); speculative decoding is unavailable");
             return;
         }
@@ -172,8 +169,8 @@ public:
                        std::span<const RotaryPosition> positions, std::span<const float* const> embeddings, int depth,
                        TensorMap& inputs) const override {
         const auto n = static_cast<int64_t>(tokens.size());
-        XS_CHECK(static_cast<int64_t>(hidden.size()) == n * cfg_.hidden_size, "qwen3_5: ", n, " MTP tokens need ",
-                 n * cfg_.hidden_size, " hidden values, got ", hidden.size());
+        XS_CHECK(static_cast<int64_t>(hidden.size()) == n * mtp_width(), "qwen3_5: ", n, " MTP tokens need ",
+                 n * mtp_width(), " hidden values, got ", hidden.size());
         XS_CHECK(positions.size() == tokens.size(), "qwen3_5: ", positions.size(), " positions for ", n, " MTP tokens");
         if (vision_) {
             std::vector<RotaryPosition> at(positions.begin(), positions.end());
@@ -186,11 +183,14 @@ public:
             XS_CHECK(embeddings.empty(), "qwen3_5: image rows for the MTP head need the vision tower");
             dec_.token_inputs(tokens, positions[0][0] + depth, inputs);  // text: consecutive positions
         }
-        inputs["hidden"] = HostTensor::from_vector(DType::F32, {n, cfg_.hidden_size},
+        inputs["hidden"] = HostTensor::from_vector(DType::F32, {n, mtp_width()},
                                                    std::vector<float>(hidden.begin(), hidden.end()));
     }
 
 private:
+    // The width of a row the MTP head reads ("hidden"): the target's state after the final norm, or Qwen4's streams.
+    int64_t mtp_width() const { return cfg_.hidden_size * (cfg_.qwen4() ? cfg_.residual.streams : 1); }
+
     // A step's inputs but the n-gram rows: the tokens at their positions (on three axes with the vision tower), an
     // image's rows, a block drafter's context positions.
     void fill(std::span<const int32_t> tokens, int64_t start, std::span<const RotaryPosition> positions,
@@ -241,7 +241,11 @@ private:
             g.output("logits", logits);
             g.output("argmax", blocks::argmax_rows(g, logits));
         } else {
-            const Value hidden = dec_.final_norm(g, h);
+            const bool all = head == Head::AllLogitsAllHidden;
+            // The MTP head reads the state after the final norm, or Qwen4's streams before their final mix, which
+            // then gives the logits of the rows that have them alone.
+            const bool streams = cfg_.qwen4() && block_ == nullptr;
+            const Value hidden = streams ? Value{} : dec_.final_norm(g, h);
             if (block_ != nullptr) {
                 // A block drafter's context: Hugging Face's hidden_states after the layers it names, the last of which
                 // is the normed one.
@@ -252,11 +256,14 @@ private:
                 block_->append_context(g, states, context_positions);
             }
             Graph::Scope scope(g, "head");
-            const Value logits =
-                g.matmul(head == Head::AllLogitsAllHidden ? hidden : g.slice(hidden, 0, -1), dec_.lm_head(g));
+            const Value rows = streams ? dec_.final_norm(g, all ? h : g.slice(h, 0, -1))
+                                       : (all ? hidden : g.slice(hidden, 0, -1));
+            const Value logits = g.matmul(rows, dec_.lm_head(g));
             g.output("logits", logits);
             g.output("argmax", blocks::argmax_rows(g, logits));
-            if (block_ == nullptr) g.output("hidden", hidden);  // what the MTP head takes
+            if (block_ == nullptr) {  // what the MTP head takes
+                g.output("hidden", streams ? g.reshape(h, {kT, mtp_width()}) : hidden);
+            }
         }
         g.validate();
         log::debug("qwen3_5: graph has ", g.nodes().size(), " nodes, ", g.kv_slots().size(), " kv, ",
@@ -266,18 +273,30 @@ private:
     // `shortlist` > 0: the drafts pick among that many tokens (blocks::shortlist_head) instead of reading the whole
     // head, which is most of a draft step.
     // The MTP head's program: of the last pair, or (`every_row`) of every row, for the drafts of several sequences.
+    // Qwen4's head: the layer inside streams of its own, then its own final mix (graph_mtp); a chained draft reads the
+    // layer's streams as its hidden.
     void build_mtp(Graph& g, int64_t shortlist, bool every_row) {
-        const Decoder::Inputs in = dec_.inputs(g);
-        const Value hidden = g.input("hidden", DType::F32, {kT, cfg_.hidden_size});
+        const Decoder::Inputs in = dec_.inputs(g, /*ngram_rows=*/false);
+        const Value hidden = g.input("hidden", DType::F32, {kT, mtp_width()});
         Graph::Scope scope(g, "mtp");
         // With the vision tower an image's token takes the row the target read in its place, as the target does.
-        const Value embedded = g.gather(dec_.embedding(g), in.ids);
-        const Value e = dec_.norm(g, vision_ ? blocks::splice_media(g, embedded, cfg_.hidden_size) : embedded,
-                                  "mtp.pre_fc_norm_embedding.weight");
-        const Value x = g.matmul(g.concat({e, dec_.norm(g, hidden, "mtp.pre_fc_norm_hidden.weight")}, 1),
-                                 dec_.weight(g, "mtp.fc.weight"));
-        const Value h = dec_.layer(g, "mtp.layers.0.", "mtp.layers.0", LayerKind::Full, x, in.pos, dec_.rope(g));
-        const Value last = dec_.norm(g, every_row ? h : g.slice(h, 0, -1), "mtp.norm.weight");
+        Value embedded = g.gather(dec_.embedding(g), in.ids);
+        if (vision_) embedded = blocks::splice_media(g, embedded, cfg_.hidden_size);
+        const Decoder::Rope rope = dec_.rope(g);
+        Value last, next;  // the rows the output layer reads, and what a chained draft reads
+        if (cfg_.qwen4()) {
+            const Value h = dec_.mtp_streams(g, embedded, hidden, in.pos, rope);
+            const Value rows = every_row ? h : g.slice(h, 0, -1);
+            last = dec_.residual_mix(g, "mtp.hyper_connection_mixer.", rows);
+            next = g.reshape(rows, {g.type(rows).shape[0], mtp_width()});
+        } else {
+            const Value e = dec_.norm(g, embedded, "mtp.pre_fc_norm_embedding.weight");
+            const Value x = g.matmul(g.concat({e, dec_.norm(g, hidden, "mtp.pre_fc_norm_hidden.weight")}, 1),
+                                     dec_.weight(g, "mtp.fc.weight"));
+            const Value h = dec_.layer(g, "mtp.layers.0.", "mtp.layers.0", LayerKind::Full, x, in.pos, rope);
+            last = dec_.norm(g, every_row ? h : g.slice(h, 0, -1), "mtp.norm.weight");
+            next = last;
+        }
         if (shortlist > 0 && shortlist < cfg_.vocab_size && cfg_.hidden_size % 32 == 0) {
             if (!sketch_) {
                 Timer timer;
@@ -293,7 +312,7 @@ private:
         } else {
             g.output("logits", g.matmul(last, dec_.lm_head(g)));
         }
-        g.output("hidden", last);
+        g.output("hidden", next);
         g.validate();
     }
 

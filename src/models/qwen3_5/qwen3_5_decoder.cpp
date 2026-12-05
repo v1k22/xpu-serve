@@ -56,10 +56,12 @@ Decoder::Decoder(const Config& cfg, const WeightStore& weights, bool three_axes)
              "interleaved mrope_section in rope_parameters covering the ", cfg_.rotary_dim / 2, " rotated frequencies");
 }
 
-Decoder::Inputs Decoder::inputs(Graph& g) const {
+Decoder::Inputs Decoder::inputs(Graph& g, bool ngram_rows) const {
     const Dims pos = three_axes_ ? Dims{kT, 3} : Dims{kT};
     Inputs in{g.input("token_ids", DType::I32, {kT}), g.input("positions", DType::I32, pos), {}};
-    if (cfg_.ngram.layer >= 0) in.ngram_rows = g.input("ngram_rows", DType::F32, {kT, cfg_.ngram.embed_dim});
+    if (ngram_rows && cfg_.ngram.layer >= 0) {
+        in.ngram_rows = g.input("ngram_rows", DType::F32, {kT, cfg_.ngram.embed_dim});
+    }
     return in;
 }
 
@@ -179,6 +181,11 @@ Value Decoder::mhc_branch(Graph& g, const std::string& router, Value r, Branch b
     Value x = g.reshape(g.stream_mix(g.reshape(maps.pre, {kT, 1, s}), r), {kT, hidden});
     if (cfg_.mhc.pre_scale != 1.0f) x = g.scale(x, cfg_.mhc.pre_scale);
     return g.stream_mix(maps.mix, r, maps.post, branch(x));
+}
+
+Value Decoder::final_norm(Graph& g, Value h) const {
+    if (cfg_.qwen4()) return residual_mix(g, prefix_ + "hyper_connection_mixer.", h);
+    return cfg_.final_norm ? norm(g, h, prefix_ + "norm.weight") : h;
 }
 
 Value Decoder::norm(Graph& g, Value x, const std::string& name) const {

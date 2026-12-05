@@ -122,7 +122,8 @@ def qwen4_moe(vocab_size, source):
     sparse-attention layer, 4 residual streams through gated residuals (rank 16), the n-gram embedding at layer 2
     (one-indexed) over a small hashed table (8 heads a bigram and a trigram, 4 values each, saved in shards as the
     release is), and an indexer whose budget (16 tokens, 4 groups of 4) is shorter than most prompts, so the sparse
-    selection is exercised. Linear attention's output gate is a sigmoid. No MTP head (transformers has none)."""
+    selection is exercised. Linear attention's output gate is a sigmoid. Its MTP head (which transformers does not
+    read) is added in main(): qwen4_mtp_head."""
     from transformers import Qwen4MoeForCausalLM, Qwen4MoeTextConfig
 
     text = dict(
@@ -822,6 +823,39 @@ def mtp_head(model):
     return {"mtp." + k: v.contiguous() for k, v in head.state_dict().items()}
 
 
+def qwen4_mtp_head(model):
+    """A random Qwen4 MTP head as the release carries it (mtp.*, which transformers does not read; llama.cpp's qwen4exp
+    graph_mtp runs it): the next token's embedding normed (pre_fc_norm_embedding) through fc_embedding, the target's
+    last-layer streams normed as one row (pre_fc_norm_hidden) and each through fc_hidden, one sparse-attention layer of
+    the target's kind inside gated residuals, and the head's own final mix (hyper_connection_mixer). Built from
+    transformers' Qwen4 classes."""
+    import copy
+    import torch.nn as nn
+    from transformers.models.qwen4_moe import modeling_qwen4_moe as q4
+
+    cfg = model.config.get_text_config()
+    layer = copy.deepcopy(cfg)  # the head's layer: sparse attention, no n-gram embedding
+    layer.num_hidden_layers, layer.layer_types, layer.ple_layer_ids = 1, ["indexed_attention"], []
+    hidden, streams = cfg.hidden_size, cfg.hc_count
+    head = nn.ModuleDict({
+        "layers": nn.ModuleList([q4.Qwen4MoeTextDecoderLayer(layer, 0)]),
+        "fc_embedding": nn.Linear(hidden, hidden, bias=False),
+        "fc_hidden": nn.Linear(hidden, hidden, bias=False),
+        "pre_fc_norm_embedding": q4.Qwen4MoeTextRMSNorm(hidden, eps=cfg.rms_norm_eps),
+        "pre_fc_norm_hidden": q4.Qwen4MoeTextRMSNorm(streams * hidden, eps=cfg.rms_norm_eps),
+        "hyper_connection_mixer": q4.Qwen4MoeTextGatedResidual(layer, use_combine=False),
+    })
+    with torch.no_grad():
+        for name, p in head.named_parameters():
+            if p.dim() == 1:
+                p.uniform_(-0.5, 0.5)  # zero-centered norms away from 1, as the target's
+            elif name.endswith("mlp.gate.weight"):
+                p.normal_(0.0, 2.0)  # decisive routing, as for the target's routers
+            else:
+                p.normal_(0.0, cfg.initializer_range)
+    return {"mtp." + k: v.contiguous() for k, v in head.state_dict().items()}
+
+
 def drafter(kind, target_dir, dflash_repo, out, layer_types=None):
     """A random block drafter for the target in `target_dir`; `layer_types`: its layers' kinds, else the variant's."""
     spec = importlib.util.spec_from_file_location("dflash_model", os.path.join(dflash_repo, "dflash", "model.py"))
@@ -981,6 +1015,16 @@ def main():
     weights = os.path.join(args.out, "model.safetensors")
     if qwen:
         save_file({**load_file(weights), **mtp_head(model)}, weights, metadata={"format": "pt"})
+    if args.arch == "qwen4_moe":  # the head and the release's config keys of it
+        save_file({**load_file(weights), **qwen4_mtp_head(model)}, weights, metadata={"format": "pt"})
+        with open(os.path.join(args.out, "config.json")) as f:
+            config = json.load(f)
+        theta = config["rope_parameters"]["rope_theta"]
+        config.update(mtp_num_hidden_layers=1, mtp_use_dedicated_embeddings=False,
+                      mtp={"hybrid": True, "layer_types": ["full_attention"], "mtp_use_hidden_state_from_layer": None,
+                           "num_hidden_layers": 1, "rope_theta": theta})
+        with open(os.path.join(args.out, "config.json"), "w") as f:
+            json.dump(config, f, indent=2)
     if args.arch == "qwen3_omni":
         released_omni_layout(args.out)  # experts stay one tensor each, as the release has them
     elif args.arch == "inkling2_loop":

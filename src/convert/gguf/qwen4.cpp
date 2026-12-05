@@ -38,7 +38,7 @@
 // - the MTP head is one more block (nextn_predict_layers 1): its layer mapped to mtp.layers.0.*, nextn.* to mtp.*.
 //   Its fc_embedding and fc_hidden are stored as one tensor of their columns (nextn.eh_proj), which a block format
 //   cannot be cut into: kept whole as mtp.fc.weight [hidden, 2 hidden] over [embedding; hidden], Qwen3.5's name for
-//   that projection. (The model code does not run Qwen4's MTP head yet.)
+//   that projection, which the head reads in their place (qwen3_5::Decoder::mtp_streams).
 
 #include <algorithm>
 #include <cmath>
