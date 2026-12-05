@@ -574,9 +574,13 @@ class CpuProgram {
                 const Dims shape{s.len, s.spec.num_kv_heads, s.spec.head_dim};
                 return {HostTensor::from_vector(DType::F32, shape, s.k), HostTensor::from_vector(DType::F32, shape, s.v)};
             }
-            case OpKind::SparseAttention:
+            case OpKind::SparseAttention: {
+                const bool positioned = n.inputs.size() == 10;  // the rows' positions on several axes
+                const HostTensor at = positioned ? f32(8) : HostTensor();
                 return {cpu_ref::sparse_attention(*pool_, f32(0), f32(1), f32(2), f32(3), f32(4), f32(5), f32(6),
-                                                  f32(7), std::get<graph::SparseAttentionAttrs>(n.attrs))};
+                                                  f32(7), std::get<graph::SparseAttentionAttrs>(n.attrs),
+                                                  positioned ? &at : nullptr, positioned ? &in(9) : nullptr)};
+            }
             case OpKind::Attention: {
                 const auto& a = std::get<graph::AttentionAttrs>(n.attrs);
                 if (in(0).rank() == 4) {  // T * R queries over N * R keys

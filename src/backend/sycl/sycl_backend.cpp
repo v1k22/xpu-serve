@@ -1640,6 +1640,10 @@ private:
                     need(5, dt(n.inputs[5]) == dt(n.inputs[4]), "the dtype of the indexer's keys");
                     need(6, is_f32(6), "f32");
                     need(7, is_f32(7), "f32");
+                    if (n.inputs.size() == 10) {  // the rows' positions on several axes, and each frequency's axis
+                        need(8, is_f32(8), "f32");
+                        need(9, dt(n.inputs[9]) == DType::I32, "i32");
+                    }
                     check_sparse_attention(i);
                     break;
                 }
@@ -3718,7 +3722,9 @@ private:
                 return;
             }
             case OpKind::SparseAttention:
-                return sparse_attention(i, in_f32(0), in_f32(3), in_f32(6), in_f32(7), in_shape(0)[0], step, out);
+                return sparse_attention(i, in_f32(0), in_f32(3), in_f32(6), in_f32(7),
+                                        n.inputs.size() == 10 ? reinterpret_cast<const int32_t*>(in_ptr(9)) : nullptr,
+                                        in_shape(0)[0], step, out);
             case OpKind::LayerNorm: {
                 const int64_t width = out_shape.back();
                 with_out([&](auto* y) {  // reads_: x, w, b and, with the Add folded in, its row
@@ -4046,9 +4052,10 @@ private:
 
     // SparseAttention node i over its sequence's caches: the indexer keys of the groups completed since the last step
     // (the others kept in its indexer slot, SharedKv::keyed), the queries' choice of groups, attention over them
-    // (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's.
+    // (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's. `pair_axes`: each frequency's axis
+    // of the rows' positions (the node's slot of them), or null.
     void sparse_attention(size_t i, const float* qp, const float* iq, const float* key_norm, const float* inv_freq,
-                          int64_t tokens, const Step& step, float* out) {
+                          const int32_t* pair_axes, int64_t tokens, const Step& step, float* out) {
         const Node& n = graph_.nodes()[i];
         const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
         const auto slot = [&](size_t k) { return std::get<graph::KvCacheAttrs>(graph_.node(n.inputs[k]).attrs).slot; };
@@ -4080,13 +4087,20 @@ private:
         auto* pos = reinterpret_cast<int32_t*>(base);
         auto* sel = reinterpret_cast<int32_t*>(base + pos_bytes);
         void* scratch = base + pos_bytes + sel_bytes;
+        sycl_be::QsaRowPositions at;  // the rows' rotary positions on several axes (f32), when the node has them
+        if (pair_axes != nullptr) {
+            const KvBuffers& rows = kv_buffers(slot(8));
+            XS_CHECK(rows.dtype == DType::F32 && kv_base(n.inputs[8]) == 0, where(i), ": the rows' positions are ",
+                     "read whole, in f32");
+            at = {reinterpret_cast<const float*>(rows.k.get()), rows.row, pair_axes};
+        }
         if (index.dtype == DType::F16) {
             sycl_be::qsa_group_keys(q_, reinterpret_cast<const half*>(index.k.get()),
-                                    reinterpret_cast<const half*>(index.v.get()), key_norm, inv_freq, kg, first,
+                                    reinterpret_cast<const half*>(index.v.get()), key_norm, inv_freq, at, kg, first,
                                     groups, half_dim, a.group, a.rotary_dim, a.eps);
         } else {
             sycl_be::qsa_group_keys(q_, reinterpret_cast<const float*>(index.k.get()),
-                                    reinterpret_cast<const float*>(index.v.get()), key_norm, inv_freq, kg, first,
+                                    reinterpret_cast<const float*>(index.v.get()), key_norm, inv_freq, at, kg, first,
                                     groups, half_dim, a.group, a.rotary_dim, a.eps);
         }
         indexer.keyed = groups * a.group;

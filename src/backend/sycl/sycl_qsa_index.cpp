@@ -6,12 +6,17 @@ namespace xs::sycl_be {
 
 template <typename T>
 void qsa_group_keys(sycl::queue& q, const T* ik, const T* iv, const float* key_norm, const float* inv_freq,
-                    sycl::half* kg, int64_t first, int64_t groups, int64_t half, int64_t group, int64_t rotary_dim,
-                    float eps) {
+                    const QsaRowPositions& at, sycl::half* kg, int64_t first, int64_t groups, int64_t half,
+                    int64_t group, int64_t rotary_dim, float eps) {
     if (groups <= first) return;
     const int64_t dim = 2 * half, pairs = rotary_dim / 2;
     XS_CHECK(dim % 16 == 0 && dim <= 1024 && rotary_dim <= dim && rotary_dim % 2 == 0, "qsa_group_keys: a key of ", dim,
              " values with ", rotary_dim, " rotary dims");
+    XS_CHECK(at.pos == nullptr || (at.axes > 0 && at.pair_axes != nullptr), "qsa_group_keys: positions on ", at.axes,
+             " axes");
+    const float* row_pos = at.pos;
+    const int64_t axes = at.axes;
+    const int32_t* pair_axes = at.pair_axes;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<float, 1> row(sycl::range<1>(static_cast<size_t>(dim)), h);
         h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>((groups - first) * dim)),
@@ -32,7 +37,9 @@ void qsa_group_keys(sycl::queue& q, const T* ik, const T* iv, const float* key_n
                            float y = x;
                            if (c < 2 * pairs) {
                                const int64_t i = c < pairs ? c : c - pairs;
-                               const float angle = static_cast<float>(g * group) * inv_freq[i];
+                               const float pos = row_pos != nullptr ? row_pos[g * group * axes + pair_axes[i]]
+                                                                    : static_cast<float>(g * group);
+                               const float angle = pos * inv_freq[i];
                                const float cs = sycl::cos(angle), sn = sycl::sin(angle);
                                y = c < pairs ? x * cs - row[static_cast<size_t>(c + pairs)] * sn
                                              : x * cs + row[static_cast<size_t>(c - pairs)] * sn;
@@ -43,9 +50,11 @@ void qsa_group_keys(sycl::queue& q, const T* ik, const T* iv, const float* key_n
 }
 
 template void qsa_group_keys<sycl::half>(sycl::queue&, const sycl::half*, const sycl::half*, const float*, const float*,
-                                         sycl::half*, int64_t, int64_t, int64_t, int64_t, int64_t, float);
-template void qsa_group_keys<float>(sycl::queue&, const float*, const float*, const float*, const float*, sycl::half*,
-                                    int64_t, int64_t, int64_t, int64_t, int64_t, float);
+                                         const QsaRowPositions&, sycl::half*, int64_t, int64_t, int64_t, int64_t,
+                                         int64_t, float);
+template void qsa_group_keys<float>(sycl::queue&, const float*, const float*, const float*, const float*,
+                                    const QsaRowPositions&, sycl::half*, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                    float);
 
 void qsa_positions(sycl::queue& q, int32_t* pos, int64_t tokens, int64_t first) {
     if (tokens == 0) return;

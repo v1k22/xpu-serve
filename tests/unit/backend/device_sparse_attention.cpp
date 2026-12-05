@@ -2,7 +2,8 @@
 // past its budget (2,048 tokens), so queries drop groups: an f16 and an int8 cache, prefill chunks then decode steps,
 // and two sequences stepped together (run_segments). The indexer's keys are built so that every query's ranking of
 // the groups has gaps far wider than f16 rounding (the GPU scores f16 group keys, cpu-ref f64 ones): the choice is
-// the same on both, and the outputs differ by the cache's rounding alone.
+// the same on both, and the outputs differ by the cache's rounding alone. With the rows' positions on several axes
+// (sparse_positions_cases.h): positions equal to the rows' indices give the outputs of a run without them, bit for bit.
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 
 #include "device_test_support.h"
 #include "quant/kv_format.h"
+#include "sparse_positions_cases.h"
 #include "util/error.h"
 #include "util/half.h"
 
@@ -245,6 +247,12 @@ TEST_SUITE("device sparse attention" * doctest::skip(!dev::enabled())) {
         const std::vector<HostTensor> want_copy =
             fresh_run({{&a, 0, 1024}, {&a, 1024, 1024}, {&a, 2048, 352}, {&c, 2400, 10}});
         CHECK(rows_equal(after, 0, want_copy[3]));
+    }
+    TEST_CASE("group keys rotate at their first rows' positions on the axes the frequencies read") {
+        if (!dev::is_f16()) return;
+        test::sparse_positions::positions_on_axes(
+            [](const Graph& g) { return dev::backend().compile(g, test::MemoryWeights{}, dev::options(4096)); },
+            {kHeads, kKvHeads, kDim, kIndexHeads, kIndexDim, kGroup, kBudget, kRotary, {1024, 1024, 300, 1, 2}});
     }
     TEST_CASE("two sequences stepped together equal each stepped alone") {
         if (!dev::is_f16()) return;

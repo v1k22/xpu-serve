@@ -911,7 +911,7 @@ std::pair<Value, Value> Graph::kv_read(int slot) {
 }
 
 Value Graph::sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value ik, Value iv, Value key_norm,
-                              Value inv_freq, const SparseAttentionAttrs& attrs) {
+                              Value inv_freq, const SparseAttentionAttrs& attrs, Value at, Value pair_axes) {
     const Dims& qs = type(q).shape;
     const Dims& ks = type(k_all).shape;
     const Dims& is = type(iq).shape;
@@ -931,8 +931,31 @@ Value Graph::sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value
                  type(inv_freq).shape == Dims{attrs.rotary_dim / 2},
              "sparse attention: group ", attrs.group, ", budget ", attrs.budget, ", rotary dims ", attrs.rotary_dim,
              " and inv_freq ", shape_to_string(type(inv_freq).shape), " do not fit index heads of ", is[2]);
-    return add_node(OpKind::SparseAttention, {q, k_all, v_all, iq, ik, iv, key_norm, inv_freq}, attrs,
-                    {TensorType{DType::F32, qs}}, "sparse_attention");
+    std::vector<Value> operands{q, k_all, v_all, iq, ik, iv, key_norm, inv_freq};
+    XS_CHECK(at.valid() == pair_axes.valid(), "sparse attention takes the rows' positions (at) and pair_axes ",
+             "together");
+    if (at.valid()) {
+        const Dims& as = type(at).shape;
+        const TensorType& xt = type(pair_axes);
+        XS_CHECK(as.size() == 3 && as[0] == kL && as[1] == 1 && as[2] > 0 && type(at).dtype == DType::F32 &&
+                     is_int(xt.dtype) && xt.shape == Dims{attrs.rotary_dim / 2},
+                 "sparse attention takes the rows' positions at [L, 1, axes] f32 and pair_axes [", attrs.rotary_dim / 2,
+                 "] int, got ", dtype_name(type(at).dtype), shape_to_string(as), " and ", dtype_name(xt.dtype),
+                 shape_to_string(xt.shape));
+        const Node& source = nodes_[static_cast<size_t>(pair_axes.node)];
+        if (source.kind == OpKind::Constant) {
+            const HostTensor& table = std::get<ConstantAttrs>(source.attrs).value;
+            for (int64_t j = 0; j < table.numel(); ++j) {
+                const int64_t a = table.dtype() == DType::I32 ? table.data<int32_t>()[j] : table.data<int64_t>()[j];
+                XS_CHECK(a >= 0 && a < as[2], "sparse attention pair_axes[", j, "] = ", a, " is not one of the ", as[2],
+                         " position axes");
+            }
+        }
+        operands.push_back(at);
+        operands.push_back(pair_axes);
+    }
+    return add_node(OpKind::SparseAttention, std::move(operands), attrs, {TensorType{DType::F32, qs}},
+                    "sparse_attention");
 }
 
 Value Graph::attention(Value q, Value k_all, Value v_all, const AttentionAttrs& attrs) {
@@ -1193,10 +1216,11 @@ void Graph::validate_segments() const {
         fail(where(Value{static_cast<int32_t>(i), 0}), ": a graph that allows segments ", why...);
     };
     std::vector<char> cache(nodes_.size(), 0);  // KvCache outputs: attention's keys and values only
-    // Where an op reads a cache: Attention's k and v, SparseAttention's k and v and the indexer's keys.
+    // Where an op reads a cache: Attention's k and v, SparseAttention's k and v, the indexer's keys and the rows'
+    // positions.
     const auto reads_cache_at = [](OpKind kind, size_t k) {
         return (kind == OpKind::Attention && k > 0) ||
-               (kind == OpKind::SparseAttention && (k == 1 || k == 2 || k == 4 || k == 5));
+               (kind == OpKind::SparseAttention && (k == 1 || k == 2 || k == 4 || k == 5 || k == 8));
     };
     for (size_t i = 0; i < nodes_.size(); ++i) {
         const Node& n = nodes_[i];
@@ -1260,8 +1284,8 @@ void Graph::validate_segments() const {
                 break;
             }
             case OpKind::SparseAttention:
-                for (const size_t k : {1, 2, 4, 5}) {
-                    if (!cache[static_cast<size_t>(n.inputs[k].node)]) {
+                for (const size_t k : {1, 2, 4, 5, 8}) {
+                    if (k < n.inputs.size() && !cache[static_cast<size_t>(n.inputs[k].node)]) {
                         refuse(i, "attends sparsely only over KV caches it appends to");
                     }
                 }

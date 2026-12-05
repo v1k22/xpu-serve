@@ -104,7 +104,8 @@ enum class OpKind : uint8_t {
     Sample,      // (logits [R, N] f32, draws [R, 4] f32) -> [R] i32: a token of each row drawn as the host's Sampler
                  // draws it, on the device (a decoding loop unrolled in one program); see below
     SparseAttention,  // (q [T, Hq, D], k [L, Hkv, D], v [L, Hkv, D], iq [T, Hi, Di], ik [L, 1, Di/2], iv [L, 1, Di/2],
-                      //  key_norm [Di], inv_freq [R/2]) -> [T, Hq, D]: Qwen Sparse Attention (Qwen4); see below
+                      //  key_norm [Di], inv_freq [R/2] [, at [L, 1, S], pair_axes [R/2] int]) -> [T, Hq, D]: Qwen
+                      //  Sparse Attention (Qwen4); see below
     GatedStreamRead,  // (u [..., S, D], x [..., S, D]) -> [..., D]: A.scale * sum_s sigmoid(u[..., s, :]) x[..., s, :]
                       // (A = GatedStreamAttrs), f32: Qwen4's gated residual reading its streams
     GatedStreamWrite, // (r [..., S, D], v [..., S], y [..., D]) -> [..., S, D]: r[..., s, :] + A.gain
@@ -119,6 +120,9 @@ enum class OpKind : uint8_t {
 // score first, the lower g on equal scores), and attends to their rows and to rows A.group ((p + 1) / A.group) .. p
 // (its unfinished group), in position order: softmax of q . k * A.scale, query head h reading KV head h / (Hq / Hkv).
 // When a query may pick at most A.budget / A.group groups it keeps them all: causal attention over rows 0 .. p.
+// With `at` and `pair_axes` (positions on S axes, Qwen's multimodal RoPE): row j's rotary position on axis a is
+// at[j, 0, a] (whole numbers, kept in a KV slot beside the keys), and group g's key rotates as Rope with pair_axes
+// does at its first row's position: frequency i by at[A.group g, 0, pair_axes[i]] inv_freq[i].
 
 // Sample: row r's draw is (u, temperature, top_k, top_p), u in [0, 1) the uniform draw the host's Sampler would make
 // (Sampler::uniform); the token is the one Sampler::sample returns for those logits without penalties or min_p.
@@ -442,9 +446,10 @@ public:
     Value snake(Value x, Value alpha, Value beta, int axis);
     // A token of each row of logits [R, N], draws [R, 4] (see Sample).
     Value sample(Value logits, Value draws);
-    // Qwen Sparse Attention over a KV slot's keys and values and the indexer keys of another slot (see above).
+    // Qwen Sparse Attention over a KV slot's keys and values and the indexer keys of another slot (see above); with
+    // `at` (a slot of the rows' rotary positions) and `pair_axes`, the group keys rotate at positions on several axes.
     Value sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value ik, Value iv, Value key_norm,
-                           Value inv_freq, const SparseAttentionAttrs& attrs);
+                           Value inv_freq, const SparseAttentionAttrs& attrs, Value at = {}, Value pair_axes = {});
     Value gated_stream_read(Value u, Value x, float scale);
     Value gated_stream_write(Value r, Value v, Value y, float scale, float gain);
     Value stream_mix(Value m, Value x);

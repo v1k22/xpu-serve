@@ -572,8 +572,23 @@ HostTensor gated_delta(ThreadPool& pool, const HostTensor& q, const HostTensor& 
 HostTensor sparse_attention(ThreadPool& pool, const HostTensor& q, const HostTensor& k, const HostTensor& v,
                             const HostTensor& iq, const HostTensor& ik, const HostTensor& iv,
                             const HostTensor& key_norm, const HostTensor& inv_freq,
-                            const graph::SparseAttentionAttrs& a) {
+                            const graph::SparseAttentionAttrs& a, const HostTensor* at, const HostTensor* pair_axes) {
     for (const HostTensor* t : {&q, &k, &v, &iq, &ik, &iv, &key_norm, &inv_freq}) check_f32(*t, "sparse attention");
+    XS_CHECK((at == nullptr) == (pair_axes == nullptr), "sparse attention: positions without pair_axes or the reverse");
+    const int64_t axes = at != nullptr ? at->dim(2) : 1;
+    if (at != nullptr) {
+        check_f32(*at, "sparse attention positions");
+        XS_CHECK(at->dim(0) == k.dim(0) && pair_axes->numel() == a.rotary_dim / 2, "sparse attention: positions of ",
+                 at->dim(0), " rows over ", k.dim(0), " keys, ", pair_axes->numel(), " pair axes");
+    }
+    // The axis frequency i reads (0 without positions on several axes).
+    std::vector<int64_t> axis_of(static_cast<size_t>(a.rotary_dim / 2), 0);
+    for (int64_t i = 0; at != nullptr && i < a.rotary_dim / 2; ++i) {
+        axis_of[static_cast<size_t>(i)] =
+            pair_axes->dtype() == DType::I64 ? pair_axes->data<int64_t>()[i] : pair_axes->data<int32_t>()[i];
+        XS_CHECK(axis_of[static_cast<size_t>(i)] >= 0 && axis_of[static_cast<size_t>(i)] < axes,
+                 "sparse attention: pair_axes[", i, "] is not one of ", axes, " axes");
+    }
     const int64_t tokens = q.dim(0), heads = q.dim(1), dim = q.dim(2);
     const int64_t keys = k.dim(0), kv_heads = k.dim(1);
     const int64_t index_heads = iq.dim(1), index_dim = iq.dim(2), half = index_dim / 2, pairs = a.rotary_dim / 2;
@@ -581,7 +596,7 @@ HostTensor sparse_attention(ThreadPool& pool, const HostTensor& q, const HostTen
     XS_CHECK(tokens <= keys, "sparse attention: ", tokens, " queries over ", keys, " keys");
 
     // Each complete group's key: the mean of its rows' indexer keys, RMS-normed, times the norm's weight, rotated at
-    // the group's first position.
+    // the group's first position (on the axis each frequency reads, with positions on several).
     std::vector<double> gkey(static_cast<size_t>(complete * index_dim));
     pool.parallel_for(complete, [&](int64_t g) {
         double* out = gkey.data() + g * index_dim;
@@ -596,8 +611,10 @@ HostTensor sparse_attention(ThreadPool& pool, const HostTensor& q, const HostTen
         for (int64_t c = 0; c < index_dim; ++c) ms += out[c] * out[c];
         const double inv = 1.0 / std::sqrt(ms / static_cast<double>(index_dim) + a.eps);
         for (int64_t c = 0; c < index_dim; ++c) out[c] *= inv * key_norm.data<float>()[c];
-        const double pos = static_cast<double>(g * a.group);
+        const int64_t first = g * a.group;
         for (int64_t i = 0; i < pairs; ++i) {
+            const double pos = at != nullptr ? at->data<float>()[first * axes + axis_of[static_cast<size_t>(i)]]
+                                             : static_cast<double>(first);
             const double angle = pos * inv_freq.data<float>()[i];
             const double c = std::cos(angle), sn = std::sin(angle);
             const double x1 = out[i], x2 = out[i + pairs];

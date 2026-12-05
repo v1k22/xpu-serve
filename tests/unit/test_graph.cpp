@@ -289,6 +289,59 @@ TEST_CASE("an anchored window is for attention that is not causal, over a cache"
     CHECK_THROWS_AS(g.attention(q, k, k, attrs), xs::Error);  // the step's own keys: no cache to anchor in
 }
 
+TEST_CASE("sparse attention takes the rows' positions on several axes from a cache, with an axis a frequency") {
+    const auto build = [](Graph& g) {
+        const auto [k, v] = g.kv_cache(g.add_kv_slot(2, 16, 0, "kv"), g.input("k", DType::F32, {kT, 2, 16}),
+                                       g.input("v", DType::F32, {kT, 2, 16}));
+        const auto [ik, iv] = g.kv_cache(g.add_kv_slot(1, 8, 0, "kv.indexer"), g.input("ik", DType::F32, {kT, 1, 8}),
+                                         g.input("iv", DType::F32, {kT, 1, 8}));
+        const Value rows = g.input("at", DType::F32, {kT, 1, 3});
+        const Value at = g.kv_cache(g.add_kv_slot(1, 3, 0, "kv.indexer_at"), rows, rows).first;
+        struct Parts {
+            Value q, k, v, iq, ik, iv, norm, freq, at;
+        };
+        return Parts{g.input("q", DType::F32, {kT, 4, 16}),
+                     k,
+                     v,
+                     g.input("iq", DType::F32, {kT, 2, 16}),
+                     ik,
+                     iv,
+                     g.constant(HostTensor::from_vector(DType::F32, {16}, std::vector<float>(16, 1.0f))),
+                     g.constant(HostTensor::from_vector(DType::F32, {4}, std::vector<float>(4, 0.5f))),
+                     at};
+    };
+    SparseAttentionAttrs a;
+    a.budget = 8;
+    a.group = 4;
+    a.rotary_dim = 8;
+    const auto axes = [](Graph& g, std::vector<int32_t> v) {
+        return g.constant(HostTensor::from_vector(DType::I32, {static_cast<int64_t>(v.size())}, v));
+    };
+    Graph g;
+    g.allow_segments();
+    const auto p = build(g);
+    const Value out =
+        g.sparse_attention(p.q, p.k, p.v, p.iq, p.ik, p.iv, p.norm, p.freq, a, p.at, axes(g, {0, 1, 2, 1}));
+    CHECK(g.type(out).shape == (Dims{kT, 4, 16}));
+    CHECK(g.node(out).inputs.size() == 10);
+    g.output("out", out);
+    g.validate();
+    // Positions and their axes together; f32 [L, 1, axes]; every axis one of them.
+    CHECK_THROWS_WITH_AS(g.sparse_attention(p.q, p.k, p.v, p.iq, p.ik, p.iv, p.norm, p.freq, a, p.at),
+                         doctest::Contains("together"), xs::Error);
+    CHECK_THROWS_WITH_AS(
+        g.sparse_attention(p.q, p.k, p.v, p.iq, p.ik, p.iv, p.norm, p.freq, a, p.at, axes(g, {0, 1, 3, 1})),
+        doctest::Contains("pair_axes[2] = 3 is not one of the 3 position axes"), xs::Error);
+    CHECK_THROWS_AS(g.sparse_attention(p.q, p.k, p.v, p.iq, p.ik, p.iv, p.norm, p.freq, a, p.at, axes(g, {0, 1})),
+                    xs::Error);
+    CHECK_THROWS_AS(
+        g.sparse_attention(p.q, p.k, p.v, p.iq, p.ik, p.iv, p.norm, p.freq, a, p.at, g.input("axes", DType::F32, {4})),
+        xs::Error);
+    CHECK_THROWS_AS(g.sparse_attention(p.q, p.k, p.v, p.iq, p.ik, p.iv, p.norm, p.freq, a,
+                                       g.input("rows", DType::F32, {kT, 1, 3}), axes(g, {0, 1, 2, 1})),
+                    xs::Error);  // the step's positions alone: a group's first row may be before the step
+}
+
 TEST_CASE("a graph that allows segments keeps its rows independent: what reads across them is refused by name") {
     FakeWeights w;
     w.add("embed", DType::BF16, {100, 16});
