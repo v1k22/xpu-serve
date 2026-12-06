@@ -971,8 +971,10 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
 - **Sampling** defaults from generation_config.json: temperature 1.0, top_k 20, top_p 0.95.
 
 Images (`image_url` parts) on one B60 with the q4 pack: the tower is 852 MiB of f16 weights on the card, and its
-warm-up (a 768 x 768 image, 576 tokens) holds about 1.1 GiB more for the largest image it has seen, so beside the
-pack's 21.1 GB a smaller pixel bound and an i8 cache leave room for a context:
+warm-up (a 768 x 768 image, 576 tokens) holds about 1.1 GiB more for the largest image it has seen, which leaves no
+room for a context beside the pack's 21.1 GB. So `serve -hf Qwen/Qwen4-35B-A3B --device GPU` serves text, with a
+warning that names what gives images; a smaller pixel bound and an i8 cache do (asking for images with
+`--image-max-pixels`, a load that does not fit is refused instead):
 
 ```bash
 xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU.0 --ctx 24576 --kv-dtype i8 --prefill-chunk 256 \
@@ -983,11 +985,11 @@ xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU.0 --ctx 24576 --kv-dtype i8 
   16,777,216 pixels): a 640 x 480 photo is 300 tokens, an 800 x 520 receipt 400, a 2048 x 1365 photo 2,752 (400
   under `--image-max-pixels 409600`). The tower takes 80 to 175 ms an image of 260 to 400 tokens on the B60, 4.0 s
   for 2,752.
-- **What fits** beside the q4 pack (`--prefill-chunk 256`, the longest `--ctx` the load accepts): the default pixel
-  bound 3,072 tokens with an f16 cache or 6,144 with i8 (and a first prompt step needs about 40 MiB more than that
-  bill: keep `--ctx` below it); `--image-max-pixels 409600` 27,648 with i8; `262144` 48,128 with i8. An image larger
-  than the warm-up's needs more of the card than the bill counts. `--no-vision` leaves the tower out (the text
-  contexts above). UD-IQ4_XS with its mmproj file has more room ([Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf)).
+- **What fits** beside the q4 pack: the command above (`--ctx 24576`, i8, chunks of 256) with nothing left of the
+  card; the default pixel bound leaves no context. Images and the MTP head (`--spec mtp`) together do not fit one
+  card with the q4 pack (128 MiB short at `--ctx 8192`): two cards (`--devices GPU.0,GPU.1`) or UD-IQ4_XS with its
+  mmproj file, which has more room ([Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf)). An image larger than the warm-up's
+  needs more of the card than the bill counts. `--no-vision` leaves the tower out (the text contexts above).
 - **Answers** (thinking off, greedy): two cats and two remotes counted; the four people on a baseball field named
   (pitcher, batter, catcher, umpire); every item, price and the total of a receipt read; a skier and a woman with
   her dog on a beach described; with the receipt after 3,300 tokens of notes (3,661 tokens, past the sparse budget)

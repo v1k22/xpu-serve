@@ -804,9 +804,10 @@ Hugging Face safetensors (8.1 first, if it does not).
   Images only as base64 data: URLs.
 - Qwen4-35B-A3B's images (docs/decisions/0045): within the processor's pixel bounds (65,536 to 16,777,216;
   `--image-max-pixels` lowers the upper one). Beside its q4 pack on one 24 GB card the tower (852 MiB) and what its
-  warm-up image holds (1.1 GiB) leave 3,072 tokens of context with an f16 cache, 6,144 with i8; `--image-max-pixels
-  409600` gives 27,648 with i8, and a GGUF import's UD-IQ4_XS 91,136 with f16. An image larger than the warm-up's
-  (768 x 768) needs more of the card than the load bill counts.
+  warm-up image holds (1.1 GiB) leave no context, so the service drops the tower and serves text (EngineService,
+  unless `--image-max-pixels` asked for images); `--image-max-pixels 409600` with an i8 cache and chunks of 256
+  gives 24,576 tokens, not with `--spec mtp` beside it; a GGUF import's UD-IQ4_XS 91,136 with f16. An image larger
+  than the warm-up's (768 x 768) needs more of the card than the load bill counts.
 - Speculative decoding drafts greedily (rejection sampling keeps sampled output exact). Drafters: the MTP heads, the
   Gemma 4 assistants, block drafters for Qwen3.5-family targets (checkpoints exist for Qwen3.8-27B and
   Ornith-1.5-35B-A3B), and Inkling 2's own (DSpark, whose head reads the whole output layer for each draft). An MTP

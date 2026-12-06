@@ -479,10 +479,11 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       8,192 values a row, through the host); greedy text at f16 departs from plain decoding at this model's near ties
       because a verify's rows take other matmul paths than a decode step's (`gemv=vector`: 5 of 6 replies equal
       instead of 1)
-- [ ] A vision tower's memory on a full card: the encoder's warm-up image (768 x 768) sets what the load bill counts
-      of it (Qwen4's tower: 852 MiB of weights and 1.1 GiB of arena and scratch), a larger image needs more than the
-      bill, and with Qwen4's q4 pack at its longest `--ctx` the first prompt step needed 41 MiB beyond the bill. Warm
-      up at the processor's bound (or bill it), and free the encoder's arena between images
+- [ ] A vision tower's memory on a full card, so that Qwen4's q4 pack takes images by default on one B60 (today it
+      is served as text there unless `--image-max-pixels` makes room): the tower at q8 in a pack, and the encoder's
+      arena and scratch shared with the decoder's (they never run at once) instead of held beside them (Qwen4's
+      tower: 852 MiB of weights and 1.1 GiB of arena and scratch after its 768 x 768 warm-up); a larger image than
+      the warm-up's needs more than the bill counts (warm up at the processor's bound, or bill it)
 - [ ] `--image-max-pixels` for the Qwen3.5 family: its loader reads the bound, the registry refuses it but for
       qwen3_omni_moe and qwen4_moe
 - [ ] The vision tower's attention past a few thousand patches: a 2048 x 1365 photo (11,008 patches) takes 4.0 s on
