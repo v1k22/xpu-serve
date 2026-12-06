@@ -1031,9 +1031,13 @@ asked) at `--ctx 16384`; tok/s, with tokens a verify in parentheses, the second 
 | Arc Pro B60 | spec off | k = 1 | k = 2 | k = 3 | k = 4 | `--spec-adaptive`, k up to 4 |
 |---|---|---|---|---|---|---|
 | q4 pack (GPTQ), `--ctx 2048` | 68.5 | 89.8 (1.81) | **91.6** (2.21) | 89.6 (2.34) | 80.4 (2.38) | **96.8** (2.18) |
-| q4 pack (GPTQ), `--ctx 16384`, 15.8k-token prompts | 53.3 | 71.2 (1.80) | **73.7** (2.20) | 66.8 (2.35) | 61.3 (2.30) | |
+| q4 pack (GPTQ), `--ctx 16384`, 15.8k-token prompts | 66.2 | | **90.3** (2.20) | | | |
 | GGUF UD-IQ4_XS, `--ctx 2048` | 57.2 | 80.0 (1.82) | **82.4** (2.24) | 76.1 (2.37) | 69.3 (2.45) | |
-| GGUF UD-IQ4_XS, `--ctx 16384`, 15.8k-token prompts | 47.4 | 65.6 (1.81) | **69.4** (2.28) | 66.0 (2.44) | 58.2 (2.40) | |
+| GGUF UD-IQ4_XS, `--ctx 16384`, 15.8k-token prompts (*) | 47.4 | 65.6 (1.81) | **69.4** (2.28) | 66.0 (2.44) | 58.2 (2.40) | |
+
+(*) Measured before a decode step past 2,051 tokens stopped building its plan anew and making every group key again
+(the q4 pack's row at 16k was 53.3 off and 73.7 at k = 2 then); expect it higher now.
+
 
 - **Acceptance is llama.cpp's**: of the drafts at k = 1 to 4, 0.824 / 0.623 / 0.460 / 0.364 with the UD-IQ4_XS file,
   where llama.cpp's master (`--spec-type draft-mtp`, CPU, the same file and prompts) accepts 0.816 / 0.632 / 0.465 /
