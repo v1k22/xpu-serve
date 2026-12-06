@@ -191,38 +191,54 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
         }
     }
     // The media encoders first: what they hold of the device is then part of the bill the decoder's session checks.
+    // A vision encoder nobody asked for (no --image-max-pixels) that leaves no room for the context is dropped: the
+    // model is served as text, with a warning that says what gives images.
     EncoderSessions encoders;
-    for (size_t k = 0; k < kModalities; ++k) {
-        const auto m = static_cast<Modality>(k);
-        const MediaEncoder* encoder = model->encoder(m);
-        if (encoder == nullptr) continue;
-        SessionOptions encoder_options = session_options;
-        encoder_options.max_step_tokens.clear();
-        if (plan) encoder_options.device = plan->devices[plan->encoders];
-        encoder_options.max_context = int64_t{1} << 20;  // stateless: bounds one run's rows only
-        encoder_options.sequences = 1;
-        Timer encoder_timer;
-        const std::vector<const graph::Graph*> encoder_programs = encoder->programs();
-        encoders[k] = backend->compile(encoder_programs, model->weights(), encoder_options);
-        // The first run of a program pays the plugin's kernel setup (about 2 s on a GPU): pay it here, on a neutral
-        // item, rather than on the first request with media.
-        for (const EncoderRun& run : encoder->warm_up_item().runs) {
-            TensorMap warm;
-            encoders[k]->run(run.program, run.inputs, warm);
-        }
-        log::info("compiled and warmed up the ", modality_name(m), " encoder (", encoder_programs.size(),
-                  " program(s), ", encoder_programs.front()->nodes().size(), " nodes) in ",
-                  static_cast<int>(encoder_timer.elapsed_ms()), " ms");
-    }
     Timer compile_timer;
     std::unique_ptr<Session> session;
     try {
+        for (size_t k = 0; k < kModalities; ++k) {
+            const auto m = static_cast<Modality>(k);
+            const MediaEncoder* encoder = model->encoder(m);
+            if (encoder == nullptr) continue;
+            SessionOptions encoder_options = session_options;
+            encoder_options.max_step_tokens.clear();
+            if (plan) encoder_options.device = plan->devices[plan->encoders];
+            encoder_options.max_context = int64_t{1} << 20;  // stateless: bounds one run's rows only
+            encoder_options.sequences = 1;
+            Timer encoder_timer;
+            const std::vector<const graph::Graph*> encoder_programs = encoder->programs();
+            encoders[k] = backend->compile(encoder_programs, model->weights(), encoder_options);
+            // The first run of a program pays the plugin's kernel setup (about 2 s on a GPU): pay it here, on a
+            // neutral item, rather than on the first request with media.
+            for (const EncoderRun& run : encoder->warm_up_item().runs) {
+                TensorMap warm;
+                encoders[k]->run(run.program, run.inputs, warm);
+            }
+            log::info("compiled and warmed up the ", modality_name(m), " encoder (", encoder_programs.size(),
+                      " program(s), ", encoder_programs.front()->nodes().size(), " nodes) in ",
+                      static_cast<int>(encoder_timer.elapsed_ms()), " ms");
+        }
+        compile_timer = Timer();
         session = plan ? split::compile(*backend, programs, model->weights(), session_options, *plan)
                        : backend->compile(programs, model->weights(), session_options);
     } catch (const Error& e) {
-        const bool media = std::any_of(encoders.begin(), encoders.end(), [](const auto& e) { return e != nullptr; });
-        if (!media) throw;
-        fail(e.what(), " (the media encoders hold some of that memory: --no-vision leaves them out)");
+        const bool media = std::any_of(encoders.begin(), encoders.end(), [](const auto& x) { return x != nullptr; });
+        if (!media && model->vision() == nullptr) throw;
+        if (model->vision() == nullptr || options.vision_required) {
+            fail(e.what(), " (the media encoders hold some of that memory: --no-vision leaves them out)");
+        }
+        log::warn("the vision encoder leaves no room for a context of ", engine_options.max_context, " tokens (",
+                  e.what(), "): serving ", info.id, " as text. For images: --image-max-pixels (409600, 400 tokens ",
+                  "an image) with --kv-dtype i8 or a smaller --ctx, or more devices (--devices); --no-vision keeps ",
+                  "this quiet");
+        session.reset();
+        encoders = EncoderSessions{};
+        model.reset();
+        s.reset();
+        ServiceOptions text = options;
+        text.vision = false;
+        return create(model_dir, text);
     }
     const std::string where = plan ? str_cat(plan->devices.size(), " devices")
                               : session_options.device.empty() ? "(default device)" : session_options.device;

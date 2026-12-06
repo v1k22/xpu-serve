@@ -224,6 +224,7 @@ ServiceOptions service_options(const Args& a) {
     if (sliding != "window" && sliding != "full") fail("--sliding-kv must be window or full, got '", sliding, "'");
     o.window_kv = sliding == "window";
     if (a.has("image-max-pixels")) o.image_max_pixels = a.get_int("image-max-pixels");
+    o.vision_required = a.has("image-max-pixels");
     o.engine.max_context = a.get_int("ctx");
     o.engine.prefill_chunk = a.get_int("prefill-chunk");
     o.engine.sequences = a.get_int("sequences");

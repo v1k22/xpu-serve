@@ -34,6 +34,9 @@ struct ServiceOptions {
     EngineOptions engine;  // spec_k: 0 is off, kDraftersCount the drafter's own
     std::string model_id;  // empty = the model directory name
     bool vision = true;    // load the vision encoder when the checkpoint has one
+    // Images asked for (--image-max-pixels): a vision encoder that leaves no room for the context is refused at load,
+    // where otherwise the model is served as text with a warning.
+    bool vision_required = false;
     // A model with sliding attention layers keeps only their window in its KV cache (EngineOptions::window_kv): a
     // prefix then comes back from the snapshot at the end of a chat's messages alone. False: every key is kept.
     bool window_kv = true;
