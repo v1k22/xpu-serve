@@ -177,6 +177,8 @@ StagedCalibration::StagedCalibration(const Model& model, const graph::Graph& g,
     kept_.assign(samples_.size(), {});
 }
 
+StagedCalibration::~StagedCalibration() = default;
+
 void StagedCalibration::run(size_t p, const WeightStore& store, const TapSink& sink) {
     XS_CHECK(p == next_ && p < passes_.size(), "calibration: pass ", p, " out of order");
     ++next_;
@@ -199,7 +201,8 @@ void StagedCalibration::run(size_t p, const WeightStore& store, const TapSink& s
     so.precision = backend_name == "cpu-ref" ? DType::F32 : DType::F16;
     so.max_context = longest;
     so.max_step_tokens = {longest};
-    const auto session = make_backend(backend_name)->compile(cut, store, so);
+    if (backend_ == nullptr) backend_ = make_backend(backend_name);
+    const auto session = backend_->compile(cut, store, so);
     std::set<std::string> wanted;
     for (const graph::Value v : cut.inputs())
         wanted.insert(std::get<graph::InputAttrs>(cut.node(v).attrs).name);

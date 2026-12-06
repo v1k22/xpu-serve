@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <span>
 #include <string>
@@ -18,6 +19,8 @@
 #include "models/model.h"
 
 namespace xs {
+
+class Backend;
 
 struct CalibrationOptions {
     std::string backend;          // empty: the first backend of this build (sycl when built)
@@ -67,6 +70,7 @@ class StagedCalibration {
 public:
     StagedCalibration(const Model& model, const graph::Graph& g, std::vector<std::vector<CalibrationTap>> passes,
                       std::vector<std::vector<int32_t>> samples, CalibrationOptions options);
+    ~StagedCalibration();
     // Runs pass `p` (each pass once, in order) over `store`, giving its taps' rows to `sink`.
     void run(size_t p, const WeightStore& store, const TapSink& sink);
     // The first node pass `p` computes.
@@ -83,6 +87,7 @@ private:
     std::vector<std::vector<char>> later_;           // later_[p][n]: node n is needed by a pass after p
     std::vector<std::map<std::pair<int32_t, int32_t>, HostTensor>> kept_;  // a sample's values handed on
     size_t next_ = 0;
+    std::unique_ptr<Backend> backend_;  // every pass's session: one device context for the whole calibration
 };
 
 // The program calibration reads a model through: its batch graph (logits of every row, so the output layer's input is
