@@ -55,6 +55,9 @@ struct ConvertOptions {
     int64_t group = 64;               // columns per scale: 32, 64 or 128
     int64_t min_elements = 1 << 20;   // smaller matrices stay as they are (they cost little and are often sensitive)
     std::vector<std::string> q8_names;  // matmul weights whose name contains one of these take q8 instead of q4
+    // The tables the model reads on the host (Model::host_tables, Qwen4's n-gram table): Q8 or Q4 (at `group`,
+    // rounded to nearest). Tables the device gathers rows of (a token embedding) stay Q8.
+    DType table_format = DType::Q8;
     QuantScope scope = QuantScope::Bandwidth;
     QuantMethod method = QuantMethod::Rtn;
     std::string calibration_text;     // AWQ, GPTQ: text to run through the model; empty = the built-in data

@@ -498,8 +498,8 @@ int convert_image_gguf(const hub::SourceFiles& files, const std::string& out) {
 
 int convert_gguf(const Args& a, const hub::SourceFiles& files, const std::vector<std::string>& rest) {
     for (const char* flag :
-         {"target", "quant", "group", "q8", "scope", "method", "calib", "calib-tokens", "calib-sample", "backend",
-          "device"}) {
+         {"target", "quant", "group", "q8", "table", "scope", "method", "calib", "calib-tokens", "calib-sample",
+          "backend", "device"}) {
         if (a.has(flag)) {
             fail("convert: --", flag, " does not apply to a GGUF file: its tensors are kept as the file stores them");
         }
@@ -537,7 +537,9 @@ int cmd_convert(const std::vector<std::string>& argv) {
     Args a;
     a.value("out", "output directory for the pack (must not exist or be empty)")
         .value("target", "<model-dir> is a drafter checkpoint (DFlash, DSpine, an assistant) of this model or pack")
-        .value("quant", "format of the matmul weights: q4 | q8 (embedding tables are always q8)", "q4")
+        .value("quant", "format of the matmul weights: q4 | q8 (a token embedding table is always q8)", "q4")
+        .value("table", "format of the tables the model reads on the host, Qwen4's n-gram table: q8 | q4 (half the "
+               "size: 21.8 to about 11 GB for Qwen4-35B-A3B; rounded to nearest at --group's columns)", "q8")
         .value("group", "columns per scale: 32 | 64 | 128 (default: 32 for q4, 64 for q8)")
         .value("q8", "comma-separated parts of weight names to keep at q8 (e.g. linear_attn,down_proj)")
         .value("scope", "which matmul weights: bandwidth (those it makes faster: decode, a policy's action expert) | all",
@@ -604,6 +606,9 @@ int cmd_convert(const std::vector<std::string>& argv) {
     if (quant != "q4" && quant != "q8") fail("--quant must be q4 or q8, got '", quant, "'");
     o.format = quant == "q4" ? DType::Q4 : DType::Q8;
     o.group = a.get("group").empty() ? (o.format == DType::Q4 ? 32 : 64) : a.get_int("group");
+    const std::string& table = a.get("table");
+    if (table != "q4" && table != "q8") fail("--table must be q4 or q8, got '", table, "'");
+    o.table_format = table == "q4" ? DType::Q4 : DType::Q8;
     for (std::string list = a.get("q8"); !list.empty();) {
         const size_t comma = list.find(',');
         o.q8_names.push_back(list.substr(0, comma));

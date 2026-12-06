@@ -241,7 +241,9 @@ xpu-serve serve ~/models/Qwen3.5-4B-q4 --device GPU
   less decode speed (the scales are applied as the weights are read); `--method awq` the scales alone;
   `--method rtn` the old pack, at once and without a GPU. Policies, drafters and decision models round to nearest.
 - Embedding tables are q8 in either case, small matrices and non-matmul tensors stay as they are, and `--q8 name,...`
-  keeps chosen weights (parts of their names) at q8. The format of every tensor is in the pack's `xpu_pack.json`.
+  keeps chosen weights (parts of their names) at q8. A table the model reads on the host (Qwen4's n-gram table) is
+  q8 too unless `--table q4` halves it (Qwen4-35B-A3B's 21.8 GB to about 11 GB of host memory, rounded to nearest).
+  The format of every tensor is in the pack's `xpu_pack.json`.
 - Which matmul weights are quantized follows one rule for every model, read off the model's own graph: a weight whose
   matmuls read it more than they compute (a step-dependent number of rows, as in decode, or at most 64 rows per call)
   is quantized, because a smaller weight makes those matmuls faster; weights of compute-bound matmuls (an image

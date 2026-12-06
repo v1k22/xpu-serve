@@ -158,7 +158,7 @@ void plan_graph(const graph::Graph& g, const WeightStore& weights, DType matmul_
 
 // A language model: the text decoder's graph and its drafter's programs (speculative decoding) at the requested format, its
 // media encoders' (vision, audio) at q8 (they run once per item and are compute-bound: only with scope All; their
-// quality is not measured at q4 yet), and the tables the model reads on the host at q8.
+// quality is not measured at q4 yet), and the tables the model reads on the host at table_format (q8 by default).
 std::map<std::string, DType> plan_formats(const Model& model, const ConvertOptions& o) {
     std::map<std::string, DType> plan;
     plan_graph(model.graph(), model.weights(), o.format, o.scope, o, plan);
@@ -175,7 +175,7 @@ std::map<std::string, DType> plan_formats(const Model& model, const ConvertOptio
         }
     }
     for (const std::string& name : model.host_tables()) {
-        if (const auto f = fitting(name, model.weights().get(name), DType::Q8, o)) plan[name] = *f;
+        if (const auto f = fitting(name, model.weights().get(name), o.table_format, o)) plan[name] = *f;
     }
     return plan;
 }
@@ -202,13 +202,13 @@ std::map<std::string, DType> plan_formats(const Policy& policy, const ConvertOpt
 }
 
 // A decision model: every program at the requested format (they read a prompt, or a row per option or question: a
-// step-dependent number of rows), and the tables the model reads on the host at q8.
+// step-dependent number of rows), and the tables the model reads on the host at table_format (q8 by default).
 std::map<std::string, DType> plan_formats(const DecisionModel& model, const ConvertOptions& o) {
     std::map<std::string, DType> plan;
     for (const graph::Graph* g : model.programs())
         plan_graph(*g, model.weights(), o.format, o.scope, o, plan);
     for (const std::string& name : model.host_tables()) {
-        if (const auto f = fitting(name, model.weights().get(name), DType::Q8, o)) plan[name] = *f;
+        if (const auto f = fitting(name, model.weights().get(name), o.table_format, o)) plan[name] = *f;
     }
     return plan;
 }
@@ -504,7 +504,8 @@ ConvertReport convert_model(const ConvertOptions& o) {
     manifest["quant"] = {{"format", o.format == DType::Q4 ? "q4" : "q8"}, {"group", o.group},
                          {"method", report.awq > 0 || report.gptq > 0 ? method_name : "rtn"},
                          {"min_elements", o.min_elements},
-                         {"q8_names", o.q8_names}, {"scope", o.scope == QuantScope::All ? "all" : "bandwidth"}};
+                         {"q8_names", o.q8_names}, {"scope", o.scope == QuantScope::All ? "all" : "bandwidth"},
+                         {"host_tables", o.table_format == DType::Q4 ? "q4" : "q8"}};
     if (report.gptq > 0) {
         manifest["quant"]["gptq"] = {{"calibration_tokens", o.calibration_tokens},
                                      {"calibration", o.calibration_text.empty() ? "built-in" : "text"}};
