@@ -160,8 +160,14 @@ private:
                 }
             }
             x = g.add(x, g.weight(weights_, prefix_ + "patch_embed.proj.bias"));
-            const Value taps = g.gather(g.weight(weights_, prefix_ + "pos_embed.weight"), pos_idx);
-            x = g.add(x, g.reduce_sum(g.mul(taps, pos_w), 2));
+            // The taps weighted and summed one after another, in transformers' order: a tap's rows at a time.
+            const Value table = g.weight(weights_, prefix_ + "pos_embed.weight");
+            Value pos;
+            for (int64_t a = 0; a < kTaps; ++a) {
+                const Value tap = g.mul(g.gather(table, g.slice(pos_idx, 2, a, a + 1)), g.slice(pos_w, 2, a, a + 1));
+                pos = a == 0 ? tap : g.add(pos, tap);
+            }
+            x = g.add(x, g.reshape(pos, {kT, rows, d}));
         }
 
         // 2-D rotary: the head's first half of frequencies reads the row, the second the column, the same frequencies.
