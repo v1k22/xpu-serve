@@ -405,8 +405,11 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
   `reasoning_effort` under its own name (Inkling 2's template reads it).
 - **Images**: `image_url` parts with a base64 `data:` URL (PNG, JPEG, BMP or GIF); the server does not fetch remote
   URLs. `--image-max-pixels` bounds the size Qwen3-Omni's and Qwen4's processor resizes an image to (its tokens and
-  memory). A model whose vision encoder leaves no room for the context on its card is served as text, with a warning
-  that names what gives images; with `--image-max-pixels` (images asked for) such a load is refused instead.
+  memory). At load the server reserves the device memory of the largest image its vision tower takes beside the
+  context, and refuses a larger one by name (a 400 naming the `--image-max-pixels` that fits it) rather than run out
+  of memory halfway; the log says how large an image fits. A model whose vision encoder leaves no room for even the
+  smallest image beside the context is served as text, with a warning; with `--image-max-pixels` (images asked for)
+  a load whose largest image does not fit is refused instead.
 - **Audio**: `input_audio` parts (`{"data": <base64>, "format": "wav" | "mp3" | "flac"}`), for a model that takes
   audio (Qwen3-Omni; Qwen3-ASR, whose reply is `language <Name><asr_text><transcript>`).
 - **Sampling**: `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`,

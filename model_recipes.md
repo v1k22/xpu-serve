@@ -931,7 +931,8 @@ model: thinking is on (effort high) unless a request turns it off. Its MTP head 
 video. Its GGUF files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
-below in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts take 10 seconds):
+below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
+tower in bf16; later starts take 10 seconds):
 
 ```bash
 xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU
@@ -970,30 +971,45 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
   tool-call history).
 - **Sampling** defaults from generation_config.json: temperature 1.0, top_k 20, top_p 0.95.
 
-Images (`image_url` parts) on one B60 with the q4 pack: the tower is 852 MiB of f16 weights on the card, and its
-warm-up (a 768 x 768 image, 576 tokens) holds about 1.1 GiB more for the largest image it has seen, which leaves no
-room for a context beside the pack's 21.1 GB. So `serve -hf Qwen/Qwen4-35B-A3B --device GPU` serves text, with a
-warning that names what gives images; a smaller pixel bound and an i8 cache do (asking for images with
-`--image-max-pixels`, a load that does not fit is refused instead):
+Images (`image_url` parts) by default on one B60 with the q4 pack: the server reserves at load the device memory of
+the largest image its tower takes beside the context, and refuses a larger one by name (a 400 naming the
+`--image-max-pixels` that fits it); the log says how large an image fits:
 
 ```bash
-xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU.0 --ctx 24576 --kv-dtype i8 --prefill-chunk 256 \
-  --image-max-pixels 409600
+xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU                         # images of up to 5,627 tokens
+xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU --spec mtp --spec-k 2   # with drafting: up to 2,126 tokens
 ```
 
+- **What fits** beside the q4 pack: the context comes first, images get what it leaves (f16 cache, default
+  `--prefill-chunk`; the tower at q8 in a pack of convert revision 3, or in bf16 in a pack made before):
+
+  | `--ctx` | Images of up to (tower at q8) | (tower in bf16) | With `--spec mtp --spec-k 2` (q8) |
+  |---|---|---|---|
+  | 8,192 (default) | 5,627 tokens | 4,010 | 2,126 |
+  | 12,288 | | 3,466 | text |
+  | 16,384 | 4,539 | 2,875 | |
+  | 20,480 | | 2,280 | |
+  | 24,576 | 3,450 | text | |
+  | 32,768 | 2,261 | | |
+
+  "Text": not even the smallest image (64 tokens) fits, and the model is served as text with a warning. The tower in
+  bf16 leaves no room beside the MTP head at 8,192 either. `--no-vision` leaves the tower out (the text contexts
+  above); `--kv-dtype i8` or a smaller `--prefill-chunk` leaves images more room.
+- **Memory**: the tower holds 574 MiB of weights at q8 (852 in bf16: the MLP's output projections, 4,304 columns,
+  stay bf16 at group 32), and about 155 KB a token of the image it runs (its values in f16, its attention on the
+  fused kernel), in the one step workspace the decoder's sessions share on the device: an image of 2,000 tokens takes
+  about the decoder's own step (0.3 GiB at 1,024-token chunks), so it costs nothing beside it.
 - **An image's tokens**: one per 32 x 32 pixels after Qwen2-VL's resize within the processor's bounds (65,536 to
-  16,777,216 pixels): a 640 x 480 photo is 300 tokens, an 800 x 520 receipt 400, a 2048 x 1365 photo 2,752 (400
-  under `--image-max-pixels 409600`). The tower takes 80 to 175 ms an image of 260 to 400 tokens on the B60, 4.0 s
-  for 2,752.
-- **What fits** beside the q4 pack: the command above (`--ctx 24576`, i8, chunks of 256) with nothing left of the
-  card; the default pixel bound leaves no context. Images and the MTP head (`--spec mtp`) together do not fit one
-  card with the q4 pack (128 MiB short at `--ctx 8192`): two cards (`--devices GPU.0,GPU.1`) or UD-IQ4_XS with its
-  mmproj file, which has more room ([Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf)). An image larger than the warm-up's
-  needs more of the card than the bill counts. `--no-vision` leaves the tower out (the text contexts above).
+  16,777,216 pixels): a 640 x 480 photo is 300 tokens, an 800 x 520 receipt 400, a 2048 x 1365 photo 2,752 (refused
+  beside the MTP head at 8,192: `--image-max-pixels 2177024` resizes it to fit). The tower takes 70 to 120 ms an image
+  of 260 to 400 tokens on the B60, 2.8 s for 2,752.
 - **Answers** (thinking off, greedy): two cats and two remotes counted; the four people on a baseball field named
   (pitcher, batter, catcher, umpire); every item, price and the total of a receipt read; a skier and a woman with
   her dog on a beach described; with the receipt after 3,300 tokens of notes (3,661 tokens, past the sparse budget)
-  its total and a line item read back. Prefill 440 to 1,200 tok/s and decode 34 to 47 tok/s for those prompts.
+  its total and a line item read back. The same with the tower at q8 and with the MTP head. Prefill 940 to 2,100
+  tok/s and decode 66 to 74 tok/s for those prompts by default, decode 85 to 101 tok/s with `--spec mtp --spec-k 2`.
+- **The tower's rows** against transformers fp32 (f16 on the B60, four photos of 260 to 2,752 tokens): cosine
+  0.99994 to 0.999999 in bf16, 0.99988 to 0.99995 at q8.
 
 Accuracy of the packs, against the checkpoint in fp32 (cpu-ref, the same logits as transformers) over wikitext-2's
 test split, 8 windows of 512 tokens (2,040 positions):

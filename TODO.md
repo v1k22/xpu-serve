@@ -479,15 +479,27 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       8,192 values a row, through the host); greedy text at f16 departs from plain decoding at this model's near ties
       because a verify's rows take other matmul paths than a decode step's (`gemv=vector`: 5 of 6 replies equal
       instead of 1)
-- [ ] A vision tower's memory on a full card, so that Qwen4's q4 pack takes images by default on one B60 (today it
-      is served as text there unless `--image-max-pixels` makes room): the tower at q8 in a pack, and the encoder's
-      arena and scratch shared with the decoder's (they never run at once) instead of held beside them (Qwen4's
-      tower: 852 MiB of weights and 1.1 GiB of arena and scratch after its 768 x 768 warm-up); a larger image than
-      the warm-up's needs more than the bill counts (warm up at the processor's bound, or bill it)
+- [x] A vision tower's memory on a full card: Qwen4's q4 pack takes images by default on one B60 (`serve -hf`,
+      `--ctx 8192`, f16 cache: images of up to 5,627 tokens; 2,126 beside the MTP head). The step workspace of a
+      device's sessions shared (encoder and decoder hold the larger step, not the sum); the tower's values in f16 and
+      its attention on the fused kernel (1.1 GiB at 768 x 768 to 87 MiB; 143 KB an image token); its position taps a
+      tap at a time (186 to 143 KB a token); its weights at q8 in a pack (852 to 574 MiB, convert revision 3); the
+      encoder's largest run reserved at load beside the context and a larger image refused by name; a step's bill
+      counts its matmul, attention and quantized-cache scratch (docs/decisions/0045)
+- [ ] The SYCL backend's tally of device memory counts this process's allocations only: another process on the card,
+      or memory a runtime keeps after a context ends (a calibration's per-pass contexts did: fixed by one backend for
+      all passes), is not in it, and a load that fills the card to the tally's limit (images beside the q4 pack) then
+      loses the device. Bound the limit by what the device reports free, where the driver tells it
+- [ ] Vision towers at q8 in a pack (what convert gives them with either scope): measure Gemma 4's and Inkling 2's,
+      and Qwen3-Omni's audio encoder with `--scope all` (Qwen3-Omni's tower at q8 was 0.991 to 0.997 from fp32); a
+      pack of an earlier revision could take its tower at q8 in place rather than be converted again
+- [ ] Qwen3-VL's tower, the rest of its step memory: the MLP's first matmul and the qkv projection write f32 (an
+      elementwise program reads them, and plan_half_values keeps a value an elementwise program reads in f32); in f16
+      an image token would take about a third less
 - [ ] `--image-max-pixels` for the Qwen3.5 family: its loader reads the bound, the registry refuses it but for
       qwen3_omni_moe and qwen4_moe
-- [ ] The vision tower's attention past a few thousand patches: a 2048 x 1365 photo (11,008 patches) takes 4.0 s on
-      the B60 through the GEMM path
+- [ ] The vision tower past a few thousand patches: a 2048 x 1365 photo (11,008 patches) takes 2.8 s on the B60 (4.0
+      s on the GEMM path before its attention took the fused kernel at head_dim 72)
 - [x] `convert --table q4`: the tables a model reads on the host (Qwen4's n-gram table) at q4, rounded to nearest at
       `--group`'s columns (q8 stays the default): a Qwen4 pack's table 21.8 GB to about 11 GB, as unsloth's
       UD-IQ4_XS keeps it (IQ4_NL: KL from fp32 0.064 against 0.061 with its Q8_0 table)
