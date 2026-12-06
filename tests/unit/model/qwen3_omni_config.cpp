@@ -1,8 +1,10 @@
 // Qwen3-Omni's config (qwen3_omni over qwen3, qwen3_audio and qwen3_vision): the released 30B-A3B thinker's layout,
-// Qwen2VLImageProcessor's sizes and pixel bounds, and what is refused by name.
+// Qwen2VLImageProcessor's sizes, pixel bounds and the tokens they give, and what is refused by name.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
 #include <nlohmann/json.hpp>
 
 #include "models/model.h"
@@ -85,6 +87,38 @@ TEST_SUITE("qwen3_omni config") {
         CHECK(resized(30, 30) == std::pair<int64_t, int64_t>{64, 64});     // up to the least pixels
         CHECK(resized(2048, 2048, 1048576) == std::pair<int64_t, int64_t>{1024, 1024});
         CHECK_THROWS_WITH_AS(resized(1, 201), doctest::Contains("aspect ratio"), xs::Error);
+    }
+
+    TEST_CASE("token bounds: every image smart_resize takes gives from the fewest to the most tokens") {
+        struct Bounds {
+            int64_t min_pixels, max_pixels;
+        };
+        for (const Bounds& pb : {Bounds{3136, 12845056}, Bounds{65536, 16777216}, Bounds{65536, 409600},
+                                 Bounds{65536, 65536}, Bounds{65536, 1048576}, Bounds{3136, 3136}}) {
+            CAPTURE(pb.min_pixels);
+            CAPTURE(pb.max_pixels);
+            const xs::qwen3_vision::TokenBounds b = xs::qwen3_vision::token_bounds(32, pb.min_pixels, pb.max_pixels);
+            int64_t fewest = std::numeric_limits<int64_t>::max(), most = 0;
+            const auto take = [&](int64_t h, int64_t w) {
+                const auto [rh, rw] = xs::qwen3_vision::smart_resize(h, w, 32, pb.min_pixels, pb.max_pixels);
+                fewest = std::min(fewest, rh / 32 * (rw / 32));
+                most = std::max(most, rh / 32 * (rw / 32));
+            };
+            for (int64_t h = 1; h <= 5000; h += 13) {
+                for (int64_t w = h; w <= std::min<int64_t>(200 * h, 6000); w += 11) {
+                    take(h, w);
+                    take(w, h);
+                }
+            }
+            for (int64_t h = 1; h <= 40; ++h) take(h, 200 * h);  // the widest an image may be
+            CHECK(fewest >= b.fewest);
+            CHECK(most <= b.most);
+        }
+        // The release's bounds: the bounds are the processor's, met by a square image each way.
+        const xs::qwen3_vision::TokenBounds b = xs::qwen3_vision::token_bounds(32, 65536, 16777216);
+        CHECK(b.fewest == 64);
+        CHECK(b.most == 16384);
+        CHECK(xs::qwen3_vision::token_bounds(32, 65536, 409600).most == 400);
     }
 
     TEST_CASE("the processor's pixel bounds: preprocessor_config.json's, lowered by --image-max-pixels") {

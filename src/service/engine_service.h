@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -68,13 +69,25 @@ public:
     bool transcribes() const override;
     TranscriptionResult transcribe(const TranscriptionRequest& request, const TextCallback& on_text) override;
 
+    // The most rows a run of an encoder program may give, for which device memory was reserved at load (0: no limit
+    // beside the warm-up's sizes); `pixels` a row stands for and the `context` it was reserved beside, for messages.
+    struct RunLimit {
+        int64_t rows = 0;
+        int64_t pixels = 0;
+        int64_t context = 0;
+    };
+    using RunLimits = std::array<std::vector<RunLimit>, kModalities>;  // by modality, by program
+
 private:
     struct Job;
 
     EngineService() = default;
     void worker_loop();
+    // Refuses by name an item (`what`) with a run past its program's limit.
+    void check_runs(const MediaInput& media, const std::string& what) const;
 
     ModelCard card_;
+    RunLimits run_limits_;
     std::unique_ptr<tok::Tokenizer> tokenizer_;
     std::unique_ptr<chat::ChatTemplate> template_;
     std::unique_ptr<Engine> engine_;

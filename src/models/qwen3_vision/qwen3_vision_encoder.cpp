@@ -43,6 +43,11 @@ public:
     }
 
     std::vector<const Graph*> programs() const override { return {&graph_}; }
+    RunRows run_rows(size_t) const override {
+        const int64_t factor = cfg_.patch * cfg_.merge;
+        const TokenBounds b = token_bounds(factor, proc_.min_pixels, proc_.max_pixels);
+        return {b.fewest, b.most, factor * factor};
+    }
     int32_t placeholder_token() const override { return image_token_; }
     int32_t soft_token() const override { return image_token_; }
     std::vector<int32_t> token_run(int64_t n) const override {

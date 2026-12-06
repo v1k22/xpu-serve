@@ -100,4 +100,19 @@ std::pair<int64_t, int64_t> smart_resize(int64_t height, int64_t width, int64_t 
     return {h_bar, w_bar};
 }
 
+TokenBounds token_bounds(int64_t factor, int64_t min_pixels, int64_t max_pixels) {
+    const double f = static_cast<double>(factor), area = f * f;
+    const double lo = static_cast<double>(min_pixels), hi = static_cast<double>(max_pixels);
+    TokenBounds b;
+    // Rounded, an image keeps at least min_pixels or is scaled up to them; scaled down past max_pixels, each side is
+    // floored (to one factor at the least), which keeps at least a quarter of max_pixels.
+    b.fewest = std::max<int64_t>(1, static_cast<int64_t>(std::min(std::ceil(lo / area), std::ceil(hi / (4 * area)))));
+    // Scaled down, at most max_pixels, or a side of one factor beside the other up to sqrt(200 max_pixels); scaled up
+    // to min_pixels, each side rounded up: min_pixels and a side of each more at the most.
+    const double down = std::max(std::floor(hi / area), std::floor(std::sqrt(200 * hi) / f));
+    const double up = std::floor(lo / area + (std::sqrt(lo / 200) + std::sqrt(200 * lo)) / f + 1);
+    b.most = static_cast<int64_t>(std::max(down, up));
+    return b;
+}
+
 }  // namespace xs::qwen3_vision

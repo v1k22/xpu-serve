@@ -57,6 +57,14 @@ Processor processor_spec(const std::filesystem::path& dir, const Config& c, int6
 std::pair<int64_t, int64_t> smart_resize(int64_t height, int64_t width, int64_t factor, int64_t min_pixels,
                                          int64_t max_pixels);
 
+// Bounds on the tokens (factor x factor pixels each) of any image smart_resize takes: at least `fewest`, at most
+// `most` (an image of an aspect ratio near 200 can give more tokens than max_pixels holds: a side of one factor).
+struct TokenBounds {
+    int64_t fewest = 0;
+    int64_t most = 0;
+};
+TokenBounds token_bounds(int64_t factor, int64_t min_pixels, int64_t max_pixels);
+
 // The tower over `weights` under `prefix` ("thinker.visual."); `image_token` is what the chat template renders once
 // per image and what the prompt holds once per merged token.
 std::unique_ptr<VisionEncoder> make_encoder(const Config& c, const Processor& p, const WeightStore& weights,

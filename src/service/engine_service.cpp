@@ -22,7 +22,56 @@ namespace xs {
 
 namespace {
 
-// A neutral item of modality `m` (a gray square, a second of silence), for an encoder's first run.
+// The device memory of each encoder program's largest run, reserved now beside the decoder's context and its steps
+// (Session::reserve_run), for an encoder whose runs vary in size (MediaEncoder::run_rows): the rows each program's
+// runs may give, 0 where the warm-up item's runs are the largest. An item's rows are prompt tokens, so the context
+// bounds them too. Throws when an encoder has no room for its smallest item, or, with images asked for at a pixel
+// bound (`required`), for its largest.
+EngineService::RunLimits reserve_encoder_runs(const Model& model, EncoderSessions& encoders, int64_t context,
+                                              bool required) {
+    EngineService::RunLimits limits;
+    for (size_t k = 0; k < kModalities; ++k) {
+        if (encoders[k] == nullptr) continue;
+        const auto m = static_cast<Modality>(k);
+        const MediaEncoder& encoder = *model.encoder(m);
+        const size_t programs = encoder.programs().size();
+        limits[k].assign(programs, EngineService::RunLimit{});
+        for (size_t p = 0; p < programs; ++p) {
+            const MediaEncoder::RunRows r = encoder.run_rows(p);
+            if (r.most <= 0) continue;
+            const int64_t most = std::min(r.most, context - 1);
+            const int64_t fewest = std::min(r.fewest, most);
+            const int64_t rows = encoders[k]->reserve_run(p, fewest, most);
+            const auto pixels = [&](int64_t n) { return r.pixels > 0 ? str_cat(" (", n * r.pixels, " pixels)") : ""; };
+            if (rows == 0) {
+                fail("the ", modality_name(m), " encoder has no room for its smallest ", modality_name(m), " (", fewest,
+                     " tokens", pixels(fewest), ") beside a context of ", context, " tokens");
+            }
+            if (rows < most && required) {
+                fail(modality_name(m), "s of up to ", most, " tokens", pixels(most), " do not fit beside a context of ",
+                     context, " tokens: at most ", rows, " tokens", pixels(rows),
+                     " do (a smaller --image-max-pixels, or a smaller --ctx)");
+            }
+            limits[k][p] = EngineService::RunLimit{rows, r.pixels, context};
+            const int64_t free = encoders[k]->free_device_bytes();
+            char left[64] = "";
+            if (free >= 0) std::snprintf(left, sizeof(left), "; %.1f GiB of the device left", free / 1073741824.0);
+            if (rows < most) {
+                log::warn(modality_name(m), "s of up to ", rows, " tokens", pixels(rows), " fit beside a context of ",
+                          context, " tokens", left, "; a larger one (the processor's go up to ", r.most,
+                          " tokens) is refused by name",
+                          r.pixels > 0 ? str_cat(": --image-max-pixels ", rows * r.pixels, " resizes them to fit") : "",
+                          ", or a smaller --ctx leaves them more room");
+            } else {
+                log::info(
+                    modality_name(m), "s of up to ", rows, " tokens", pixels(rows), " reserved beside the context",
+                    most < r.most ? str_cat(" (which bounds them; the processor's go up to ", r.most, ")") : "", left);
+            }
+        }
+    }
+    return limits;
+}
+
 }  // namespace
 
 struct EngineService::Job {
@@ -194,6 +243,7 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
     // A vision encoder nobody asked for (no --image-max-pixels) that leaves no room for the context is dropped: the
     // model is served as text, with a warning that says what gives images.
     EncoderSessions encoders;
+    RunLimits run_limits;
     Timer compile_timer;
     std::unique_ptr<Session> session;
     try {
@@ -222,6 +272,7 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
         compile_timer = Timer();
         session = plan ? split::compile(*backend, programs, model->weights(), session_options, *plan)
                        : backend->compile(programs, model->weights(), session_options);
+        run_limits = reserve_encoder_runs(*model, encoders, engine_options.max_context, options.vision_required);
     } catch (const Error& e) {
         const bool media = std::any_of(encoders.begin(), encoders.end(), [](const auto& x) { return x != nullptr; });
         if (!media && model->vision() == nullptr) throw;
@@ -229,9 +280,8 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
             fail(e.what(), " (the media encoders hold some of that memory: --no-vision leaves them out)");
         }
         log::warn("the vision encoder leaves no room for a context of ", engine_options.max_context, " tokens (",
-                  e.what(), "): serving ", info.id, " as text. For images: --image-max-pixels (409600, 400 tokens ",
-                  "an image) with --kv-dtype i8 or a smaller --ctx, or more devices (--devices); --no-vision keeps ",
-                  "this quiet");
+                  e.what(), "): serving ", info.id, " as text. For images: a smaller --ctx, --kv-dtype i8, or more ",
+                  "devices (--devices); --no-vision keeps this quiet");
         session.reset();
         encoders = EncoderSessions{};
         model.reset();
@@ -250,6 +300,7 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
     s->card_.dialect = info.dialect;
     s->card_.default_sampling = info.default_sampling;
     s->card_.stop_token_ids = info.stop_token_ids;
+    s->run_limits_ = std::move(run_limits);
     s->engine_ = std::make_unique<Engine>(std::move(model), std::move(session), std::move(encoders), engine_options);
     s->worker_ = std::thread([raw = s.get()] { raw->worker_loop(); });
     log::info("ready in ", static_cast<int>(timer.elapsed_ms()), " ms");
@@ -284,17 +335,33 @@ MediaInput EngineService::prepare_media(Modality m, std::span<const uint8_t> enc
         case Modality::Image: {
             const image::Image img = image::decode(encoded);
             MediaInput media = model.vision()->prepare(img);
+            check_runs(media, str_cat("an image of ", img.width, " x ", img.height, " pixels"));
             media.key = image::content_hash(img);
             return media;
         }
         case Modality::Audio: {
             const audio::Audio clip = audio::decode(encoded);
             MediaInput media = model.audio()->prepare(clip);
+            check_runs(media, "an audio clip");
             media.key = audio::content_hash(clip);
             return media;
         }
     }
     fail("unknown modality");
+}
+
+void EngineService::check_runs(const MediaInput& media, const std::string& what) const {
+    const std::vector<RunLimit>& limits = run_limits_[static_cast<size_t>(media.modality)];
+    for (const EncoderRun& run : media.runs) {
+        if (run.program >= limits.size() || limits[run.program].rows <= 0) continue;
+        const RunLimit& l = limits[run.program];
+        if (run.rows <= l.rows) continue;
+        fail(what, " is ", run.rows, " tokens at the processor's size, more than the ", l.rows, " ",
+             modality_name(media.modality), " tokens this server takes beside its context of ", l.context,
+             " tokens (the device memory reserved for its encoder at load): send a smaller one",
+             l.pixels > 0 ? str_cat(", or serve with --image-max-pixels ", l.rows * l.pixels, " to resize such images ",
+                                    "to fit") : "");
+    }
 }
 
 std::vector<int32_t> EngineService::expand_media(std::vector<int32_t> prompt,

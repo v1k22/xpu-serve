@@ -52,6 +52,19 @@ public:
     virtual std::vector<const graph::Graph*> programs() const = 0;
     // A neutral item whose runs use every program: run once at load, so no request pays a program's first-run setup.
     virtual MediaInput warm_up_item() const = 0;
+    // For an encoder whose runs each take as many tokens (kT) as rows they give and vary in size within its bounds
+    // (a vision tower: a run an image, resized within the processor's pixel bounds): the fewest and the most rows a
+    // run of `program` gives, which a service reserves device memory for at load, and the pixels a row stands for
+    // (for messages). All 0 when no run is larger than the warm-up item's.
+    struct RunRows {
+        int64_t fewest = 0;
+        int64_t most = 0;
+        int64_t pixels = 0;
+    };
+    virtual RunRows run_rows(size_t program) const {
+        (void)program;
+        return {};
+    }
     // The token the chat template renders once per item.
     virtual int32_t placeholder_token() const = 0;
     // What one placeholder becomes in the prompt for an item of `num_tokens` soft tokens.
