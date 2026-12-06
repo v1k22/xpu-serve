@@ -58,8 +58,8 @@ optimized one) and what was measured**; this page says what is supported and how
   files by their first part: `qwen35`, `qwen35moe`, `gemma4`, `gemma4-assistant`, `inkling2_loop` and `inkling2`
   (Inkling 2 in mainline llama.cpp's layout and Unsloth's, with its DSpark drafter's file in either format and its
   vision tower's), `qwen4exp` (Qwen4-35B-A3B, its n-gram table from the quant's second part or from a table file of
-  its own, `--ple`, and its vision tower's file), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19 of GGUF's block formats and
-  Unsloth's NVFP4, MXFP4 and Q2_0 (expert banks included), kept as the file stores them
+  its own, `--ple`, and its vision tower's file), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19
+  of GGUF's block formats and Unsloth's NVFP4, MXFP4 and Q2_0 (expert banks included), kept as the file stores them
 - ✅ **Two GPUs for one model**: a language model's layers split across devices (`--devices GPU.0,GPU.1`), for
   models that do not fit one card
 - ✅ **Speculative decoding**: Qwen's MTP heads, Gemma 4's assistants, DFlash 2 and DSpine block drafters

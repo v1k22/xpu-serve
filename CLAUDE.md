@@ -865,9 +865,10 @@ Hugging Face safetensors (8.1 first, if it does not).
   `qwen4exp` (Qwen4-35B-A3B, unsloth's quants: two parts each, the n-gram table alone in the second) imports into the
   release's layout with the table kept in its format (11.5 GB of IQ4_NL for most quants), read on the host; `--ple`
   names a table file of its own in place of the quant's (unsloth's `engram/*.gguf_file`), but the quant's own second
-  part must still be there (a split model is read whole); its MTP block is imported (`mtp.*`) and drafts (`--spec mtp`), and its
-  `mmproj` file (images: Qwen3.5's tower file) is read with `--mmproj`, or beside the file, or fetched by `-hf`. A Gemma 4 with experts (26B-A4B) and every other architecture are refused by
-  name. Tokenizers of the importer's table: byte-level BPE (`tokenizer.ggml.model` gpt2) with `tokenizer.ggml.pre`
+  part must still be there (a split model is read whole); its MTP block is imported (`mtp.*`) and drafts (`--spec
+  mtp`), and its `mmproj` file (images: Qwen3.5's tower file) is read with `--mmproj`, or beside the file, or fetched
+  by `-hf`. A Gemma 4 with experts (26B-A4B) and every other architecture are refused by name. Tokenizers of the
+  importer's table: byte-level BPE (`tokenizer.ggml.model` gpt2) with `tokenizer.ggml.pre`
   `qwen35`, `qwen4`, `inkling2`, `modern-bert` and `mmbert`, and `gemma4`. The pack's chat template and stop tokens
   are the file's: a publisher's changed template is what it renders, and a stop token only the original checkpoint's
   config names (Qwen3.5's `<|endoftext|>`) is not one (Qwen4's text_config names it, which a pack keeps); for
