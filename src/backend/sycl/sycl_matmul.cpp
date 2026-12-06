@@ -278,6 +278,27 @@ template void matmul_quant<float, half>(sycl::queue&, Scratch&, const float*, co
 template void matmul_quant<half, half>(sycl::queue&, Scratch&, const half*, const QuantWeight&, half*, int64_t,
                                        int64_t, int64_t, const QuantMatmulPlan&, bool);
 
+size_t matmul_scratch_bytes(int64_t m, int64_t n, int64_t k, const QuantWeight* w, bool half_w, bool half_x,
+                            const QuantMatmulPlan& plan) {
+    const size_t x_bytes = half_x ? 0 : static_cast<size_t>(m * k) * sizeof(half);  // x converted for a GEMM
+    if (w == nullptr) return m > kGemvMaxRows && half_w ? x_bytes : 0;
+    switch (quant_path(m, n, k, *w, plan)) {
+        case QuantPath::GemvXmx:
+            if (w->block != nullptr) return gemv_block_xmx_scratch(m, k);
+            {
+                const QuantGemvPart part{*w, nullptr, n};
+                return gemv_quant_xmx_scratch(&part, 1, m, k);
+            }
+        case QuantPath::Gemv:
+            return static_cast<size_t>(m * k) * sizeof(float);  // x copied where it is not 16-byte aligned
+        case QuantPath::Dequant:
+            if (plan.f32) return static_cast<size_t>(n * k) * sizeof(float);
+            return align_up(static_cast<size_t>(n * k) * sizeof(half)) + x_bytes;
+        default:
+            return x_bytes;
+    }
+}
+
 namespace {
 
 bool rows_path(const AttentionShape& s, AttentionPath path) {
@@ -285,15 +306,19 @@ bool rows_path(const AttentionShape& s, AttentionPath path) {
     return path == AttentionPath::Rows || (path == AttentionPath::Auto && s.tokens <= kAttentionRowsMax);
 }
 
-// The rows path: enough work-groups to fill the GPU, each with at least kMinSplitKeys keys. `run(split, part)`
-// launches the per-row kernel.
-template <typename Run>
-void attention_by_rows(sycl::queue& q, Scratch& scratch, float* out, const AttentionShape& s, const Run& run) {
-    const int64_t rows = s.tokens * s.q_heads;
+// The rows path's split of the keys: enough work-groups to fill the GPU, each with at least kMinSplitKeys keys.
+int64_t rows_split(const AttentionShape& s) {
     const int64_t keys = attention_visible_keys(s);
     const RowsLayout layout = attention_rows_layout(s);
     const int64_t sub_groups = attention_rows_units(s, layout) * layout.sub_groups;
-    const int64_t split = std::clamp<int64_t>(std::min(kTargetSubGroups / sub_groups, keys / kMinSplitKeys), 1, 64);
+    return std::clamp<int64_t>(std::min(kTargetSubGroups / sub_groups, keys / kMinSplitKeys), 1, 64);
+}
+
+// The rows path (rows_split). `run(split, part)` launches the per-row kernel.
+template <typename Run>
+void attention_by_rows(sycl::queue& q, Scratch& scratch, float* out, const AttentionShape& s, const Run& run) {
+    const int64_t rows = s.tokens * s.q_heads;
+    const int64_t split = rows_split(s);
     if (split == 1) {
         run(int64_t{1}, static_cast<float*>(nullptr));
         return;
@@ -504,6 +529,56 @@ void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const 
     if (split > 1) attention_combine(q, part, out, s.tokens * s.q_heads, split, s.head_dim);
 }
 
+size_t attention_scratch_bytes(const AttentionShape& s, const AttentionPlan& plan, bool half_kv, bool half_q,
+                               bool half_out, bool two_parts) {
+    alignas(64) static const char kAligned[64] = {};  // stands for operands as the arena aligns them
+    const void* a = kAligned;
+    const void* second = two_parts ? a : nullptr;
+    const auto partials = [&](int64_t split) {
+        return split > 1 ? static_cast<size_t>(s.tokens * s.q_heads * split * (s.head_dim + 2)) * sizeof(float) : 0;
+    };
+    const auto mqa = [&] {
+        return mqa_attention_scratch_bytes(s, mqa_attention_split(s, s.kv_len, plan.compute_units, plan.local_bytes));
+    };
+    const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
+    if (half_out) {  // attention_half_out's kernels
+        if (!two_parts && block_attention_d72_fits(s, a, a, a, a)) return 0;
+        if (mqa_attention_fits(s, a, a, a, second, second)) return mqa();
+        if (!two_parts && long_attention_fits(s, a, a, a)) return 0;
+        return partials(flash_attention_split(s, plan.compute_units));
+    }
+    // attention()'s paths in its order
+    const bool fused =
+        half_kv && want && plan.xmx && !two_parts && !rows_path(s, plan.path) && flash_attention_shape_fits(s);
+    if (s.block > 0 && !fused) {
+        AttentionShape one = s;
+        one.block = 0;
+        one.tokens = one.kv_len = s.block;
+        return attention_scratch_bytes(one, plan, half_kv, half_q, false, false);
+    }
+    if (rows_path(s, plan.path)) {
+        const int64_t split = rows_split(s);
+        return split > 1 ? static_cast<size_t>(s.tokens * s.q_heads * split * (s.head_dim + 2)) * sizeof(float) : 0;
+    }
+    if (half_kv && half_q && want && plan.xmx) {
+        if (!two_parts && block_attention_d72_fits(s, a, a, a, a)) return 0;
+        if (mqa_attention_fits(s, a, a, a, second, second)) return mqa();
+    }
+    if (half_kv && want && plan.xmx && !two_parts && long_attention_fits(s, a, a, a)) return 0;
+    if (fused) return partials(flash_attention_split(s, plan.compute_units));
+    // the GEMM path: a chunk of queries' packed q, scores, probabilities and output
+    const size_t kv_size = half_kv ? sizeof(half) : sizeof(float);
+    const int64_t group = s.q_heads / s.kv_heads;
+    const auto per_query = std::max<int64_t>(s.q_heads * s.kv_len * static_cast<int64_t>(sizeof(float) + kv_size), 1);
+    const int64_t budget = plan.score_cache / per_query >= kCacheChunkQueries ? plan.score_cache : kScoreBudget;
+    const int64_t tc = std::clamp<int64_t>(budget / per_query, std::min<int64_t>(16, s.tokens), s.tokens);
+    const auto rows = static_cast<size_t>(s.kv_heads * tc * group);
+    return align_up(rows * static_cast<size_t>(s.head_dim) * kv_size) +
+           align_up(rows * static_cast<size_t>(s.kv_len) * sizeof(float)) +
+           align_up(rows * static_cast<size_t>(s.kv_len) * kv_size) +
+           align_up(rows * static_cast<size_t>(s.head_dim) * sizeof(float));
+}
+
 namespace {
 
 // A quantized stream from key `key` (every head's row) on.
@@ -595,6 +670,43 @@ void attention_quantized(sycl::queue& q, Scratch& scratch, Scratch& kv_scratch, 
     visible.kv_len = s.kv_len - first;
     attention(q, scratch, qp, k, v, out, visible, plan);
     if (quant::turbo_bits(kv.v.format) != 0) kv_rotate(q, out, out, queries, s.head_dim, true);
+}
+
+AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, const AttentionPlan& plan,
+                                                   const quant::KvFormats& formats, bool half_ct) {
+    AttentionScratch r;
+    const int64_t d = s.head_dim;
+    const int64_t queries = s.tokens * s.q_heads;
+    if (rows_path(s, plan.path)) {
+        const int64_t split = rows_split(s);
+        r.scratch = split > 1 ? static_cast<size_t>(queries * split * (d + 2)) * sizeof(float) : 0;
+        return r;
+    }
+    // attention_quantized's: the keys and values a query may see, decoded a chunk at a time on the fused kernel past
+    // kv_chunk of them, else whole for attention()
+    const int64_t past = s.kv_len - s.tokens;
+    const int64_t first = s.window > 0 ? std::max<int64_t>(0, past - s.window + (s.anchored ? 0 : 1)) : 0;
+    const bool rotated_keys = quant::turbo_bits(formats.k) != 0;
+    const bool fused = (plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash) && plan.xmx;
+    if (half_ct && fused && plan.kv_chunk > 0 && s.kv_len - first > plan.kv_chunk && s.block == 0 &&
+        flash_attention_shape_fits(s)) {
+        AttentionShape one_chunk = s;
+        one_chunk.kv_len = plan.kv_chunk;
+        one_chunk.window = 0;
+        const int64_t split = flash_attention_split(one_chunk, plan.compute_units);
+        r.kv_scratch = 2 * align_up(static_cast<size_t>(plan.kv_chunk * s.kv_heads * d) * sizeof(half)) +
+                       (rotated_keys ? align_up(static_cast<size_t>(queries * d) * sizeof(float)) : 0) +
+                       align_up(static_cast<size_t>(queries * (d + 2)) * sizeof(float)) +
+                       align_up(static_cast<size_t>(queries * split * (d + 2)) * sizeof(float));
+        return r;
+    }
+    const auto rows = static_cast<size_t>((s.kv_len - first) * s.kv_heads);
+    r.kv_scratch = 2 * align_up(rows * static_cast<size_t>(d) * (half_ct ? sizeof(half) : sizeof(float))) +
+                   (rotated_keys ? static_cast<size_t>(queries * d) * sizeof(float) : 0);
+    AttentionShape visible = s;
+    visible.kv_len = s.kv_len - first;
+    r.scratch = attention_scratch_bytes(visible, plan, half_ct, false, false, false);
+    return r;
 }
 
 namespace {

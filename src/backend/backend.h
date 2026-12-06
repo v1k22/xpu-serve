@@ -127,6 +127,15 @@ public:
     // Frees the device memory a run's values take until the next run takes it again (the slots' state stays): for a
     // session that sits idle while another one on its device runs.
     virtual void release_scratch() {}
+    // For a program without state slots (a media encoder's): reserves now the device memory of its largest run that
+    // fits beside what the device holds (and a little a backend keeps for what later runs allocate on their own), of
+    // `least` to `most` tokens, so that no run of up to that many tokens takes more later; returns those tokens, or 0
+    // when not even `least` fit (nothing reserved). A backend that sizes no device memory returns `most`.
+    virtual int64_t reserve_run(size_t program, int64_t least, int64_t most) {
+        (void)program;
+        (void)least;
+        return most;
+    }
     // The device memory this process can still take on the session's device; -1 when the backend knows no bound.
     virtual int64_t free_device_bytes() const { return -1; }
 };

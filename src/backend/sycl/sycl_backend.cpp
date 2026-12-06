@@ -217,11 +217,13 @@ struct KvBuffers {
 class GrowingScratch final : public sycl_be::Scratch {
 public:
     explicit GrowingScratch(sycl::queue& q) : q_(q) {}
+    // What get allocates for a request of `bytes` (its headroom): what a bill counts.
+    static size_t allocation(size_t bytes) { return bytes > 0 ? bytes + std::min(bytes / 4, kHeadroom) : 0; }
     void* get(size_t bytes) override {
         if (bytes > buf_.bytes()) {
             q_.wait();
             buf_ = DeviceBuffer();  // freed first: the old and the new never stand together
-            buf_ = DeviceBuffer(q_, bytes + std::min(bytes / 4, kHeadroom));
+            buf_ = DeviceBuffer(q_, allocation(bytes));
         }
         return buf_.get();
     }
@@ -288,6 +290,9 @@ constexpr int64_t kTiledMaxRows = 512;
 // tokens, 18 layers: 225.4 ms a call in one chunk, 226.2 with 2 MiB chunks, 221.3 with 4, 221.6 with 6). On a discrete
 // card the scores stream fast enough that the chunks gain nothing (Arc Pro B60: within its run-to-run spread).
 constexpr int64_t kScoreCacheBytes = int64_t{4} << 20;
+// What a reservation that takes what the device has left (reserve_run) leaves of it for what later runs allocate on
+// their own: a new step shape's elementwise programs, a verify's kept conv and recurrent inputs.
+constexpr int64_t kLaterBytes = int64_t{64} << 20;
 // From how many rows the GEMV's matrix-engine version (gemv_quant_xmx) wins: its cost is about flat in the rows, the
 // GEMV's grows with them, and one row is the only count at which the GEMV streams the weight faster.
 constexpr int64_t kXmxGemvRows = 2;
@@ -364,10 +369,78 @@ bool device_quantized(DType t) {
     return is_quantized(t) || t == DType::Block;
 }
 
+// The step memory of the sessions a backend compiles on one device: the arena a run's values live in and the scratch
+// its kernels take. Nothing in either outlives a run (a run's outputs go to the host, state lives in the slots and
+// buffers), and a backend's sessions on one device share its one in-order queue, so one workspace serves them all
+// and the device holds the largest step any of them takes, not the sum: an engine's media encoders beside its
+// decoder. Sessions sharing it run one at a time (`lock`).
+class SyclWorkspace {
+public:
+    explicit SyclWorkspace(sycl::queue queue) : q_(std::move(queue)) {}
+    ~SyclWorkspace() {
+        try {
+            q_.wait();
+        } catch (...) {
+        }
+    }
+    SyclWorkspace(const SyclWorkspace&) = delete;
+    SyclWorkspace& operator=(const SyclWorkspace&) = delete;
+
+    // What ensure_arena and scratch allocate for a request of `bytes` (their slack): what a bill counts.
+    static size_t arena_allocation(size_t bytes) { return bytes > 0 ? align_up(bytes + bytes / 8) : 0; }
+    static size_t scratch_allocation(size_t bytes) { return bytes > 0 ? align_up(bytes + bytes / 4) : 0; }
+
+    void ensure_arena(size_t bytes) {
+        if (bytes <= arena_.bytes()) return;
+        q_.wait();
+        arena_ = DeviceBuffer();  // freed first: the old and the new never stand together
+        arena_ = DeviceBuffer(q_, arena_allocation(bytes));
+    }
+    char* arena() const { return arena_.get(); }
+    size_t arena_bytes() const { return arena_.bytes(); }
+
+    void* scratch(size_t bytes) {
+        if (bytes > scratch_.bytes()) {
+            q_.wait();
+            scratch_ = DeviceBuffer();  // freed first
+            scratch_ = DeviceBuffer(q_, scratch_allocation(bytes));
+        }
+        return scratch_.get();
+    }
+    size_t scratch_bytes() const { return scratch_.bytes(); }
+
+    // Device memory held now.
+    int64_t bytes() const { return static_cast<int64_t>(arena_.bytes() + scratch_.bytes()); }
+    // What it holds once it takes an arena of `arena` and a scratch of `scratch` bytes too (requests, before slack).
+    int64_t bytes_with(size_t arena, size_t scratch) const {
+        return static_cast<int64_t>(std::max(arena_.bytes(), arena_allocation(arena)) +
+                                    std::max(scratch_.bytes(), scratch_allocation(scratch)));
+    }
+
+    void release() {
+        q_.wait();
+        arena_ = DeviceBuffer();
+        scratch_ = DeviceBuffer();
+    }
+
+    // Held by a session for whatever it does with the workspace: a run, a cut that replays a step, a reservation.
+    std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(mutex_); }
+
+private:
+    sycl::queue q_;
+    DeviceBuffer arena_;
+    DeviceBuffer scratch_;
+    std::mutex mutex_;
+};
+
 class SyclShared final : public sycl_be::Scratch {
 public:
-    SyclShared(sycl::queue queue, int64_t max_context, int64_t rewind_tokens)
-        : q(std::move(queue)), max_context(max_context), rewind_tokens(rewind_tokens) {}
+    SyclShared(sycl::queue queue, std::shared_ptr<SyclWorkspace> workspace, int64_t max_context,
+               int64_t rewind_tokens)
+        : q(std::move(queue)),
+          workspace(std::move(workspace)),
+          max_context(max_context),
+          rewind_tokens(rewind_tokens) {}
     ~SyclShared() override {
         try {
             q.wait();
@@ -376,14 +449,7 @@ public:
         if (host_ != nullptr) sycl::free(host_, q);
     }
 
-    void* get(size_t bytes) override {
-        if (bytes > scratch_.bytes()) {
-            q.wait();
-            scratch_ = DeviceBuffer();  // freed first: the old and the new never stand together
-            scratch_ = DeviceBuffer(q, align_up(bytes + bytes / 4));
-        }
-        return scratch_.get();
-    }
+    void* get(size_t bytes) override { return workspace->scratch(bytes); }
     void* get_host(size_t bytes) override {
         sycl_be::refuse_recording(q);  // the caller fills it for the launches it is about to make
         if (bytes > host_bytes_) {
@@ -396,17 +462,12 @@ public:
         return host_;
     }
 
-    void ensure_arena(size_t bytes) {
-        if (bytes <= arena.bytes()) return;
-        q.wait();
-        arena = DeviceBuffer();  // freed first: the old and the new never stand together
-        arena = DeviceBuffer(q, align_up(bytes + bytes / 8));
-    }
+    void ensure_arena(size_t bytes) { workspace->ensure_arena(bytes); }
+    char* arena() const { return workspace->arena(); }
 
     void release_scratch() {
         q.wait();
-        arena = DeviceBuffer();
-        scratch_ = DeviceBuffer();
+        workspace->release();
         kv_scratch.release();
         buffers.clear();
     }
@@ -457,6 +518,7 @@ public:
     }
 
     sycl::queue q;
+    const std::shared_ptr<SyclWorkspace> workspace;  // the arena and scratch, shared with the device's other sessions
     const int64_t max_context;
     const int64_t rewind_tokens;
     std::vector<SharedKv> kv;        // the current sequence's slots
@@ -471,12 +533,10 @@ public:
     std::vector<DeviceBuffer> weight_buffers;
     std::vector<std::unique_ptr<sycl_be::BlockWeight>> block_weights;  // what a QuantWeight::block points at
     std::map<BlockFormat, const uint32_t*> block_grids;                // codebook tables, uploaded once each
-    DeviceBuffer arena;
     GrowingScratch kv_scratch{q};  // a quantized KV cache decoded for the matrix attention paths
     std::map<std::string, SharedBuffer> buffers;  // graph.h's buffers, by label (release_scratch frees them)
 
 private:
-    DeviceBuffer scratch_;
     void* host_ = nullptr;
     size_t host_bytes_ = 0;
 };
@@ -751,7 +811,7 @@ public:
                 const Loc& l = plan.locs[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
                 std::fprintf(stderr, "sycl: input %s %zu bytes at arena offset %lld of %zu (store %d)\n",
                              input_name(v).c_str(), src.nbytes(), static_cast<long long>(l.offset),
-                             shared_.arena.bytes(), static_cast<int>(l.store));
+                             shared_.workspace->arena_bytes(), static_cast<int>(l.store));
                 q_.wait_and_throw();
             }
         }
@@ -965,7 +1025,8 @@ public:
     struct Need {
         std::map<size_t, std::pair<int64_t, bool>> slots;  // shared slot -> (bytes, grows with the context)
         size_t arena = 0;
-        size_t scratch = 0;  // the most one launch of the step takes of the session's scratch (scratch_need)
+        size_t scratch = 0;     // the most one launch of the step takes of the session's scratch (scratch_need)
+        size_t kv_scratch = 0;  // and of its kv_scratch: a quantized cache decoded for the matrix paths
     };
     Need need(int64_t step, int64_t context) {
         Need n;
@@ -980,20 +1041,64 @@ public:
         const int64_t tokens = std::min(step, context);
         const Plan& plan = plan_for(Step{tokens, context});
         n.arena = plan.arena_bytes;
-        n.scratch = scratch_need(plan, tokens, context);
+        const sycl_be::AttentionScratch r = scratch_need(plan, tokens, context);
+        n.scratch = r.scratch;
+        n.kv_scratch = r.kv_scratch;
         return n;
     }
     // The most one launch of a step of `tokens` over `context` keys takes of the session's scratch, for the ops that
-    // take much of it: an expert bank's grouping and gathered rows, sparse attention's group keys and choices.
-    size_t scratch_need(const Plan& p, int64_t tokens, int64_t context) const {
+    // take much of it: an expert bank's grouping and gathered rows, sparse attention's group keys and choices, a
+    // matmul's x converted to f16 and its quantized weight dequantized for a GEMM, attention's scores (the GEMM path)
+    // or partial rows; and of its kv_scratch, a quantized cache's keys and values decoded. Not counted: attention
+    // after a cache, convolutions (conv_band).
+    sycl_be::AttentionScratch scratch_need(const Plan& p, int64_t tokens, int64_t context) const {
         const auto shape = [&](const Value& v) -> const Dims& {
             return p.shapes[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
         };
-        size_t most = 0;
+        const auto matmul = [&](const Value& x, const Value& w) {  // x [..., k] @ w [n, k]^T
+            const Dims& ws = shape(w);
+            if (ws.size() != 2) return size_t{0};
+            const int64_t k = ws[1], m = numel(shape(x)) / k;
+            const bool quantized = device_quantized(dt(w));
+            return sycl_be::matmul_scratch_bytes(m, ws[0], k, quantized ? &leaf_quant_[static_cast<size_t>(w.node)]
+                                                                        : nullptr,
+                                                 dt(w) == DType::F16, dt(x) == DType::F16, quant_);
+        };
+        // The keys a cache holds at the most in such a step: the context, or a window kept alone and the step.
+        const auto cache_keys = [&](const Value& cache) {
+            const Node& c = graph_.node(cache);
+            if (c.kind != OpKind::KvCache && c.kind != OpKind::KvRead) return context;
+            const auto slot = static_cast<size_t>(std::get<graph::KvCacheAttrs>(c.attrs).slot);
+            return kv_capacity(shared_.kv[kv_slot_[slot]], tokens, context);
+        };
+        size_t most = 0, kv_most = 0;
         for (size_t i = 0; i < graph_.nodes().size(); ++i) {
             const Node& n = graph_.nodes()[i];
             if (p.alias[i] != 0) continue;
-            if (n.kind == OpKind::ExpertMatMul && device_quantized(dt(n.inputs[1]))) {
+            if (n.kind == OpKind::Attention && dt(n.inputs[1]) == kKvCodes) {
+                const Dims& qs = shape(n.inputs[0]);
+                const sycl_be::AttentionScratch a = sycl_be::attention_quantized_scratch_bytes(
+                    attention_shape(i, qs, shape(n.inputs[1]), cache_keys(n.inputs[1])), attention_, kv_format_,
+                    precision_ == DType::F16);
+                most = std::max(most, a.scratch);
+                kv_most = std::max(kv_most, a.kv_scratch);
+            } else if (n.kind == OpKind::MatMul) {
+                most = std::max(most, matmul(n.inputs[0], n.inputs[1]));
+            } else if (n.kind == OpKind::Add && mm_add_[i] >= 0) {  // a residual GEMM: x and w are its reads 1 and 2
+                most = std::max(most, matmul(reads_[i][1], reads_[i][2]));
+            } else if (n.kind == OpKind::Attention && !std::get<graph::AttentionAttrs>(n.attrs).after_cache &&
+                       dt(n.inputs[1]) != kKvCodes) {
+                const Dims& qs = shape(n.inputs[0]);
+                const Dims& ks = shape(n.inputs[1]);
+                const sycl_be::AttentionShape s =
+                    attention_shape(i, qs, ks, graph_.type(n.inputs[1]).shape[0] == kL && qs.size() != 4
+                                                   ? cache_keys(n.inputs[1])
+                                                   : ks[0]);
+                const Value k = attn_split_[i] >= 0 ? reads_[i][1] : n.inputs[1];
+                most = std::max(most, sycl_be::attention_scratch_bytes(
+                                          s, attention_, dt(k) == DType::F16, dt(n.inputs[0]) == DType::F16,
+                                          dt(Value{static_cast<int32_t>(i), 0}) == DType::F16, attn_split_[i] >= 0));
+            } else if (n.kind == OpKind::ExpertMatMul && device_quantized(dt(n.inputs[1]))) {
                 const Dims& ws = shape(n.inputs[1]);
                 const Dims& is = shape(n.inputs[2]);
                 most = std::max(most, sycl_be::expert_matmul_bank_scratch(
@@ -1003,7 +1108,7 @@ public:
                 most = std::max(most, sparse_attention_scratch(i, tokens, context).total());
             }
         }
-        return most;
+        return {most, kv_most};
     }
     // The KV slots this program writes at the capacity need() bills (no slot holds anything yet).
     void reserve_kv(int64_t step) {
@@ -1023,6 +1128,9 @@ public:
             kv.base = kv.keyed = 0;
         }
     }
+
+    // No KV, conv or recurrent slot: every run stands alone.
+    bool stateless() const { return kv_slot_.empty() && fixed_slot_.empty(); }
 
     // Tokens in the slots this program writes (they agree after every run and truncate).
     int64_t cached() const {
@@ -3202,7 +3310,7 @@ private:
         const Loc& l = p.locs[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
         switch (l.store) {
             case Store::Arena:
-                return shared_.arena.get() + l.offset;
+                return shared_.arena() + l.offset;
             case Store::Leaf:
                 return leaf_ptr_[static_cast<size_t>(l.index)] + l.offset;
             case Store::KvK:
@@ -4488,17 +4596,24 @@ public:
     void add(std::unique_ptr<SyclProgram> program) { programs_.push_back(std::move(program)); }
 
     // SessionOptions::max_step_tokens: the KV cache of the whole context and the arena of the largest step, allocated
-    // now, so that a long prompt cannot run out of device memory halfway; refused by name when they do not fit.
+    // now, so that a long prompt cannot run out of device memory halfway; refused by name when they do not fit. The
+    // step's arena and scratch are the device's workspace (SyclWorkspace), which another session may hold already:
+    // the bill counts the larger of the two.
     void reserve(const std::vector<int64_t>& steps, const std::string& device) {
+        const auto lock = shared_->workspace->lock();
+        const SyclWorkspace& ws = *shared_->workspace;
         const auto step_of = [&](size_t p) { return p < steps.size() ? steps[p] : int64_t{0}; };
         const auto sequences = static_cast<int64_t>(shared_->stored.size());
         struct Bill {
             // A sequence's KV slots that grow with the context, and the others; a step; the sequences.
-            // scratch: SyclShared::get's allocation for the largest request, `request`
-            int64_t growing = 0, fixed = 0, arena = 0, scratch = 0, request = 0, sequences = 1;
-            int64_t total() const {  // the arena as SyclShared::ensure_arena allocates it
-                const auto a = static_cast<size_t>(arena);
-                return sequences * (growing + fixed) + static_cast<int64_t>(a > 0 ? align_up(a + a / 8) : 0) + scratch;
+            // scratch: the workspace's allocation for the largest request, `request`; kv_scratch: the session's own
+            // for its largest, `kv_request` (a quantized cache decoded)
+            int64_t growing = 0, fixed = 0, arena = 0, scratch = 0, request = 0, kv_scratch = 0, kv_request = 0;
+            int64_t sequences = 1;
+            int64_t kv() const { return sequences * (growing + fixed); }
+            int64_t step() const {  // as the workspace and the kv_scratch allocate them
+                return static_cast<int64_t>(SyclWorkspace::arena_allocation(static_cast<size_t>(arena))) + scratch +
+                       kv_scratch;
             }
         };
         const auto bill = [&](int64_t context) {
@@ -4514,10 +4629,11 @@ public:
                 }
                 b.arena = std::max(b.arena, static_cast<int64_t>(n.arena));
                 b.request = std::max(b.request, static_cast<int64_t>(n.scratch));
+                b.kv_request = std::max(b.kv_request, static_cast<int64_t>(n.kv_scratch));
             }
             for (const auto& [slot, need] : slots) (need.second ? b.growing : b.fixed) += need.first;
-            const auto request = static_cast<size_t>(b.request);
-            b.scratch = b.request > 0 ? static_cast<int64_t>(align_up(request + request / 4)) : 0;
+            b.scratch = static_cast<int64_t>(SyclWorkspace::scratch_allocation(static_cast<size_t>(b.request)));
+            b.kv_scratch = static_cast<int64_t>(GrowingScratch::allocation(static_cast<size_t>(b.kv_request)));
             return b;
         };
         const int64_t context = shared_->max_context;
@@ -4526,27 +4642,32 @@ public:
         const DeviceTally& t = tally(shared_->q.get_device());
         const auto total = static_cast<int64_t>(t.limit);
         const auto held = static_cast<int64_t>(t.bytes.load());  // weights, and what other sessions hold
+        const int64_t others = held - ws.bytes();                // all but the workspace
+        const auto after = [&](const Bill& x) {  // what the device holds once the bill is reserved
+            return others + x.kv() + x.kv_scratch +
+                   ws.bytes_with(static_cast<size_t>(x.arena), static_cast<size_t>(x.request));
+        };
         const auto refuse = [&](const std::string& why) {
             // The longest context, in steps of 1024 tokens, whose bill fits beside what is held (a step's arena
             // shrinks with the cache it reads).
             int64_t lo = 0, hi = context / 1024;
             while (lo < hi) {
                 const int64_t mid = (lo + hi + 1) / 2;
-                if (held + bill(mid * 1024).total() <= total) {
+                if (after(bill(mid * 1024)) <= total) {
                     lo = mid;
                 } else {
                     hi = mid - 1;
                 }
             }
             fail("sycl: a context of ", context, " tokens (--ctx)", sequences > 1 ? str_cat(" in each of ", sequences,
-                 " sequences") : "", " does not fit ", device, " (", gib(total), " GiB): ", gib(held),
-                 " GiB in use (weights, media encoders), the KV cache ", gib(sequences * (b.growing + b.fixed)),
-                 " GiB (",
+                 " sequences") : "", " does not fit ", device, " (", gib(total), " GiB): ", gib(others),
+                 " GiB in use (weights, media encoders), the KV cache ", gib(b.kv()), " GiB (",
                  b.growing / context, " bytes a token), a step of ", std::min(largest, context), " tokens over it ",
-                 gib(b.arena + b.scratch), " GiB", why, "; at most ", lo * 1024,
+                 gib(b.step()), " GiB", ws.bytes() > 0 ? str_cat(" (the device's step memory, which its other ",
+                 "sessions share, holds ", gib(ws.bytes()), " GiB)") : "", why, "; at most ", lo * 1024,
                  " tokens fit (or fewer bytes a token, --kv-dtype i8 or turbo4, or a smaller step, --prefill-chunk)");
         };
-        if (held + b.total() > total) refuse("");
+        if (after(b) > total) refuse("");
         try {
             for (int64_t q = 0; q < sequences; ++q) {
                 shared_->use(q);
@@ -4557,16 +4678,49 @@ public:
             shared_->use(0);
             shared_->ensure_arena(static_cast<size_t>(b.arena));
             if (b.request > 0) shared_->get(static_cast<size_t>(b.request));
+            if (b.kv_request > 0) shared_->kv_scratch.get(static_cast<size_t>(b.kv_request));
         } catch (const Error& e) {
             refuse(str_cat(" (", e.what(), ")"));
         }
         log::info("sycl: reserved the KV cache of ", context, " tokens", sequences > 1 ? str_cat(" for each of ",
-                  sequences, " sequences") : "", " (", gib(sequences * (b.growing + b.fixed)),
-                  " GiB) and a step's ", gib(b.arena + b.scratch), " GiB; ",
+                  sequences, " sequences") : "", " (", gib(b.kv()), " GiB) and a step's ", gib(b.step()),
+                  " GiB (the device's step memory, shared by its sessions: ", gib(ws.bytes()), " GiB); ",
                   gib(total - static_cast<int64_t>(t.bytes.load())), " GiB of ", device, " left");
     }
 
+    // Session::reserve_run: the step memory of a stateless program's largest run that fits, in the workspace.
+    int64_t reserve_run(size_t program, int64_t least, int64_t most) override {
+        SyclProgram& p = at(program);
+        XS_CHECK(p.stateless(), "sycl: reserve_run is for a program without state slots");
+        XS_CHECK(least >= 1 && least <= most, "sycl: reserve_run of ", least, " to ", most, " tokens");
+        const auto lock = shared_->workspace->lock();
+        SyclWorkspace& ws = *shared_->workspace;
+        const DeviceTally& t = tally(shared_->q.get_device());
+        const auto fits = [&](int64_t tokens) {
+            const SyclProgram::Need n = p.need(tokens, tokens);  // a new plan may take a little device memory
+            log::debug("sycl: a run of ", tokens, " tokens: arena ", n.arena >> 20, " MiB, scratch ", n.scratch >> 20,
+                       " MiB");
+            const auto others = static_cast<int64_t>(t.bytes.load()) - ws.bytes();
+            return others + ws.bytes_with(n.arena, n.scratch) + kLaterBytes <= static_cast<int64_t>(t.limit);
+        };
+        if (!fits(least)) return 0;
+        int64_t lo = least, hi = most;  // a run's memory grows with its tokens
+        while (lo < hi) {
+            const int64_t mid = lo + (hi - lo + 1) / 2;
+            if (fits(mid)) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        const SyclProgram::Need n = p.need(lo, lo);
+        ws.ensure_arena(n.arena);
+        if (n.scratch > 0) ws.scratch(n.scratch);
+        return lo;
+    }
+
     void run(size_t program, const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) override {
+        const auto lock = shared_->workspace->lock();
         at(program).run(inputs, outputs, only);
     }
     int64_t num_cached(size_t program) const override {
@@ -4574,12 +4728,18 @@ public:
         return programs_[program]->cached();
     }
     void reset() override { shared_->reset(); }
-    void release_scratch() override { shared_->release_scratch(); }
+    void release_scratch() override {
+        const auto lock = shared_->workspace->lock();
+        shared_->release_scratch();
+    }
     int64_t free_device_bytes() const override {
         const DeviceTally& t = tally(shared_->q.get_device());
         return static_cast<int64_t>(t.limit) - static_cast<int64_t>(t.bytes.load());
     }
-    void truncate(size_t program, int64_t n) override { at(program).truncate(n); }
+    void truncate(size_t program, int64_t n) override {  // a cut inside a short step replays it in the scratch
+        const auto lock = shared_->workspace->lock();
+        at(program).truncate(n);
+    }
     StateSnapshot save_state(size_t program) const override { return at(program).save_state(); }
     void restore_state(size_t program, const StateSnapshot& snapshot) override {
         at(program).restore_state(snapshot);
@@ -4600,6 +4760,7 @@ public:
                      "sycl: segments must each be tokens of another sequence");
         }
         XS_CHECK(!segments.empty(), "sycl: a step of no segment");
+        const auto lock = shared_->workspace->lock();
         at(program).run_segments(segments, inputs, outputs, only);
     }
 
@@ -4765,8 +4926,13 @@ public:
         attention.compute_units = devices_[index].get_info<sycl::info::device::max_compute_units>();
         attention.local_bytes = static_cast<int64_t>(devices_[index].get_info<sycl::info::device::local_mem_size>());
         if (integrated_gpu(devices_[index])) attention.score_cache = kScoreCacheBytes;
+        std::shared_ptr<SyclWorkspace> workspace = workspaces_[index].lock();
+        if (workspace == nullptr) {
+            workspace = std::make_shared<SyclWorkspace>(it->second);
+            workspaces_[index] = workspace;
+        }
         auto session = std::make_unique<SyclSession>(
-            std::make_unique<SyclShared>(it->second, options.max_context, options.rewind_tokens));
+            std::make_unique<SyclShared>(it->second, workspace, options.max_context, options.rewind_tokens));
         const sycl_be::QuantMatmulPlan quant =
             quant_plan(devices_[index], attention, options.precision, gemv, few_rows, tiled_rows, block_float);
         for (const graph::Graph* graph : programs) {
@@ -4780,6 +4946,8 @@ public:
 private:
     std::vector<sycl::device> devices_;
     std::map<size_t, sycl::queue> queues_;  // one in-order queue per device, shared by its sessions
+    // The step memory of the device's sessions (SyclWorkspace), while one of them lives.
+    std::map<size_t, std::weak_ptr<SyclWorkspace>> workspaces_;
 };
 
 }  // namespace

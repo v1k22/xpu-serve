@@ -62,6 +62,11 @@ bool xmx_gemv(int64_t m, const QuantGemvPart* parts, int count, int64_t k, const
 template <typename X, typename Y>
 void matmul_quant(sycl::queue& q, Scratch& scratch, const X* x, const QuantWeight& w, Y* y, int64_t m, int64_t n,
                   int64_t k, const QuantMatmulPlan& plan, bool add = false);
+// The most scratch a matmul of x [m, k] in f16 (`half_x`) or f32 by w [n, k] takes (matmul, matmul_accumulate,
+// matmul_half_y, matmul_quant and its parts): `w` a device-quantized weight, or null for a float one, f16 or not
+// (`half_w`); x 64-byte aligned. For the device memory a step is billed (SyclSession::reserve).
+size_t matmul_scratch_bytes(int64_t m, int64_t n, int64_t k, const QuantWeight* w, bool half_w, bool half_x,
+                            const QuantMatmulPlan& plan);
 
 // Whether `count` quantized matmuls of one x at m rows all take quant_gemm (QuantPath::FewRows) and so can share a
 // launch (quant_gemm_parts); x assumed 64-byte aligned.
@@ -135,6 +140,11 @@ bool attention_matrix_path(const AttentionShape& s, AttentionPath path);
 // consumer converting it (an output projection's GEMM). attention_half_out_shape: the shape alone takes them (the
 // operands' addresses are checked as it runs); `two_parts`: the keys in two parts (KvSecond).
 bool attention_half_out_shape(const AttentionShape& s, const AttentionPlan& plan, bool two_parts);
+// The scratch attention() takes for shape `s` with k and v in f16 (`half_kv`) or f32 and q likewise, or
+// attention_half_out (`half_out`), keys in two parts or not; its operands aligned as the arena places them. Not the
+// quantized cache's kv_scratch. For the device memory a step is billed (SyclSession::reserve).
+size_t attention_scratch_bytes(const AttentionShape& s, const AttentionPlan& plan, bool half_kv, bool half_q,
+                               bool half_out, bool two_parts);
 void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const half* k, const half* v, half* out,
                         const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second = {});
 
@@ -146,6 +156,14 @@ void attention_half_out(sycl::queue& q, Scratch& scratch, const half* qp, const 
 template <typename CT>
 void attention_quantized(sycl::queue& q, Scratch& scratch, Scratch& kv_scratch, const float* qp, const KvQuantized& kv,
                          float* out, const AttentionShape& s, const AttentionPlan& plan);
+// What attention_quantized<CT> (CT f16: `half_ct`) takes of `scratch` and of `kv_scratch` for shape `s` over keys and
+// values in `formats`. For the device memory a step is billed (SyclSession::reserve).
+struct AttentionScratch {
+    size_t scratch = 0;
+    size_t kv_scratch = 0;
+};
+AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, const AttentionPlan& plan,
+                                                   const quant::KvFormats& formats, bool half_ct);
 
 // Attention of `count` segments of a step over several sequences in one launch of the per-row kernel (decode): `segs`
 // in device memory, `s` the shape of a segment of the most rows and keys any has, `rows` the step's tokens. A float
