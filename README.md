@@ -246,9 +246,11 @@ xpu-serve serve ~/models/Qwen3.5-4B-q4 --device GPU
   The format of every tensor is in the pack's `xpu_pack.json`.
 - Which matmul weights are quantized follows one rule for every model, read off the model's own graph: a weight whose
   matmuls read it more than they compute (a step-dependent number of rows, as in decode, or at most 64 rows per call)
-  is quantized, because a smaller weight makes those matmuls faster; weights of compute-bound matmuls (an image
-  encoder, a policy's prefix over hundreds of tokens) stay as they are. `--scope all` quantizes every matmul weight
-  instead (the smallest pack). For π0.5 the rule picks the action expert, which runs 50 tokens per flow step.
+  is quantized, because a smaller weight makes those matmuls faster; weights of compute-bound matmuls (a policy's
+  prefix over hundreds of tokens) stay as they are. `--scope all` quantizes every matmul weight instead (the smallest
+  pack). For π0.5 the rule picks the action expert, which runs 50 tokens per flow step. A language model's vision
+  tower runs a step-dependent number of rows (its patches), so it takes q8 (Qwen4-35B-A3B's 852 to 574 MiB, what lets
+  its images fit on one B60).
 - The source can be the model's FP8 release instead of the original (`convert -hf Qwen/Qwen3.8-27B-FP8 --out ...`):
   half the download, the same pack layout and speed, and logits as close to Hugging Face's
   ([docs/decisions/0014](docs/decisions/0014-fp8-checkpoints.md)). An FP8 checkpoint also serves as it is, as f16 on

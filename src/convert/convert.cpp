@@ -156,9 +156,11 @@ void plan_graph(const graph::Graph& g, const WeightStore& weights, DType matmul_
     }
 }
 
-// A language model: the text decoder's graph and its drafter's programs (speculative decoding) at the requested format, its
-// media encoders' (vision, audio) at q8 (they run once per item and are compute-bound: only with scope All; their
-// quality is not measured at q4 yet), and the tables the model reads on the host at table_format (q8 by default).
+// A language model: the text decoder's graph and its drafter's programs (speculative decoding) at the requested
+// format, its media encoders' (vision, audio) at q8 within the scope (their quality is not measured at q4 yet; a vision
+// tower's programs run a step-dependent number of rows, its patches, so the rule takes its matmuls with either scope,
+// which keeps it small beside a decoder that nearly fills its card), and the tables the model reads on the host at
+// table_format (q8 by default).
 std::map<std::string, DType> plan_formats(const Model& model, const ConvertOptions& o) {
     std::map<std::string, DType> plan;
     plan_graph(model.graph(), model.weights(), o.format, o.scope, o, plan);
@@ -308,6 +310,10 @@ std::map<std::string, DType> plan_graph_formats(const graph::Graph& g, const Wei
     std::map<std::string, DType> plan;
     plan_graph(g, weights, matmul_format, o.scope, o, plan);
     return plan;
+}
+
+std::map<std::string, DType> plan_model_formats(const Model& model, const ConvertOptions& o) {
+    return plan_formats(model, o);
 }
 
 ConvertReport convert_model(const ConvertOptions& o) {

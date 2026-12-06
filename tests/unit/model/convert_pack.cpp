@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <random>
 #include <string>
@@ -15,6 +16,7 @@
 #include "backend/cpu_ref/cpu_backend.h"
 #include "backend/device_test_support.h"
 #include "convert/convert.h"
+#include "convert/tiny_qwen4_tower.h"
 #include "io/safetensors.h"
 #include "io/safetensors_writer.h"
 #include "models/model.h"
@@ -261,6 +263,29 @@ TEST_SUITE("convert") {
         CHECK(all.at("many") == DType::Q4);
         CHECK(all.at("shared") == DType::Q4);
         CHECK(all.size() == 5);
+    }
+
+    TEST_CASE("a language model's vision tower takes q8 with either scope") {
+        // Its programs run a step-dependent number of rows (an image's patches): what the rule counts as
+        // bandwidth-bound, and what keeps the tower small beside a decoder that nearly fills its card (Qwen4's on one
+        // B60). The tiny tower's matrices are small: no minimum size.
+        const TempDir work("xs_convert_encoders");
+        const auto model = load_model(test::import_tiny_qwen4_with_tower(work.path));
+        REQUIRE(model->vision() != nullptr);
+        ConvertOptions o;
+        o.group = 32;
+        o.min_elements = 1;
+        for (const QuantScope scope : {QuantScope::Bandwidth, QuantScope::All}) {
+            o.scope = scope;
+            const std::map<std::string, DType> plan = plan_model_formats(*model, o);
+            for (const char* name :
+                 {"model.visual.blocks.0.attn.qkv.weight", "model.visual.blocks.1.mlp.linear_fc2.weight",
+                  "model.visual.merger.linear_fc1.weight", "model.visual.pos_embed.weight"}) {
+                CAPTURE(name);
+                REQUIRE(plan.count(name) == 1);
+                CHECK(plan.at(name) == DType::Q8);
+            }
+        }
     }
 
     TEST_CASE("refuses to overwrite, to convert a pack, and bad formats") {

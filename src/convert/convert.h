@@ -4,8 +4,9 @@
 // pack out (DESIGN.md section 6). File to file: the model's own step graphs decide what to quantize, by one rule for every model: a matmul weight
 // takes the requested format when every matmul reading it is bandwidth-bound (a step-dependent number of rows, as in
 // decode, or at most kBandwidthRows rows per call, as in a policy's action expert), because a smaller weight is then a
-// faster matmul; weights of compute-bound matmuls (an image encoder, a policy's prefix) stay as they are unless the
-// scope is All (then a language model's vision tower takes q8, as it is not quality-measured at q4). Gather tables
+// faster matmul; weights of compute-bound matmuls (a policy's prefix) stay as they are unless the scope is All. A
+// language model's media encoders take q8 (they are not quality-measured at q4): within the scope, and a vision tower's
+// programs run a step-dependent number of rows (its patches), so it takes q8 with either scope. Gather tables
 // take q8 (a tied LM head reads them too), and so do tables a language model reads on the host
 // (Model::host_tables). Every other tensor and every other file (config, tokenizer, chat template, processor
 // configs) is copied unchanged, and xpu_pack.json records each quantized tensor's format.
@@ -27,6 +28,8 @@
 
 namespace xs {
 
+class Model;
+
 enum class QuantMethod : uint8_t {
     Rtn,  // round to nearest
     Awq,  // q4 matmul weights: activation-aware scale and clip search from calibration (quant::quantize_awq)
@@ -43,9 +46,10 @@ enum class QuantScope : uint8_t {
 };
 inline constexpr int64_t kBandwidthRows = 64;
 // What convert puts in a pack, raised when that changes for a model it already took, so that a pack it made for -hf
-// is made again (hub::fit_devices): 2, a Qwen4 pack's MTP head quantized (the model runs it). xpu_pack.json's
-// `convert_revision`; a pack without it is revision 1.
-inline constexpr int kConvertRevision = 2;
+// is made again (hub::fit_devices): 2, a Qwen4 pack's MTP head quantized (the model runs it); 3, a Qwen4 pack's vision
+// tower at q8 (packs made before the tower ran copied it as stored). xpu_pack.json's `convert_revision`; a pack
+// without it is revision 1.
+inline constexpr int kConvertRevision = 3;
 
 struct ConvertOptions {
     std::filesystem::path source;
@@ -90,5 +94,8 @@ ConvertReport convert_model(const ConvertOptions& options);
 // gather tables at q8; weights left out stay as they are.
 std::map<std::string, DType> plan_graph_formats(const graph::Graph& g, const WeightStore& weights, DType matmul_format,
                                                 const ConvertOptions& options);
+// The formats it gives a language model's weights: its decoder's and its drafter's at options.format within
+// options.scope, its media encoders' at q8 within the scope, the tables it reads on the host at options.table_format.
+std::map<std::string, DType> plan_model_formats(const Model& model, const ConvertOptions& options);
 
 }  // namespace xs
