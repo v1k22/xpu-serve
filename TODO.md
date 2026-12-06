@@ -488,6 +488,9 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       qwen3_omni_moe and qwen4_moe
 - [ ] The vision tower's attention past a few thousand patches: a 2048 x 1365 photo (11,008 patches) takes 4.0 s on
       the B60 through the GEMM path
+- [ ] `convert`: the n-gram table at q4 on request (`--table q4`; tables read on the host are always q8 today): a Qwen4
+      pack's table 21.8 GB to about 11 GB, as unsloth's UD-IQ4_XS keeps it (IQ4_NL: KL from fp32 0.064 against 0.061
+      with its Q8_0 table); the host reader already decodes q4 rows. Measure it on hard-100
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)
