@@ -13,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -2536,27 +2537,30 @@ private:
         const auto after_cache = [&](size_t a) {
             return nodes[a].kind == OpKind::Attention && std::get<graph::AttentionAttrs>(nodes[a].attrs).after_cache;
         };
-        const auto gemm_attention = [&](size_t a) {
+        // A run of many tokens (Graph::min_tokens) over its own: T rows, T past the GEMV's in every run.
+        const auto long_run = [&](const Dims& d) { return !static_shape(d) && long_rows(d); };
+        // Attention over static shapes, or over a long run's own keys (a vision tower's patches): its shape, T taken
+        // at its fewest (the matrix paths take any more).
+        const auto attention_of = [&](size_t a) -> std::optional<sycl_be::AttentionShape> {
             const Node& n = nodes[a];
-            if (n.kind != OpKind::Attention || attention_.path == sycl_be::AttentionPath::Rows || after_cache(a)) {
-                return false;
-            }
+            if (n.kind != OpKind::Attention || after_cache(a) || dt(n.inputs[1]) == kKvCodes) return std::nullopt;
             const Dims& q = graph_.type(n.inputs[0]).shape;
             const Dims& k = graph_.type(n.inputs[1]).shape;
-            if (!static_shape(q) || !static_shape(k) || dt(n.inputs[1]) == kKvCodes) return false;
-            sycl_be::AttentionShape sh;
-            sh.tokens = q[0];
-            sh.head_dim = q[2];
-            return sycl_be::attention_matrix_path(sh, attention_.path);
+            const bool fixed = static_shape(q) && static_shape(k);
+            if (!fixed && !(long_run(q) && long_run(k))) return std::nullopt;
+            const Step fewest{graph_.min_tokens(), 0};
+            const Dims qr = resolve(q, fewest), kr = resolve(k, fewest);
+            return attention_shape(a, qr, kr, kr[0]);
         };
-        // attention whose fused kernels write f16 (sycl_be::attention_half_out): q, k and v in f16, static shapes
+        const auto gemm_attention = [&](size_t a) {
+            if (attention_.path == sycl_be::AttentionPath::Rows) return false;
+            const std::optional<sycl_be::AttentionShape> s = attention_of(a);
+            return s && sycl_be::attention_matrix_path(*s, attention_.path);
+        };
+        // attention whose fused kernels write f16 (sycl_be::attention_half_out): q, k and v in f16
         const auto fused_attention = [&](size_t a) {
-            const Node& n = nodes[a];
-            if (n.kind != OpKind::Attention || dt(n.inputs[1]) == kKvCodes || after_cache(a)) return false;
-            const Dims& q = graph_.type(n.inputs[0]).shape;
-            const Dims& k = graph_.type(n.inputs[1]).shape;
-            if (!static_shape(q) || !static_shape(k)) return false;
-            return sycl_be::attention_half_out_shape(attention_shape(a, q, k, k[0]), attention_, attn_split_[a] >= 0);
+            const std::optional<sycl_be::AttentionShape> s = attention_of(a);
+            return s && sycl_be::attention_half_out_shape(*s, attention_, attn_split_[a] >= 0);
         };
         std::vector<uint8_t> half(count, 0);
         for (size_t i = 0; i < count; ++i) {
@@ -2612,6 +2616,8 @@ private:
                         accept = k == 0;
                     } else if (rk == OpKind::Mul && geglu_[r] != 0) {  // a GeGLU pair: x in either type
                         accept = k == 0;
+                    } else if (rk == OpKind::Rope) {  // over a long run, x in f16 when y is (a vision tower's q, k)
+                        accept = k == 0 && half[r] != 0 && long_run(nodes[r].outputs[0].shape);
                     } else if (rk == OpKind::Mul && act_mul_[r] >= 0) {  // a fused activation reads both in one type
                         accept = half[static_cast<size_t>(reads_[r][0].node)] != 0 &&
                                  half[static_cast<size_t>(reads_[r][1].node)] != 0;
@@ -3688,12 +3694,23 @@ private:
                 const int64_t rotary = ra.rotary_dim == 0 ? dim : ra.rotary_dim;
                 const auto* axes = n.inputs.size() == 4 ? reinterpret_cast<const int32_t*>(in_ptr(3)) : nullptr;
                 with_out([&](auto* y) {
-                    if (in_dt(1) == DType::I32) {
-                        sycl_be::rope(q_, in_f32(0), reinterpret_cast<const int32_t*>(in_ptr(1)), in_f32(2), y, rows,
-                                      heads, dim, rotary, sections, axes, ra.interleaved);
+                    const auto run = [&](const auto* x) {
+                        if (in_dt(1) == DType::I32) {
+                            sycl_be::rope(q_, x, reinterpret_cast<const int32_t*>(in_ptr(1)), in_f32(2), y, rows,
+                                          heads, dim, rotary, sections, axes, ra.interleaved);
+                        } else {
+                            sycl_be::rope(q_, x, reinterpret_cast<const int64_t*>(in_ptr(1)), in_f32(2), y, rows,
+                                          heads, dim, rotary, sections, axes, ra.interleaved);
+                        }
+                    };
+                    if (in_dt(0) == DType::F16) {  // plan_half_values: x and y in f16
+                        if constexpr (std::is_same_v<std::remove_pointer_t<decltype(y)>, half>) {
+                            run(reinterpret_cast<const half*>(in_ptr(0)));
+                        } else {
+                            fail(where(i), ": an f16 x with an f32 y");
+                        }
                     } else {
-                        sycl_be::rope(q_, in_f32(0), reinterpret_cast<const int64_t*>(in_ptr(1)), in_f32(2), y, rows,
-                                      heads, dim, rotary, sections, axes, ra.interleaved);
+                        run(in_f32(0));
                     }
                 });
                 return;

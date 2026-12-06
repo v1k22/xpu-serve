@@ -200,6 +200,8 @@ private:
         }
         rows_out.insert(rows_out.begin(), merger(x, "merger", false));
         g.output("embeddings", rows_out.size() == 1 ? rows_out[0] : g.concat(rows_out, 1));
+        // Every image is at least this many tokens: a backend may keep the values in f16 between its matrix kernels.
+        g.set_min_tokens(token_bounds(cfg_.patch * cfg_.merge, proc_.min_pixels, proc_.max_pixels).fewest);
         g.validate();
     }
 
