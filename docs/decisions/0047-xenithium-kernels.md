@@ -122,6 +122,35 @@ f16 costs 1.9 to 2.5e-4 (ours before: 2 to 5e-7); with q as the kernel reads it 
 cache and 1 to 3e-5 over an int8 one (P times a V scale near 1/127 falls below f16's normal range). Every launch was
 bit-identical to the one before it.
 
+On the Arc B390 (ptl-86, oneAPI 2025.3, the kernel alone without the gate; ours before and theirs with it, from the
+same comparison), Qwen3.8-27B's shape, before / after (theirs exact): f16 1 row 131 / 83 (101), 831 / 602 (646),
+4446 / 2411 (2502) us at 2K, 16K, 64K; 3 rows 211 / 92 (121), 2090 / 659 (698), 8808 / 2505 (3016); int8 1 row 124 /
+48 (62), 561 / 317 (332), 2599 / 1235 (1229); 3 rows 206 / 59 (101), 1625 / 339 (419), 7074 / 1306 (1352). The same
+results bit for bit run to run, the same error against the double reference.
+
+End to end on one B60 (Qwen3.8-27B Q8_0 on both, a pipeline), main (96241cd) against this, decode tok/s, the median
+of the warm runs of `bench` (128 tokens after a prompt; six chat prompts with 256 tokens each; three prompts of 16K):
+
+| case | before | after |
+|---|---|---|
+| Qwen3.5-4B q4, prompt 512 / 2,048 / 16K | 94.1 / 95.0 / 77.2 | 104.6 / 102.5 / 92.2 |
+| Qwen3.5-4B q4, chat; with n-gram drafts | 101.9; 102.7 | 104.1; 105.0 |
+| Qwen4-35B-A3B q4, prompt 512 / 2,048 / 16K | 70.1 / 64.8 / 65.6 | 69.5 / 67.3 / 65.9 |
+| Qwen4-35B-A3B q4, chat; with MTP (k = 2) | 72.4; 90.2 | 72.3; 91.2 |
+| Qwen4-35B-A3B q4, 16K prompts with MTP (k = 2) | 85.7 | 88.0 |
+| Qwen3.8-27B Q8_0, two B60s, prompt 512 / 2,048 / 16K | 13.6 / 13.5 / 12.6 | 13.6 / 13.6 / 13.2 |
+| Qwen3.8-27B Q8_0, two B60s, chat with MTP (k = 2) | 30.4 | 30.2 |
+
+Prefill is unchanged (its steps take the GEMM paths and Qwen4's sparse attention as before). Qwen4 at 512, three
+alternated runs each: 67.0, 67.3, 70.5 before against 74.1, 69.0, 73.0 (its sparse attention op of a decode step
+0.44 to 0.10 ms; the step's device time 11.3 to 10.9 ms); its run-to-run spread on this shared box is a few per cent.
+Qwen3.8-27B at short contexts spends under 1 % of its 73 ms step in attention. Greedy text over four prompts (96
+tokens): Qwen3.5-4B and Qwen3.8-27B as before; Qwen4 (f16 and int8 caches) two of four as before, the others take a
+near-tied synonym after 43 to 330 characters (its attention below the budget was QSA's, with q and P in two f16 parts:
+f32 accuracy). Model parity against Hugging Face: Qwen3.5-4B's (image and text prompts, the MTP head) passes as
+before, its text logits closer (max |diff| 0.0149 to 0.0100); Qwen4's q4 pack the same as before on every prompt but
+two of under 16 tokens (cosine 0.981716 to 0.981708), the same greedy matches.
+
 ## Consequences
 
 - ESIMD is in the tree, in one file, and AOT builds pass `-options -doubleGRF` at the device link. A new ESIMD kernel
