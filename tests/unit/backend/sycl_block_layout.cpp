@@ -7,7 +7,7 @@
 #include <cstring>
 #include <vector>
 
-#include "backend/sycl/sycl_block_layout.h"
+#include "backend/sycl/gemm/block/sycl_block_layout.h"
 #include "backend_test_util.h"
 #include "quant/block_decode.h"
 #include "util/half.h"

@@ -20,14 +20,16 @@
 
 #include <sycl/sycl.hpp>
 
-#include "backend/sycl/sycl_block_kernels.h"
+#include "backend/sycl/attention/sycl_attention_paths.h"
+#include "backend/sycl/attention/sycl_qsa.h"
+#include "backend/sycl/attention/sycl_qsa_index.h"
+#include "backend/sycl/core/sycl_elementwise.h"
+#include "backend/sycl/core/sycl_replay.h"
+#include "backend/sycl/encoder/sycl_conv.h"
+#include "backend/sycl/gemm/block/sycl_block_kernels.h"
+#include "backend/sycl/gemm/sycl_matmul.h"
+#include "backend/sycl/moe/sycl_expert_matmul.h"
 #include "backend/sycl/sycl_kernels.h"
-#include "backend/sycl/sycl_conv.h"
-#include "backend/sycl/sycl_elementwise.h"
-#include "backend/sycl/sycl_matmul.h"
-#include "backend/sycl/sycl_qsa.h"
-#include "backend/sycl/sycl_qsa_index.h"
-#include "backend/sycl/sycl_replay.h"
 #include "graph/elementwise_groups.h"
 #include "quant/quant.h"
 #include "util/error.h"

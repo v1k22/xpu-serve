@@ -38,7 +38,7 @@ Where the differences come from:
 
 **Runtime lessons** (each guarded in code):
 - oneMKL orders its kernels by the dependency list, not by the queue being in-order: every call gets a barrier
-  before (as its dependency) and after (`ordered()` in `sycl_matmul.cpp`). Without it the GEMMs raced the kernels
+  before (as its dependency) and after (`ordered()` in `core/sycl_onemkl.h`). Without it the GEMMs raced the kernels
   around them and the device was lost.
 - A single 1.6 GB copy from pageable host memory lost the device; weights upload in 256 MiB pieces.
 - The memory planner must keep every graph input live from the start of the step: inputs are uploaded before the

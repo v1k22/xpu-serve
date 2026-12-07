@@ -512,7 +512,7 @@ The first model (Qwen3.5), which brought everything a GGUF needs:
 | Area | Lines | Main files |
 |---|---|---|
 | Weight type and host decoders, all 19 formats | 736 | `quant/block_decode.cpp`, `tensor/block_format.h` |
-| GPU kernels and backend | 1,347 | `backend/sycl/sycl_block_kernels.cpp`, `sycl_block_layout.cpp` |
+| GPU kernels and backend | 1,347 | `backend/sycl/gemm/block/sycl_block_kernels.cpp`, `sycl_block_layout.cpp` |
 | GGUF reader and importer, any model | 1,388 | `io/gguf.cpp`, `convert/gguf/gguf_import.cpp`, `tokenizer.cpp` |
 | Qwen3.5 itself | 407 | `convert/gguf/qwen35.cpp` (369), the value-head order in `models/qwen3_5/` (38) |
 | Command line | 54 | `cli/main.cpp` |
@@ -533,7 +533,7 @@ verify over block formats was slow; both are general:
 
 | Area | Lines | Main files |
 |---|---|---|
-| A matrix-engine GEMV over block formats | 481 added, 163 removed | `backend/sycl/sycl_block_kernels.cpp`; the DPAS builtins and the preparation of x moved from `sycl_quant_gemm.cpp` to `sycl_xmx.h`; the path in `sycl_matmul.cpp` |
+| A matrix-engine GEMV over block formats | 481 added, 163 removed | `backend/sycl/gemm/block/sycl_block_kernels.cpp`; the DPAS builtins and the preparation of x moved from `sycl_quant_gemm.cpp` to `sycl_xmx.h`; the path in `sycl_matmul.cpp` |
 | An MTP head from a file of its own (`convert --mtp`) | 240 added, 45 removed | `convert/gguf/qwen35.cpp` (121), `gguf_import.cpp`, `cli/main.cpp` |
 | Qwen3.8-27B itself | 0 | |
 | Tests | 340 added, 55 removed | 8 files |
@@ -545,5 +545,5 @@ expert banks in block formats on the GPU:
 |---|---|---|
 | The `qwen35moe` import | 125 added, 47 removed | `convert/gguf/qwen35.cpp` (one class and one reader for both architectures) |
 | Model code | 29 added, 13 removed | `models/qwen3_5/qwen3_5_decoder.cpp`: the gate and up banks apart, or fused |
-| Expert banks in block formats | 213 added, 88 removed | `backend/sycl/sycl_block_kernels.cpp`: the GEMV's row loop shared with two expert kernels; the grouped GEMM's dequantization in `sycl_matmul.cpp` |
+| Expert banks in block formats | 213 added, 88 removed | `backend/sycl/gemm/block/sycl_block_kernels.cpp`: the GEMV's row loop shared with two expert kernels; the grouped GEMM's dequantization in `moe/sycl_expert_matmul.cpp` |
 | Tests | 842 added, 145 removed | `gguf_import_moe.cpp`, `qwen3_5_expert_banks.cpp`, `device_block_ops.cpp`, the real-file checks |
