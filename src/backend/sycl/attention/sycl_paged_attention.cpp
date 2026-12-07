@@ -81,26 +81,6 @@ inline void dpas_rows(esimd::simd<float, NH * 16>& c, const esimd::simd<half, 25
     }
 }
 
-// 16 tokens x 16 dims (row-major [token][dim]) -> the q.k B operand (k = dims, n = tokens): dword pairs transposed.
-inline esimd::simd<half, 256> k_operand(esimd::simd<half, 256> v) SYCL_ESIMD_FUNCTION {
-    esimd::simd<uint32_t, 128> kd = v.template bit_cast_view<uint32_t>();
-    esimd::simd<uint32_t, 128> bd;
-#pragma unroll
-    for (int pp = 0; pp < 8; ++pp)
-        bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
-    return bd.template bit_cast_view<half>();
-}
-// 16 tokens x 16 dims -> the P.V B operand (k = tokens, n = dims): token pairs interleaved.
-inline esimd::simd<half, 256> v_operand(esimd::simd<half, 256> v) SYCL_ESIMD_FUNCTION {
-    esimd::simd<half, 256> bv;
-#pragma unroll
-    for (int qq = 0; qq < 8; ++qq) {
-        bv.template select<16, 2>(qq * 32) = v.template select<16, 1>(2 * qq * 16);
-        bv.template select<16, 2>(qq * 32 + 1) = v.template select<16, 1>((2 * qq + 1) * 16);
-    }
-    return bv;
-}
-
 // The heads per pass of the final token-quarter sum: the largest divisor of NH up to 12.
 constexpr int seg_hc(int nh) {
     for (int c = nh < 12 ? nh : 12; c > 1; --c)
@@ -128,6 +108,26 @@ struct PagedAttentionKernel {
     static constexpr int kAlN = NH <= 16 ? 16 : (NH <= 32 ? 32 : 64);
     static constexpr int kPvOff = kAN, kAlOff = kPvOff + NH * kTile;
     static constexpr int kSlm = (kAlOff + kAlN) * 4;
+
+    // 16 tokens x 16 dims (row-major [token][dim]) -> the q.k B operand (k = dims, n = tokens): dword pairs transposed.
+    static esimd::simd<half, 256> k_operand(esimd::simd<half, 256> v) SYCL_ESIMD_FUNCTION {
+        esimd::simd<uint32_t, 128> kd = v.template bit_cast_view<uint32_t>();
+        esimd::simd<uint32_t, 128> bd;
+#pragma unroll
+        for (int pp = 0; pp < 8; ++pp)
+            bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
+        return bd.template bit_cast_view<half>();
+    }
+    // 16 tokens x 16 dims -> the P.V B operand (k = tokens, n = dims): token pairs interleaved.
+    static esimd::simd<half, 256> v_operand(esimd::simd<half, 256> v) SYCL_ESIMD_FUNCTION {
+        esimd::simd<half, 256> bv;
+#pragma unroll
+        for (int qq = 0; qq < 8; ++qq) {
+            bv.template select<16, 2>(qq * 32) = v.template select<16, 1>(2 * qq * 16);
+            bv.template select<16, 2>(qq * 32 + 1) = v.template select<16, 1>((2 * qq + 1) * 16);
+        }
+        return bv;
+    }
 
     const float* qp;               // [rows, Hq, 256]
     float* part;                   // [rows][Hkv][splits][G][kPS]
