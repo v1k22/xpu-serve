@@ -56,10 +56,12 @@ Changes from theirs:
   slot, each tile its own 2D-block surface whose height stops at the group's last token, so rows past the step's are
   never read (theirs zeroed unwritten slots' V rows by a mask). The int8 scales of a tile are gathered (every
   Hkv-th).
-- **Numerics.** f16 DPAS in place of bf16: q rounded to f16 (theirs bf16); P (times the V scale for int8) split into
-  two f16 parts exactly, hi = P with its 13 low mantissa bits cleared and lo = P - hi (a Veltkamp split by
-  arithmetic, `t - (t - x)`, was folded to x by the compiler and left lo 0). f32 accumulation, f32 softmax and merge.
-  The softmax scale is an argument (theirs 1/16 fixed).
+- **Numerics.** f16 DPAS in place of bf16: q rounded to f16 (theirs bf16); P split into two f16 parts exactly, hi =
+  P with its 13 low mantissa bits cleared and lo = P - hi (a Veltkamp split by arithmetic, `t - (t - x)`, was folded
+  to x by the compiler and left lo 0). An int8 cache's values enter as codes times their scales in f16, the values an
+  f16 cache would hold; theirs folds the V scale into P, whose f16 parts then leave f16's normal range when the values
+  are small (values of a hundredth took the error from 2e-4 to 1.4 to 3.6e-3, as the first version of
+  this kernel did). f32 accumulation, f32 softmax and merge. The softmax scale is an argument (theirs 1/16 fixed).
 - **4, 6 or 8 query heads a KV head** (theirs 6 or 12 at head_dim 256). Groups of rows: one row alone; two rows at 8
   heads (16 DPAS rows), and at 6 heads up to 4 rows below 64K keys; else four (16 or 24 DPAS rows). Where a
   sequence's rows take several groups, the first prefetches the next tile into L2 for the others.
@@ -97,14 +99,16 @@ two parts):
 
 | rows | f16, 2K | f16, 16K | f16, 64K | int8, 2K | int8, 16K | int8, 64K |
 |---|---|---|---|---|---|---|
-| 1 | 67 / 34 (38) | 385 / 168 (201) | 1369 / 612 (649) | 66 / 27 (33) | 366 / 105 (140) | 1310 / 351 (423) |
-| 3 | 155 / 42 (68) | 1119 / 181 (281) | 4340 / 634 (769) | 155 / 39 (64) | 1072 / 190 (234) | 4208 / 551 (728) |
-| 8 | 455 / 63 (127) | 3881 / 260 (454) | 15449 / 904 (1186) | 454 / 64 (126) | 3722 / 284 (469) | 15179 / 984 (1292) |
-| 16 | 91 (kept) | 545 / 458 | 2412 / 1666 | 178 / 110 | 1307 / 555 | 5362 / 1995 |
+| 1 | 67 / 34 (38) | 385 / 168 (201) | 1369 / 612 (649) | 66 / 27 (33) | 366 / 101 (140) | 1310 / 349 (423) |
+| 3 | 155 / 42 (68) | 1119 / 181 (281) | 4340 / 634 (769) | 155 / 40 (64) | 1072 / 185 (234) | 4208 / 544 (728) |
+| 8 | 455 / 63 (127) | 3881 / 260 (454) | 15449 / 904 (1186) | 454 / 65 (126) | 3722 / 300 (469) | 15179 / 1091 (1292) |
+| 16 | 91 (kept) | 545 / 458 | 2412 / 1666 | 178 / 113 | 1307 / 565 | 5362 / 2077 |
 
 Theirs runs up to 8 rows. At 1 to 8 rows ours takes 0.50 to 0.94 of their exact time. Their fast numerics (P in one
 part; over int8, q.k on the codes) change little over an f16 cache (within 5 %) and are up to 27 % faster over int8 at
-64K (380 / 562 / 945 us at 1 / 3 / 8 rows), where ours (exact) takes 0.92 / 0.98 / 1.04 of theirs.
+64K (380 / 562 / 945 us at 1 / 3 / 8 rows), where ours (exact) takes 0.92 / 0.97 / 1.15 of theirs. The int8 columns
+are with the values scaled before f16 (below); folding the scale into P, as first written, was up to 10 % faster at 8
+rows.
 
 Qwen4-35B-A3B's and Qwen3.6-35B-A3B's shape (16 / 2), f16: 1 row 139 to 24, 391 to 95, 1311 to 319 us at 2K, 16K,
 64K; 3 rows 237 to 32, 956 to 108, 3634 to 353; 8 rows 346 to 40, 2345 to 159, 9314 to 558; int8 alike (1 row 136 to
@@ -119,7 +123,8 @@ path decodes the cache first). Over a cache of 20 keys at Qwen3.8-27B's shape th
 
 Precision (relerr: max |out - ref| / max |ref| against a double reference over the stored keys and values): q in
 f16 costs 1.9 to 2.5e-4 (ours before: 2 to 5e-7); with q as the kernel reads it the rest is 1.4 to 4e-7 over an f16
-cache and 1 to 3e-5 over an int8 one (P times a V scale near 1/127 falls below f16's normal range). Every launch was
+cache, and over an int8 one the values' rounding to f16 (1.8 to 2.4e-4, whatever their size; with the V scale folded
+into P, as first written, 1 to 3e-5 for values near 1 and 1.4 to 3.6e-3 for values near 0.01). Every launch was
 bit-identical to the one before it.
 
 On the Arc B390 (ptl-86, oneAPI 2025.3, the kernel alone without the gate; ours before and theirs with it, from the

@@ -4,7 +4,8 @@
 // sequence's contiguous slot [N, Hkv, 256] (f16, or int8 codes with an f32 scale per (token, KV head) row) read as
 // consecutive 64-token tiles, each tile its own 2D-block surface whose height stops at the group's last token (no page
 // table, ring, window, page selection, trees or int8-v4 / int8 q.k numerics); f16 DPAS in place of bf16, q rounded to
-// f16 and the probabilities split into two f16 parts exactly (hi: the low mantissa bits cleared); the softmax scale a
+// f16 and the probabilities split into two f16 parts exactly (hi: the low mantissa bits cleared), int8 values times
+// their scales in f16 (theirs folds the V scale into P, which f16 cannot hold for small values); the softmax scale a
 // launch argument; 4, 6 or 8 query heads a KV head and the row groups measured again for them; steps of several
 // sequences through our AttentionSegment table; the split of the context chosen by the device's resident
 // work-groups, the partial rows sized by it, and with one split the output written without the merge; the merge
@@ -16,11 +17,11 @@
 //   - thread i = (dim quarter dq = i % 4, token quarter tq = i / 4) loads its 16 tokens x 64 dims of K and of V with 2D
 //     block loads (int8 codes widened to f16 exactly) and computes the q.k partial of every head over its 64 dims;
 //   - the four partials of a (head, 16 tokens) are summed through local memory in dq order by the thread owning the
-//     head (heads i, i + 16, ...), which runs the tile's online softmax for it and writes P (times the V scale for
-//     int8) and alpha;
+//     head (heads i, i + 16, ...), which runs the tile's online softmax for it and writes P and alpha;
 //   - every thread rescales its o accumulators [NH][its 64 dims] by alpha and adds P (two f16 parts) . V of its 16
-//     tokens on DPAS; at the end of the split the four token quarters' o are summed in tq order and each active row's
-//     (o, max, sum) goes to the partial rows, which the merge combines in split order.
+//     tokens on DPAS (int8 values times their scales in f16); at the end of the split the four token quarters' o are
+//     summed in tq order and each active row's (o, max, sum) goes to the partial rows, which the merge combines in
+//     split order.
 // A row's split of the context is its own (tps = ceil(tiles / max_splits) tiles a split, max_splits the launch's):
 // rows of a group whose tps differs from its first row's run in a second work-group (class 1). Inside a split a row
 // walks exactly its own tiles and tokens, so under one max_splits a row's bits depend neither on its group size nor on
@@ -211,20 +212,32 @@ struct PagedAttentionKernel {
             }
         }
         // this thread's 16 tokens x 64 dims of a tile (rows past `height` read as zero) in f16, chunk dc =
-        // [16 tokens][16 dims] at dc * 256
-        auto load_tile = [&](const uint8_t* base, int height) SYCL_ESIMD_FUNCTION {
+        // [16 tokens][16 dims] at dc * 256; int8 keys as their codes, int8 values (`scales`: the values' scales of the
+        // tile's first row) times their scales, the values the cache stores
+        auto load_tile = [&](const uint8_t* base, int height, const float* scales) SYCL_ESIMD_FUNCTION {
             esimd::simd<half, kTW * kDW> tile;
             if constexpr (I8) {
                 esimd::simd<uint8_t, kTW * kDW> raw =
                     esimd::load_2d<uint8_t, kDW, kTW>(base, kD - 1, height - 1, pitch - 1, dq * kDW, tq * kTW);
+                esimd::simd<float, 256> rsc(1.f);  // each of the 16 tokens' scale across its 16 dims
+                if (scales != nullptr) {
+                    esimd::simd<int32_t, kTW> tok(tq * kTW, 1);
+                    esimd::simd<uint32_t, kTW> off = esimd::simd<uint32_t, kTW>(tok) * static_cast<uint32_t>(hkv * 4);
+                    off.merge(esimd::simd<uint32_t, kTW>(0u), tok >= height);
+                    const esimd::simd<float, kTW> srow = esimd::gather<float, kTW>(scales, off);
+#pragma unroll
+                    for (int r = 0; r < kTW; ++r)
+                        rsc.template select<16, 1>(r * 16) = srow[r];
+                }
                 auto r2 = raw.template bit_cast_view<int8_t, kTW, kDW>();
 #pragma unroll
                 for (int dc = 0; dc < kDc; ++dc) {
                     const esimd::simd<int8_t, 256> sb = r2.template select<kTW, 1, 16, 1>(0, dc * 16);
                     const esimd::simd<float, 256> f = sb;
-                    tile.template select<256, 1>(dc * 256) = f;
+                    tile.template select<256, 1>(dc * 256) = f * rsc;
                 }
             } else {
+                (void)scales;
 #pragma unroll
                 for (int hf = 0; hf < kDW / 32; ++hf) {
                     esimd::simd<uint16_t, kTW * 32> raw =
@@ -258,8 +271,8 @@ struct PagedAttentionKernel {
             esimd::simd<half, kTW * kDW> vt;
             if (mine) {
                 esimd::simd<float, NH * 16> spd(0.f);
-                esimd::simd<half, kTW * kDW> kt = load_tile(kt_base, nt);
-                vt = load_tile(vt_base, nt);  // V issued with K: its latency hides behind the softmax
+                esimd::simd<half, kTW * kDW> kt = load_tile(kt_base, nt, nullptr);
+                vt = load_tile(vt_base, nt, I8 ? vsb + row : nullptr);  // V with K: its latency hides behind P
 #pragma unroll
                 for (int dc = 0; dc < kDc; ++dc) {
                     const esimd::simd<half, 256> bk = k_operand(kt.template select<256, 1>(dc * 256));
@@ -299,15 +312,14 @@ struct PagedAttentionKernel {
             }
             esimd::barrier();  // the partials are in SLM; the previous tile's P readers are done
             // ---- per owned head: the tile's scores (dq sums), the online softmax, P and alpha ----
-            esimd::simd<float, kTile> ks(1.f), vs(1.f);
-            if constexpr (I8) {  // the tokens' scales (a KV head's are every hkv-th); lanes past the tile: token 0
+            esimd::simd<float, kTile> ks(1.f);
+            if constexpr (I8) {  // the keys' scales (a KV head's are every hkv-th); lanes past the tile: token 0
 #pragma unroll
                 for (int h2 = 0; h2 < 2; ++h2) {
                     const esimd::simd<int32_t, 32> tok = ti.template select<32, 1>(h2 * 32);
                     esimd::simd<uint32_t, 32> off = esimd::simd<uint32_t, 32>(tok) * static_cast<uint32_t>(hkv * 4);
                     off.merge(esimd::simd<uint32_t, 32>(0u), tok >= nt);
                     ks.template select<32, 1>(h2 * 32) = esimd::gather<float, 32>(ksb + row, off);
-                    vs.template select<32, 1>(h2 * 32) = esimd::gather<float, 32>(vsb + row, off);
                 }
             }
 #pragma unroll
@@ -344,10 +356,6 @@ struct PagedAttentionKernel {
                         l_run[k] = l_run[k] * static_cast<float>(a1[0]) + esimd::reduce<float>(pe, std::plus<>());
                         m_run[k] = mn;
                         al = a1[0];
-                        if constexpr (I8) {
-                            pe *= vs;
-                            pe.merge(esimd::simd<float, kTile>(0.f), masked);
-                        }
                     }
                     esimd::slm_block_store<float, kTile>(so(kPvOff + h * kTile), pe);
                     esimd::slm_scalar_store<float>(so(kAlOff + h), al);
