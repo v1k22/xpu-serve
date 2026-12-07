@@ -1115,6 +1115,8 @@ public:
                     sparse_dense_shape(i, tokens, std::min(context, a.budget + a.group - 1));
                 if (sycl_be::attention_paged_runs(s, attention_, dt(n.inputs[1]), kv_format_)) {
                     most = std::max(most, sycl_be::paged_attention_scratch_bytes(s, tokens));
+                } else if (sycl_be::attention_esimd_runs(s, attention_, dt(n.inputs[1]), kv_format_)) {
+                    most = std::max(most, sycl_be::flash256_attention_scratch_bytes(s));
                 }
             }
         }
@@ -4214,10 +4216,11 @@ private:
         XS_CHECK(kv_base(n.inputs[1]) == 0 && kv_base(n.inputs[4]) == 0 && tokens <= keys, where(i),
                  ": sparse attention reads a whole cache");
         // Every query keeping all the groups it may pick (graph.h): causal attention over all its keys, on the paged
-        // decode kernel for a few queries. The group keys it does not make are made by the first step past the budget.
+        // decode kernel for a few queries and the flash kernel for more. The group keys such a step does not make are
+        // made by the first step past the budget.
         if (keys / a.group <= a.budget / a.group) {
             const sycl_be::AttentionShape s = sparse_dense_shape(i, tokens, keys);
-            if (sycl_be::attention_paged_runs(s, attention_, kv.dtype, kv_format_)) {
+            if (sycl_be::attention_esimd_runs(s, attention_, kv.dtype, kv_format_)) {
                 if (kv.dtype == kKvCodes) {
                     sycl_be::attention_quantized<half>(q_, *this, shared_.kv_scratch, qp, kv_streams(kv, 0), out, s,
                                                        attention_);
@@ -4980,7 +4983,7 @@ public:
             it = queues_.emplace(index, std::move(q)).first;
         }
         attention.xmx = sycl_be::xmx_device(devices_[index]);
-        attention.paged = attention.xmx && options.precision == DType::F16;
+        attention.f16_queries = attention.xmx && options.precision == DType::F16;
         attention.compute_units = devices_[index].get_info<sycl::info::device::max_compute_units>();
         attention.local_bytes = static_cast<int64_t>(devices_[index].get_info<sycl::info::device::local_mem_size>());
         if (integrated_gpu(devices_[index])) attention.score_cache = kScoreCacheBytes;

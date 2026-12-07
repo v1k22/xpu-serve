@@ -473,6 +473,34 @@ TEST_SUITE("device attention" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("flash256 prefill attention at head_dim 256: chunks of 16 to 2048 rows, 4, 6 and 8 heads a KV head") {
+        // Chunks over no prefix, then ending at one tile, then after it; a chunk after a long prefix and one short of
+        // a work-group's rows; 2,048 rows at once. f16 and int8 caches; the last wave split over the blocks' tiles.
+        for (const auto& [heads, kv_heads] : {std::pair<int64_t, int64_t>{16, 4}, {24, 4}, {16, 2}}) {
+            for (const quant::KvFormats& kv : {quant::KvFormats{}, kI8}) {
+                AttentionCase c;
+                c.head_dim = 256;
+                c.heads = heads;
+                c.kv_heads = kv_heads;
+                c.impl = "flash";
+                c.kv = kv;
+                c.scale = 0.0625f;
+                c.steps = {16, 48, 600};
+                CAPTURE(describe(c));
+                const auto seed = static_cast<uint32_t>(4000 + heads * 10 + kv_heads + (c.quantized() ? 1 : 0));
+                CHECK(attention_matches(c, seed));
+                c.steps = {3000, 100, 37};
+                c.unchecked = 1;
+                CHECK(attention_matches(c, seed + 100));
+                if (heads == 24) {
+                    c.steps = {2048};
+                    c.unchecked = 0;
+                    CHECK(attention_matches(c, seed + 200));
+                }
+            }
+        }
+    }
+
     TEST_CASE("paged decode attention over segments of several sequences: each one's rows as its own steps give") {
         for (const auto& [heads, kv_heads] : {std::pair<int64_t, int64_t>{24, 4}, {16, 2}}) {
             for (const quant::KvFormats& kv : {quant::KvFormats{}, kI8}) {

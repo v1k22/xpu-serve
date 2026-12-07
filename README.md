@@ -731,11 +731,12 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
 
 ## Credits
 
-- [Xenithium](https://github.com/Niluthon/Xenithium) (Copyright 2026 Niluthon, Apache License 2.0): the decode attention
-  on the matrix engines at head_dim 256 (`src/backend/sycl/attention/sycl_paged_attention.cpp`) is adapted from its
-  grouped GQA decode kernel and its merge (`gqa_seg.hpp`, `gqa.cpp`), commit ab8e45b. The adapted files keep the
-  Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was adapted and
-  changed.
+- [Xenithium](https://github.com/Niluthon/Xenithium) (Copyright 2026 Niluthon, Apache License 2.0), commit ab8e45b:
+  the attention on the matrix engines at head_dim 256 is adapted from it, decode
+  (`src/backend/sycl/attention/sycl_paged_attention.cpp`) from its grouped GQA decode kernel and its merge
+  (`gqa_seg.hpp`, `gqa.cpp`) and prefill (`src/backend/sycl/attention/sycl_flash256_attention.cpp`) from its flash
+  body (`gqa_fa.cpp`). The adapted files keep the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`,
+  `NOTICE` and the list of what was adapted and changed.
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

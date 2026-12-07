@@ -169,6 +169,21 @@ void paged_attention(sycl::queue& q, const float* qp, bool i8, const AttentionSe
                      const AttentionSegment* segs, int64_t count, int64_t rows, float* out, const AttentionShape& s,
                      float* part, int64_t compute_units);
 
+// Causal attention of a chunk of queries over a sequence's cache on the matrix engines at head_dim 256
+// (sycl_flash256_attention.cpp, adapted from Xenithium's prefill flash body): the cache [N, Hkv, 256] in f16, or in
+// int8 codes [N * Hkv, 256] with an f32 scale per row (KvFormat::I8, keys and values alike), read as consecutive
+// 64-token tiles staged once into local memory for every query head of a block of rows (4, 6 or 8 a KV head: 64, 40 or
+// 32 rows); q.k and P.V on DPAS (q and P in f16), an online softmax per row; the last partial wave split over the
+// blocks' tiles and merged in order (`scratch`: flash256_attention_scratch_bytes, or null for no split). Any number of
+// queries T (the last T of kv_len keys). Deterministic. Nothing else of AttentionShape; the caches 64-byte aligned.
+bool flash256_attention_shape_fits(const AttentionShape& s);
+size_t flash256_attention_scratch_bytes(const AttentionShape& s);
+// out [T, Hq, 256] f32 from q [T, Hq, 256] (f32 or f16) over `kv`'s k, v and, int8 (`i8`), their scales.
+// `compute_units`: the device's (the tail split).
+template <typename QT>
+void flash256_attention(sycl::queue& q, const QT* qp, bool i8, const AttentionSegment& kv, float* out,
+                        const AttentionShape& s, float* scratch, int64_t compute_units);
+
 // Fused attention on the matrix engines (sycl_flash_attention.cpp): an online softmax over blocks of keys, the
 // scores never leaving registers. head_dim up to 128, k and v f16, q f32 or f16. split > 1 shares each
 // row's keys between work-groups, which write [D partial sums, max, denominator] rows to `part` (attention_combine's

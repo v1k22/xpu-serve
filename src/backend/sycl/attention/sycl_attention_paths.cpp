@@ -53,13 +53,30 @@ constexpr int64_t kPagedManyRowsKeys = 8192;
 // The paged kernel takes the shape over an f16 cache (`f16_cache`) or int8 keys and values (the callers' part).
 bool paged_path(const AttentionShape& s, const AttentionPlan& plan, bool f16_cache) {
     const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Paged;
-    if (!want || !plan.paged || !paged_attention_shape_fits(s)) return false;
+    if (!want || !plan.f16_queries || !paged_attention_shape_fits(s)) return false;
     return !(f16_cache && plan.path == AttentionPath::Auto && s.tokens > kAttentionRowsMax &&
              s.kv_len < kPagedManyRowsKeys);
 }
 
 bool paged_formats(const quant::KvFormats& f) {
     return f.k == quant::KvFormat::I8 && f.v == quant::KvFormat::I8;
+}
+
+// flash256_attention takes the shape (over an f16 cache, or int8 keys and values: the callers' part): past the paged
+// kernel's rows, which it runs faster or the GEMM path does (docs/decisions/0047); Flash forces it for any rows.
+bool flash256_path(const AttentionShape& s, const AttentionPlan& plan) {
+    const bool automatic = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Paged;
+    const bool want = plan.path == AttentionPath::Flash || (automatic && s.tokens > kPagedAttentionRowsMax);
+    return want && plan.f16_queries && flash256_attention_shape_fits(s);
+}
+
+// flash256_attention over one sequence's cache: k and v its f16 values or int8 codes, ks and vs the codes' scales.
+template <typename QT>
+void attention_flash256(sycl::queue& q, Scratch& scratch, const QT* qp, const void* k, const void* v, const void* ks,
+                        const void* vs, float* out, const AttentionShape& s, const AttentionPlan& plan) {
+    auto* part = static_cast<float*>(scratch.get(flash256_attention_scratch_bytes(s)));
+    const AttentionSegment kv{k, ks, v, vs, 0, s.tokens, s.kv_len};
+    flash256_attention(q, qp, ks != nullptr, kv, out, s, part, plan.compute_units);
 }
 
 // paged_attention over one sequence's cache: k and v its f16 values or int8 codes, ks and vs the codes' scales.
@@ -100,6 +117,12 @@ bool attention_paged_runs(const AttentionShape& s, const AttentionPlan& plan, DT
                           const quant::KvFormats& formats) {
     const bool paged_kv = kv_dtype == DType::F16 || (kv_dtype == DType::U8 && paged_formats(formats));
     return paged_kv && paged_path(s, plan, kv_dtype == DType::F16);
+}
+
+bool attention_esimd_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
+                          const quant::KvFormats& formats) {
+    const bool kv_fits = kv_dtype == DType::F16 || (kv_dtype == DType::U8 && paged_formats(formats));
+    return kv_fits && (paged_path(s, plan, kv_dtype == DType::F16) || flash256_path(s, plan));
 }
 
 bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
@@ -148,6 +171,12 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
     if constexpr (std::is_same_v<KV, half> && std::is_same_v<QT, float>) {
         if (second.k == nullptr && paged_path(s, plan, true)) {
             attention_paged(q, scratch, qp, k, v, nullptr, nullptr, out, s, plan);
+            return;
+        }
+    }
+    if constexpr (std::is_same_v<KV, half>) {
+        if (second.k == nullptr && flash256_path(s, plan)) {
+            attention_flash256(q, scratch, qp, k, v, nullptr, nullptr, out, s, plan);
             return;
         }
     }
@@ -346,6 +375,7 @@ size_t attention_scratch_bytes(const AttentionShape& s, const AttentionPlan& pla
     }
     if (half_kv && !half_q && !two_parts && paged_path(s, plan, true))
         return paged_attention_scratch_bytes(s, s.tokens);
+    if (half_kv && !two_parts && flash256_path(s, plan)) return flash256_attention_scratch_bytes(s);
     if (rows_path(s, plan.path)) {
         const int64_t split = rows_split(s);
         return split > 1 ? static_cast<size_t>(s.tokens * s.q_heads * split * (s.head_dim + 2)) * sizeof(float) : 0;
@@ -429,6 +459,10 @@ void attention_quantized(sycl::queue& q, Scratch& scratch, Scratch& kv_scratch, 
         attention_paged(q, scratch, qp, kv.k.codes, kv.v.codes, kv.k.scales, kv.v.scales, out, s, plan);
         return;
     }
+    if (paged_formats({kv.k.format, kv.v.format}) && flash256_path(s, plan)) {
+        attention_flash256(q, scratch, qp, kv.k.codes, kv.v.codes, kv.k.scales, kv.v.scales, out, s, plan);
+        return;
+    }
     if (rows_path(s, plan.path)) {
         attention_by_rows(q, scratch, out, s, [&](int64_t split, float* part) {
             attention_rows_quantized(q, qp, kv, out, s, split, part);
@@ -473,6 +507,10 @@ AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, cons
     const int64_t queries = s.tokens * s.q_heads;
     if (paged_formats(formats) && paged_path(s, plan, false)) {
         r.scratch = paged_attention_scratch_bytes(s, s.tokens);
+        return r;
+    }
+    if (paged_formats(formats) && flash256_path(s, plan)) {
+        r.scratch = flash256_attention_scratch_bytes(s);
         return r;
     }
     if (rows_path(s, plan.path)) {

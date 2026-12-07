@@ -1,7 +1,7 @@
 # 0047: Kernels adopted from Xenithium
 
-Status: **accepted** for decode attention at head_dim 256; the other families to follow, each with its own
-measurement · 2026-12-07
+Status: **accepted** for decode and prefill attention at head_dim 256; the other families to follow, each with its
+own measurement · 2026-12-07
 
 ## Context
 
@@ -77,16 +77,45 @@ Changes from theirs:
 - Left out: the page table, ring and window, page selection, trees (side rows), int8-v4 values, int8 q.k on the codes
   (their int8-fast) and P in one part (their fast).
 
+### Prefill attention at head_dim 256: adopted
+
+At head_dim 256 our prefill attention took the GEMM path (oneMKL GEMMs over f32 scores, a softmax pass, f16
+probabilities), 3.2 times their flash body on the B60 at 2,048 rows over 16K keys. `sycl_flash256_attention.cpp` is
+that body (`gqa_fa.cpp`, `attn_fa` with its tail split and merge): a work-group of up to 32 threads per (block of rows,
+KV head); each thread owns 8 rows of one query head and all 256 dims of their o (128 registers of accumulators); each
+64-token tile of the KV head is staged once into local memory as DPAS operands (K dword-transposed, V token-paired) for
+every thread; q.k, the online softmax and P.V per thread on the matrix engines; the o rescale skipped where no row's
+running max moved; the last partial wave of work-groups split into units over contiguous ranges of a block's tiles
+(every work-group for a call shorter than a wave), their partial rows merged in unit order.
+
+What it serves: causal attention at head_dim 256 with 4, 6 or 8 query heads a KV head over an f16 or int8 cache (read
+in place: key codes widened in local memory with their scales applied to the scores, values staged as codes times
+their scales in f16) in f16 sessions, for steps past
+the paged kernel's 16 rows (Auto; `--backend-opt attention=flash` forces it for any rows); Qwen4's sparse attention
+below its budget for those steps too (QSA's prefill took 3.4 ms of a 512-token step's ten layers, this 1.4; a
+1,024-token step over 2K keys 20.9 against 5.9). 9 to 16 rows stay on the paged kernel or the GEMM path, which are
+as fast or faster there (the flash body's blocks are 32 to 64 rows). The GEMM path stays for windows, other head
+dims, keys in two parts and f32.
+
+Changes from theirs: our contiguous slot read as 64-token tiles, each its own 2D-block surface whose height stops at the
+block's last row (no page table, ring, window, sinks, page selection, trained plans, int8-v4, int8 q.k); f16 DPAS;
+q and P in f16 (their "fast" numerics: P in one part; P as two parts, measured, was 10 to 15 % slower and is not
+needed, below); 64, 40 or 32 rows a work-group at 4, 6 or 8 heads a KV head (32 threads at the most); the blocks
+dispatched the longest first (the latest rows walk the most tiles); the tail split planned from the device's Xe cores
+(compute units / 8) with its partial rows in the caller's scratch; int8 values times their scales in f16 (theirs folds
+the V scale into P); f32 output, the gate where it was. The flash body serves the prefill half of their
+`--prefill-attn`; their oneDNN SDPA is out of scope (we do not link oneDNN).
+
 **The register file.** Their 2-16-row kernels need 256 registers a thread, which they build into a second library
 with `-doubleGRF` because the `grf_size<256>` kernel property does not reach ESIMD kernels compiled ahead of time.
 That is still so with oneAPI 2026.2 (b60) and 2025.3 (ptl-86): an ESIMD kernel with the property got 128 registers
 and spilled (IGC's vISA dump), while a JIT build honoured it. Passing `-options -doubleGRF` to each target's device
 link puts every ESIMD kernel at 256 registers and leaves the SIMT kernels' register files as their properties set
 them (checked in the same dumps), so `src/CMakeLists.txt` adds it for every `XS_SYCL_TARGETS` target, and the kernels
-carry the property for JIT builds. Our ESIMD kernels are these two only, so a 128-register 1-row instance as theirs
-is not available ahead of time; at 256 registers ours is as fast as theirs at one row (below). The device link prints
-one more toolchain message than before (VC linking its math builtins into the module; the build's own compile stays
-warning-free).
+carry the property for JIT builds. Our ESIMD kernels are the decode and prefill ones only, so a 128-register 1-row
+instance as theirs is not available ahead of time; at 256 registers ours is as fast as theirs at one row (below). The
+device link prints one more toolchain message than before (VC linking its math builtins into the module; the build's
+own compile stays warning-free).
 
 ## Measured
 
@@ -156,12 +185,58 @@ f32 accuracy). Model parity against Hugging Face: Qwen3.5-4B's (image and text p
 before, its text logits closer (max |diff| 0.0149 to 0.0100); Qwen4's q4 pack the same as before on every prompt but
 two of under 16 tokens (cosine 0.981716 to 0.981708), the same greedy matches.
 
+Prefill, the same bench (attention and the gate program; theirs with the gate in its finish), ms, Qwen3.8-27B's
+shape: GEMM path / flash256 (theirs exact / fast):
+
+| rows @ keys | f16 | int8 |
+|---|---|---|
+| 512 @ 2K | 1.70 / 0.92 (0.96 / 0.84) | 1.80 / 1.02 (1.00 / 0.62 int8-fast) |
+| 2,048 @ 2K | 6.33 / 2.27 (2.10 / 1.86) | 6.43 / 2.48 (2.19 / 1.44) |
+| 512 @ 16K | 17.6 / 6.73 (7.72 / 6.72) | 18.4 / 7.66 (8.02 / 4.76) |
+| 2,048 @ 16K | 71.3 / 22.5 (25.7 / 22.4) | 72.1 / 25.6 (26.6 / 15.8) |
+| 512 @ 64K | 63.5 / 26.6 (30.9 / 26.9) | 66.4 / 30.5 (32.0 / 18.9) |
+| 2,048 @ 64K | 245.8 / 92.0 (106.8 / 92.8) | 248.4 / 105.7 (110.7 / 65.4) |
+
+1.8 to 3.2 times the GEMM path at this shape, 1.7 to 4.4 times at Qwen4's (16 / 2) and Qwen3.5-4B's (16 / 4): 2,048
+rows over 64K keys 238.2 to 54.9 ms (39 TFLOPS). Against theirs: as fast as their fast numerics from 16K, and at 2K
+once the gate is counted (our gate program takes 0.6 ms at 2,048 rows: without it 1.68 against their 1.86 ms); their
+int8-fast (q in int8, q.k on the codes) is 1.6 times faster over int8, a numerics change left out.
+
+Numerics: relerr against a double reference over the stored keys and values (three rows, two heads a case) 3e-5 to
+4.2e-4 against the GEMM path's 3.4e-5 to 7.5e-4 (both: q and P in f16, an int8 cache's values in f16), at or below it
+in all 36 cases but four, which are within 3 %; with P in two parts 3e-5 to 4e-4: P in one part meets the GEMM path's
+bar. An int8 cache's values enter as codes times their scales in f16, as in the decode kernel (theirs folds the V
+scale into P: with values of a hundredth that took the error to 3 to 7e-3). KL against
+the checkpoint (`xpu-serve perplexity --kl-base`): Qwen4's q4 pack over wiki at 512 (/xs/q4/base/wiki512.base) 0.09893
+before, 0.09872 after (0.09822 with P in two parts; +- 0.0047); Qwen3.5-4B's q4 pack against main's run of the
+checkpoint (2,048-token chunks in steps of 512) 0.03353 before, 0.03354 after; the checkpoint itself against main's run:
+KL under 5e-6, the same top token at 100 % of 4,092 rows. Bit-identical run to run.
+
+End to end on one B60 (Qwen3.8-27B Q8_0 on both), prefill tok/s, main (96241cd) / with the decode kernel (81f3caa) /
+with this:
+
+| case | main | decode kernel | prefill kernel |
+|---|---|---|---|
+| Qwen3.5-4B q4, prompt 512 / 2,048 / 16K | 4222 / 4513 / 3611 | 4214 / 4535 / 3611 | 4325 / 4724 / 4245 |
+| Qwen4-35B-A3B q4, prompt 512 / 2,048 / 16K | 2238 / 2364 / 2309 | 2237 / 2412 / 2330 | 2265 / 2472 / 2325 |
+| Qwen3.8-27B Q8_0, two B60s, prompt 512 / 2,048 / 16K | 758 / 886 / 769 | 757 / 887 / 770 | 767 / 903 / 840 |
+
+Prefill gains where attention is a large part of a step (+18 % for Qwen3.5-4B at 16K, +9 % for Qwen3.8-27B; Qwen4 past
+its budget keeps its sparse attention). Decode is unchanged: a Qwen4 verify over 16K-token prompts with its MTP head
+takes 21.0 ms with either binary; its acceptance moved from 2.20 to 2.16 tokens a verify over those three prompts (the
+prompts' numerics changed with the kernel), and its decode rate with it (85.4 to 84.2 tok/s, two runs each).
+Qwen3.5-4B's image and text parity against Hugging Face passes as before (logits cosine 0.999997, the same greedy text);
+Qwen4's q4 pack matches as before with an f16 cache, and with an int8 one one prompt of 1,703 tokens moved in cosine
+against the fp32 release (0.824 to 0.771, the same greedy tokens) while the KL over wiki stayed (0.09974 to 0.09946 at
+512, 0.08056 to 0.08063 at 4,096).
+
 ## Consequences
 
-- ESIMD is in the tree, in one file, and AOT builds pass `-options -doubleGRF` at the device link. A new ESIMD kernel
-  gets 256 registers whether it wants them or not.
-- A Qwen4 step below the sparse budget does not make its group keys; the first step past the budget makes them all
-  (up to 512 groups), once.
+- ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
+  link. A new ESIMD kernel gets 256 registers whether it wants them or not.
+- A Qwen4 step below the sparse budget (decode or prefill) does not make its group keys; the first step past the budget
+  makes them all (up to 512 groups), once.
 - Next from the same comparison (each when measured): the drafter's 8-row attention on the flash kernel, Qwen4's gated
   residual fused, the shared expert as a routed expert, the two-stage lm_head, the vision tower's attention at
-  head_dim 72; for this kernel, the gate in the merge, their int8 q.k on the codes, head dims 128 and 512, windows.
+  head_dim 72; for these kernels, the gate in the merge or the finish, their int8 q.k on the codes, head dims 128 and
+  512, windows.

@@ -262,7 +262,12 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       windows (Gemma 4's local layers), TurboQuant values, **tree** masks; Xenithium's int8 q.k on the int8 codes
       (their int8-fast), and the output gate in the merge (one launch less a layer)
 - [x] Prefill: oneMKL GEMM (f16 x f16 -> f32); prefill attention through two batched GEMMs per query chunk
-- [ ] Prefill attention on XMX without the score matrix (flash attention, e.g. SYCL*TLA)
+- [x] Prefill attention on the matrix engines without the score matrix at head_dim 256 (2026-12-07, adapted from
+      Xenithium's flash body, docs/decisions/0047): steps past 16 rows, 4, 6 or 8 query heads a KV head, an f16 or
+      int8 cache read in place; Qwen4's sparse attention below its budget. B60, Qwen3.8-27B's shape, 2,048 rows at 16K:
+      71.3 to 22.5 ms (the GEMM path to it)
+- [ ] Prefill attention on the matrix engines at other head dims past the flash kernel's 128 (Gemma 4's 512), with
+      windows (Gemma 4's local layers at 256), and the output gate folded into it (one launch less a layer)
 - [x] Gated delta at any length: a sub-group per (v head, 16 state columns), a lane per column with all of its rows
       in registers, no barrier between tokens (Qwen3.8-27B on the B60: 99 to 33 ms of a 512-token prefill; decode as
       fast as the per-(head, columns) work-group kernel, which stays for 256-row heads)

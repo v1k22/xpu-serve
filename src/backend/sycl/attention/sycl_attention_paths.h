@@ -14,11 +14,12 @@
 
 namespace xs::sycl_be {
 
-// Auto: paged_attention where the plan and the shape allow it (head_dim 256, up to kPagedAttentionRowsMax queries,
-// an f16 or int8 cache; over an f16 cache, more than kAttentionRowsMax queries from 8,192 keys); else attention_rows up
-// to kAttentionRowsMax queries; beyond, flash_attention or, one KV head at head_dim 256, mqa_attention where the device
-// and shape allow them, GEMMs otherwise. Rows, Gemm, Flash and Paged force one (tests); Flash takes GEMMs where it
-// does not fit, Paged what Auto takes.
+// Auto: at head_dim 256 over an f16 or int8 cache, where the plan and the shape allow them, paged_attention up to
+// kPagedAttentionRowsMax queries (over an f16 cache, more than kAttentionRowsMax queries from 8,192 keys) and
+// flash256_attention beyond; else attention_rows up to kAttentionRowsMax queries; beyond, flash_attention or, one KV
+// head at head_dim 256, mqa_attention where the device and shape allow them, GEMMs otherwise. Rows, Gemm, Flash and
+// Paged force one (tests): Flash the fused kernels (flash256_attention at head_dim 256 for any number of queries),
+// GEMMs where they do not fit; Paged paged_attention where it fits, else what Auto takes.
 enum class AttentionPath : uint8_t { Auto, Rows, Gemm, Flash, Paged };
 inline constexpr int64_t kAttentionRowsMax = 8;
 inline constexpr int64_t kKvChunkKeys = 65536;
@@ -26,9 +27,9 @@ inline constexpr int64_t kKvChunkKeys = 65536;
 struct AttentionPlan {
     AttentionPath path = AttentionPath::Auto;
     bool xmx = false;  // xmx_device(): the matrix-engine kernels run
-    // paged_attention runs (Auto, Paged): the matrix engines, and a session at f16 precision (its q in f16 is the
-    // precision of the cache it reads)
-    bool paged = false;
+    // q may enter the matrix engines in f16, so paged_attention and flash256_attention run: the matrix engines, and a
+    // session at f16 precision (q in f16 is the precision of the cache it reads)
+    bool f16_queries = false;
     int64_t compute_units = 0;
     int64_t local_bytes = 0;  // of local memory an Xe core (mqa_attention_split)
     // GEMM path: bytes of scores and probabilities that stay in the device's cache between the GEMMs and the softmax
@@ -89,8 +90,11 @@ AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, cons
 // shape takes one of them over a cache of `kv_dtype` (F16, F32, or U8: codes in `formats`).
 bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
                             const quant::KvFormats& formats);
-// attention() and attention_quantized() run the shape on paged_attention over a cache of `kv_dtype` (as above).
+// attention() and attention_quantized() run the shape on paged_attention over a cache of `kv_dtype` (as above);
+// attention_esimd_runs: on paged_attention or flash256_attention.
 bool attention_paged_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
+                          const quant::KvFormats& formats);
+bool attention_esimd_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
                           const quant::KvFormats& formats);
 template <typename KV>
 void attention_segments(sycl::queue& q, Scratch& scratch, const float* qp, const AttentionSegment* segs, int64_t count,
