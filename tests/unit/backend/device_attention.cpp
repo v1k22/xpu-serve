@@ -1,9 +1,10 @@
 // Attention through the stateful KV cache against the fp64 reference: head dims 64/128/256/512, GQA, sliding window,
-// softcap, every attention path (the per-row kernel, GEMMs, the fused matrix-engine kernel), over several steps of
-// different T.
+// softcap, every attention path (the per-row kernel, GEMMs, the fused matrix-engine kernel, the paged decode kernel),
+// over several steps of different T.
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -443,6 +444,112 @@ TEST_SUITE("device attention" * doctest::skip(!dev::enabled())) {
                 c.steps = {700, 3, 1};
                 CAPTURE(describe(c));
                 CHECK(attention_matches(c, {scale_of(c), c.window, 0.0, 0}, exact, 1800));
+            }
+        }
+    }
+
+    TEST_CASE("paged decode attention at head_dim 256: 1 to 16 rows, 4, 6 and 8 heads a KV head, f16 and int8") {
+        // From a cache shorter than a tile through rows of every count past it; then past 64 tiles, where a row's
+        // splits take two tiles each and a step's rows on both sides of 4096 keys run in two classes of work-groups.
+        for (const auto& [heads, kv_heads] : {std::pair<int64_t, int64_t>{16, 4}, {24, 4}, {16, 2}}) {
+            for (const quant::KvFormats& kv : {quant::KvFormats{}, kI8}) {
+                AttentionCase c;
+                c.head_dim = 256;
+                c.heads = heads;
+                c.kv_heads = kv_heads;
+                c.impl = "paged";
+                c.kv = kv;
+                c.scale = 0.0625f;
+                c.steps = {5};
+                for (int64_t t = 1; t <= 16; ++t)
+                    c.steps.push_back(t);
+                CAPTURE(describe(c));
+                const auto seed = static_cast<uint32_t>(3000 + heads * 10 + kv_heads + (c.quantized() ? 1 : 0));
+                CHECK(attention_matches(c, seed));
+                c.steps = {4090, 16, 1, 3, 8};
+                c.unchecked = 1;
+                CHECK(attention_matches(c, seed + 100));
+            }
+        }
+    }
+
+    TEST_CASE("paged decode attention over segments of several sequences: each one's rows as its own steps give") {
+        for (const auto& [heads, kv_heads] : {std::pair<int64_t, int64_t>{24, 4}, {16, 2}}) {
+            for (const quant::KvFormats& kv : {quant::KvFormats{}, kI8}) {
+                CAPTURE(heads);
+                CAPTURE(kv_heads);
+                CAPTURE(quant::kv_formats_name(kv));
+                constexpr int64_t d = 256;
+                Graph g;
+                g.allow_segments();
+                const int slot = g.add_kv_slot(kv_heads, d, 0, "layer0");
+                const auto [k_all, v_all] = g.kv_cache(slot, g.input("k", DType::F32, {kT, kv_heads, d}),
+                                                       g.input("v", DType::F32, {kT, kv_heads, d}));
+                g.output("out",
+                         g.attention(g.input("q", DType::F32, {kT, heads, d}), k_all, v_all, AttentionAttrs{0.0625f}));
+                SessionOptions options = dev::options(8192);
+                options.extra["attention"] = "paged";
+                options.kv = kv;
+                options.sequences = 3;
+                const auto shared = dev::backend().compile(g, test::MemoryWeights{}, options);
+                options.sequences = 1;
+                std::vector<std::unique_ptr<Session>> alone;
+                for (int s = 0; s < 3; ++s)
+                    alone.push_back(dev::backend().compile(g, test::MemoryWeights{}, options));
+                test::TensorRng rng(static_cast<uint32_t>(3500 + heads + kv_heads));
+                const auto inputs = [&](int64_t t) {
+                    TensorMap in;
+                    in["q"] = rng.uniform(DType::F32, {t, heads, d});
+                    in["k"] = rng.uniform(DType::F32, {t, kv_heads, d});
+                    in["v"] = rng.uniform(DType::F32, {t, kv_heads, d});
+                    return in;
+                };
+                const auto rows = [](const std::vector<HostTensor>& parts) {
+                    std::vector<float> all;
+                    Dims shape = parts[0].shape();
+                    shape[0] = 0;
+                    for (const HostTensor& p : parts) {
+                        all.insert(all.end(), p.data<float>(), p.data<float>() + p.numel());
+                        shape[0] += p.dim(0);
+                    }
+                    return HostTensor::from_vector(DType::F32, shape, all);
+                };
+                for (int s = 0; s < 3; ++s) {  // prefills of 37, 70 and 300 tokens
+                    const TensorMap in = inputs(int64_t{37} + 33 * s + (s == 2 ? 197 : 0));
+                    TensorMap got, want;
+                    shared->use(s);
+                    shared->run(in, got);
+                    alone[static_cast<size_t>(s)]->run(in, want);
+                }
+                const std::vector<std::vector<Segment>> steps = {
+                    {{0, 1}, {1, 1}, {2, 1}}, {{2, 3}, {0, 1}}, {{1, 16}}, {{0, 4}, {1, 2}, {2, 8}}, {{2, 1}, {0, 16}}};
+                for (const std::vector<Segment>& segs : steps) {
+                    CAPTURE(segs.size());
+                    std::vector<TensorMap> parts;
+                    std::vector<HostTensor> want;
+                    for (const Segment& seg : segs) {
+                        parts.push_back(inputs(seg.tokens));
+                        TensorMap own;
+                        alone[static_cast<size_t>(seg.sequence)]->run(parts.back(), own);
+                        want.push_back(own.at("out"));
+                    }
+                    TensorMap in, got;
+                    for (const char* name : {"q", "k", "v"}) {
+                        std::vector<HostTensor> p;
+                        for (const TensorMap& part : parts)
+                            p.push_back(part.at(name));
+                        in[name] = rows(p);
+                    }
+                    if (segs.size() == 1) {
+                        shared->use(segs[0].sequence);
+                        shared->run(in, got);
+                    } else {
+                        shared->run_segments(0, segs, in, got, {});
+                    }
+                    const HostTensor expected = rows(want);
+                    REQUIRE(got.at("out").numel() == expected.numel());
+                    CHECK(dev::close("segments", got.at("out"), to_f64(expected), kAttention));
+                }
             }
         }
     }

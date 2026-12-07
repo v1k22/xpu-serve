@@ -164,8 +164,8 @@ std::vector<HostTensor> fresh_run(const std::vector<std::tuple<const TensorMap*,
     return outs;
 }
 
-// One sequence through kSteps on the GPU and on cpu-ref (over the values the GPU's cache keeps).
-void one_sequence(quant::KvFormats kv, uint32_t seed) {
+// One sequence through `steps` on the GPU and on cpu-ref (over the values the GPU's cache keeps).
+void one_sequence(quant::KvFormats kv, uint32_t seed, const std::vector<int64_t>& steps = kSteps) {
     SessionOptions o = dev::options(4096);
     o.kv = kv;
     const auto gpu = dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, o);
@@ -175,7 +175,7 @@ void one_sequence(quant::KvFormats kv, uint32_t seed) {
     const auto cpu = make_backend("cpu-ref")->compile(sparse_graph(false), test::MemoryWeights{}, ro);
     Inputs inputs(seed, 4096);
     int64_t first = 0;
-    for (const int64_t count : kSteps) {
+    for (const int64_t count : steps) {
         TensorMap reference, out, expected;
         const TensorMap in = inputs.step(first, count, kv, &reference);
         gpu->run(in, out);
@@ -197,6 +197,15 @@ TEST_SUITE("device sparse attention" * doctest::skip(!dev::enabled())) {
     TEST_CASE("sparse attention over an int8 cache") {
         if (!dev::is_f16()) return;
         one_sequence({quant::KvFormat::I8, quant::KvFormat::I8}, 42);
+    }
+    TEST_CASE("below its budget a few queries attend on the paged decode kernel; the group keys follow past it") {
+        // Steps of up to 16 queries that keep every group (2,051 keys at the most) are causal attention over all
+        // the keys, which the GPU runs without the indexer; the group keys those steps leave are made by the first
+        // step past the budget.
+        if (!dev::is_f16()) return;
+        const std::vector<int64_t> steps{300, 1, 3, 16, 1700, 30, 1, 1, 3, 16};
+        one_sequence({}, 43, steps);
+        one_sequence({quant::KvFormat::I8, quant::KvFormat::I8}, 44, steps);
     }
     TEST_CASE("sparse attention refuses an f32 cache and the TurboQuant formats by name") {
         if (dev::is_f16()) {

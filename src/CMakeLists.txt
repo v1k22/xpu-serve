@@ -52,6 +52,16 @@ if(XS_WITH_SYCL)
   target_compile_options(xs_backend_sycl PRIVATE ${xs_sycl_flags})
   # Executables that link the backend need the SYCL device link step.
   target_link_options(xs_backend_sycl INTERFACE ${xs_sycl_flags})
+  # The ESIMD kernels (attention/sycl_paged_attention.cpp) run with 256 registers a thread. Compiled ahead of time,
+  # an ESIMD kernel does not get the grf_size<256> property it carries (oneAPI 2025.3 and 2026.2), so each target's
+  # device link asks for it; that option leaves the SIMT kernels' register files as their properties set them. A JIT
+  # build applies the property.
+  if(XS_SYCL_TARGETS)
+    string(REPLACE "," ";" xs_sycl_target_list "${XS_SYCL_TARGETS}")
+    foreach(target ${xs_sycl_target_list})
+      target_link_options(xs_backend_sycl INTERFACE "SHELL:-Xsycl-target-backend=${target} \"-options -doubleGRF\"")
+    endforeach()
+  endif()
   target_link_libraries(xs_backend_sycl PRIVATE MKL::MKL_SYCL::BLAS)
 endif()
 

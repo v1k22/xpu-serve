@@ -254,7 +254,13 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [ ] MoE: the expert union at verify width k+1; the decode expert GEMVs to their floor (Qwen4-35B-A3B gate_up 31
       us a layer against about 23, down 20 against 11.5); the router's softmax, top-k and renormalization as one
       launch (about 0.2 ms of a decode step; a graph op or a backend pattern, ask first)
-- [ ] Paged decode attention: head dims 256 / 512, GQA, sliding window, chain and **tree** masks
+- [x] Decode attention on the matrix engines at head_dim 256 (2026-12-07, adapted from Xenithium, docs/decisions/0047):
+      1 to 16 rows a sequence (a verify's chain), 4, 6 or 8 query heads a KV head, an f16 or int8 cache, steps of
+      several sequences; Qwen4's sparse attention below its budget. B60, Qwen3.8-27B's shape at 16K: 1 row 385 to
+      168 us, 3 rows 1119 to 181 us, 8 rows 3881 to 260 us
+- [ ] Decode attention on the matrix engines beyond: head dim 512 and 128 (Gemma 4's global layers, Llama), sliding
+      windows (Gemma 4's local layers), TurboQuant values, **tree** masks; Xenithium's int8 q.k on the int8 codes
+      (their int8-fast), and the output gate in the merge (one launch less a layer)
 - [x] Prefill: oneMKL GEMM (f16 x f16 -> f32); prefill attention through two batched GEMMs per query chunk
 - [ ] Prefill attention on XMX without the score matrix (flash attention, e.g. SYCL*TLA)
 - [x] Gated delta at any length: a sub-group per (v head, 16 state columns), a lane per column with all of its rows

@@ -149,6 +149,26 @@ void attention_combine(sycl::queue& q, const float* part, OT* out, int64_t rows,
 void attention_merge(sycl::queue& q, const float* part, float* acc, int64_t rows, int64_t split, int64_t head_dim,
                      bool first);
 
+// Decode attention on the matrix engines at head_dim 256 (sycl_paged_attention.cpp, adapted from Xenithium's grouped
+// GQA decode): up to kPagedAttentionRowsMax queries of a sequence, causal, over its cache [N, Hkv, 256] in f16, or in
+// int8 codes [N * Hkv, 256] with an f32 scale per row (KvFormat::I8, keys and values alike), read as consecutive
+// 64-token tiles. A work-group per (group of rows, KV head, split of the context) reads each tile once for every
+// query head of its rows (4, 6 or 8 a KV head): q.k and P.V on DPAS (q in f16; P as two f16 parts), an online
+// softmax per head; the splits' partial rows (paged_attention_scratch_bytes of `part`) are merged in split order.
+// Deterministic; a row's bits do not depend on the step's other rows. Nothing else of AttentionShape (no window,
+// softcap, bias, groups, reach, sink, blocks). The caches 64-byte aligned (2D block loads).
+inline constexpr int64_t kPagedAttentionRowsMax = 16;
+bool paged_attention_shape_fits(const AttentionShape& s);
+// The partial rows of `rows` query rows (the step's) over keys as many as s.kv_len.
+size_t paged_attention_scratch_bytes(const AttentionShape& s, int64_t rows);
+// out [rows, Hq, 256] f32 from q [rows, Hq, 256] f32. One sequence: `one` (its k, v and, int8, their scales; first 0,
+// tokens and kv_len as s's), segs null. A step of several: `segs` (device memory), `count` of them, s the shape of a
+// segment of the most tokens and keys any has, `rows` the step's. `compute_units`: the device's (the split of the
+// context).
+void paged_attention(sycl::queue& q, const float* qp, bool i8, const AttentionSegment& one,
+                     const AttentionSegment* segs, int64_t count, int64_t rows, float* out, const AttentionShape& s,
+                     float* part, int64_t compute_units);
+
 // Fused attention on the matrix engines (sycl_flash_attention.cpp): an online softmax over blocks of keys, the
 // scores never leaving registers. head_dim up to 128, k and v f16, q f32 or f16. split > 1 shares each
 // row's keys between work-groups, which write [D partial sums, max, denominator] rows to `part` (attention_combine's

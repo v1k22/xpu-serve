@@ -41,7 +41,33 @@ void gemm_heads(sycl::queue& q, transpose tb, int64_t m, int64_t n, int64_t k, f
 
 bool rows_path(const AttentionShape& s, AttentionPath path) {
     if (!attention_rows_head_dim(s.head_dim)) return false;
-    return path == AttentionPath::Rows || (path == AttentionPath::Auto && s.tokens <= kAttentionRowsMax);
+    const bool automatic = path == AttentionPath::Auto || path == AttentionPath::Paged;
+    return path == AttentionPath::Rows || (automatic && s.tokens <= kAttentionRowsMax);
+}
+
+// Over an f16 cache, steps of more rows than the per-row kernel takes over fewer keys than this run as fast or faster
+// on the GEMM path, which keeps them; over an int8 cache, which the GEMM path decodes first, the paged kernel wins
+// (docs/decisions/0047).
+constexpr int64_t kPagedManyRowsKeys = 8192;
+
+// The paged kernel takes the shape over an f16 cache (`f16_cache`) or int8 keys and values (the callers' part).
+bool paged_path(const AttentionShape& s, const AttentionPlan& plan, bool f16_cache) {
+    const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Paged;
+    if (!want || !plan.paged || !paged_attention_shape_fits(s)) return false;
+    return !(f16_cache && plan.path == AttentionPath::Auto && s.tokens > kAttentionRowsMax &&
+             s.kv_len < kPagedManyRowsKeys);
+}
+
+bool paged_formats(const quant::KvFormats& f) {
+    return f.k == quant::KvFormat::I8 && f.v == quant::KvFormat::I8;
+}
+
+// paged_attention over one sequence's cache: k and v its f16 values or int8 codes, ks and vs the codes' scales.
+void attention_paged(sycl::queue& q, Scratch& scratch, const float* qp, const void* k, const void* v, const void* ks,
+                     const void* vs, float* out, const AttentionShape& s, const AttentionPlan& plan) {
+    auto* part = static_cast<float*>(scratch.get(paged_attention_scratch_bytes(s, s.tokens)));
+    const AttentionSegment one{k, ks, v, vs, 0, s.tokens, s.kv_len};
+    paged_attention(q, qp, ks != nullptr, one, nullptr, 1, s.tokens, out, s, part, plan.compute_units);
 }
 
 // The rows path's split of the keys: enough work-groups to fill the GPU, each with at least kMinSplitKeys keys.
@@ -70,11 +96,29 @@ void attention_by_rows(sycl::queue& q, Scratch& scratch, float* out, const Atten
 
 bool attention_matrix_path(const AttentionShape& s, AttentionPath path) { return !rows_path(s, path); }
 
-bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan) { return rows_path(s, plan.path); }
+bool attention_paged_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
+                          const quant::KvFormats& formats) {
+    const bool paged_kv = kv_dtype == DType::F16 || (kv_dtype == DType::U8 && paged_formats(formats));
+    return paged_kv && paged_path(s, plan, kv_dtype == DType::F16);
+}
+
+bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
+                            const quant::KvFormats& formats) {
+    return rows_path(s, plan.path) || attention_paged_runs(s, plan, kv_dtype, formats);
+}
 
 template <typename KV>
 void attention_segments(sycl::queue& q, Scratch& scratch, const float* qp, const AttentionSegment* segs, int64_t count,
-                        int64_t rows, float* out, const AttentionShape& s, const quant::KvFormats& formats) {
+                        int64_t rows, float* out, const AttentionShape& s, const AttentionPlan& plan,
+                        const quant::KvFormats& formats) {
+    if constexpr (std::is_same_v<KV, half> || std::is_void_v<KV>) {
+        if (paged_path(s, plan, std::is_same_v<KV, half>) && (std::is_same_v<KV, half> || paged_formats(formats))) {
+            auto* part = static_cast<float*>(scratch.get(paged_attention_scratch_bytes(s, rows)));
+            paged_attention(q, qp, std::is_void_v<KV>, AttentionSegment{}, segs, count, rows, out, s, part,
+                            plan.compute_units);
+            return;
+        }
+    }
     // attention_by_rows' split over every segment's work-groups; the partial rows are the step's
     const RowsLayout layout = attention_rows_layout(s);
     const int64_t sub_groups = count * attention_rows_units(s, layout) * layout.sub_groups;
@@ -100,6 +144,12 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
     if constexpr (std::is_same_v<KV, half>) {
         const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
         fused = want && plan.xmx && second.k == nullptr && !rows_path(s, plan.path) && flash_attention_fits(s, k, v);
+    }
+    if constexpr (std::is_same_v<KV, half> && std::is_same_v<QT, float>) {
+        if (second.k == nullptr && paged_path(s, plan, true)) {
+            attention_paged(q, scratch, qp, k, v, nullptr, nullptr, out, s, plan);
+            return;
+        }
     }
     if (s.block > 0 && !fused) {  // the fused kernel takes every block in one launch; the other paths one at a time
         XS_CHECK(second.k == nullptr && s.tokens == s.kv_len, "sycl attention: blocks need as many keys as queries");
@@ -294,6 +344,8 @@ size_t attention_scratch_bytes(const AttentionShape& s, const AttentionPlan& pla
         one.tokens = one.kv_len = s.block;
         return attention_scratch_bytes(one, plan, half_kv, half_q, false, false);
     }
+    if (half_kv && !half_q && !two_parts && paged_path(s, plan, true))
+        return paged_attention_scratch_bytes(s, s.tokens);
     if (rows_path(s, plan.path)) {
         const int64_t split = rows_split(s);
         return split > 1 ? static_cast<size_t>(s.tokens * s.q_heads * split * (s.head_dim + 2)) * sizeof(float) : 0;
@@ -373,6 +425,10 @@ bool attention_quantized_chunks(sycl::queue& q, Scratch& kv_scratch, const float
 template <typename CT>
 void attention_quantized(sycl::queue& q, Scratch& scratch, Scratch& kv_scratch, const float* qp, const KvQuantized& kv,
                          float* out, const AttentionShape& s, const AttentionPlan& plan) {
+    if (paged_formats({kv.k.format, kv.v.format}) && paged_path(s, plan, false)) {
+        attention_paged(q, scratch, qp, kv.k.codes, kv.v.codes, kv.k.scales, kv.v.scales, out, s, plan);
+        return;
+    }
     if (rows_path(s, plan.path)) {
         attention_by_rows(q, scratch, out, s, [&](int64_t split, float* part) {
             attention_rows_quantized(q, qp, kv, out, s, split, part);
@@ -415,6 +471,10 @@ AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, cons
     AttentionScratch r;
     const int64_t d = s.head_dim;
     const int64_t queries = s.tokens * s.q_heads;
+    if (paged_formats(formats) && paged_path(s, plan, false)) {
+        r.scratch = paged_attention_scratch_bytes(s, s.tokens);
+        return r;
+    }
     if (rows_path(s, plan.path)) {
         const int64_t split = rows_split(s);
         r.scratch = split > 1 ? static_cast<size_t>(queries * split * (d + 2)) * sizeof(float) : 0;
@@ -461,7 +521,8 @@ template void attention_quantized<float>(sycl::queue&, Scratch&, Scratch&, const
                                          const AttentionShape&, const AttentionPlan&);
 #define XS_INSTANTIATE_SEGMENTS(KV)                                                                              \
     template void attention_segments<KV>(sycl::queue&, Scratch&, const float*, const AttentionSegment*, int64_t, \
-                                         int64_t, float*, const AttentionShape&, const quant::KvFormats&);
+                                         int64_t, float*, const AttentionShape&, const AttentionPlan&,           \
+                                         const quant::KvFormats&);
 XS_INSTANTIATE_SEGMENTS(half)
 XS_INSTANTIATE_SEGMENTS(float)
 XS_INSTANTIATE_SEGMENTS(void)

@@ -883,10 +883,11 @@ public:
                 seg_kv_at_[i] = kvs;
                 kvs += count;
             } else if (n.kind == OpKind::Attention && attn_split_[i] < 0) {
-                sycl_be::AttentionShape s;
-                s.tokens = seg_max_tokens_;
-                s.head_dim = dims(0).back();
-                if (sycl_be::attention_segments_fit(s, attention_)) {
+                // the shape of a segment of the most tokens, its keys as many (the kernels' choice by the keys falls
+                // at run time, between kernels that both take segments)
+                sycl_be::AttentionShape s = attention_shape(i, dims(0), dims(1), 0);
+                s.tokens = s.kv_len = seg_max_tokens_;
+                if (sycl_be::attention_segments_fit(s, attention_, dt(n.inputs[1]), kv_format_)) {
                     seg_attn_at_[i] = attns;
                     attns += count;
                 }
@@ -1109,6 +1110,12 @@ public:
                                           ws[1], ws[2], quant_));
             } else if (n.kind == OpKind::SparseAttention) {
                 most = std::max(most, sparse_attention_scratch(i, tokens, context).total());
+                const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
+                const sycl_be::AttentionShape s =
+                    sparse_dense_shape(i, tokens, std::min(context, a.budget + a.group - 1));
+                if (sycl_be::attention_paged_runs(s, attention_, dt(n.inputs[1]), kv_format_)) {
+                    most = std::max(most, sycl_be::paged_attention_scratch_bytes(s, tokens));
+                }
             }
         }
         return {most, kv_most};
@@ -3790,7 +3797,7 @@ private:
                     s.kv_len = step.kv_len;  // the most keys a segment's cache holds bound the split
                     const auto run = [&]<typename KV>() {
                         sycl_be::attention_segments<KV>(q_, *this, in_f32(0), seg_attn_, seg_count_, step_rows, out, s,
-                                                        kv_format_);
+                                                        attention_, kv_format_);
                     };
                     if (in_dt(1) == kKvCodes) {
                         run.template operator()<void>();
@@ -4177,6 +4184,20 @@ private:
         return b;
     }
 
+    // SparseAttention node i read as causal attention of `tokens` queries over `keys` keys (graph.h: below its budget).
+    sycl_be::AttentionShape sparse_dense_shape(size_t i, int64_t tokens, int64_t keys) const {
+        const Node& n = graph_.nodes()[i];
+        const Dims& q = graph_.type(n.inputs[0]).shape;
+        sycl_be::AttentionShape s;
+        s.tokens = tokens;
+        s.q_heads = q[1];
+        s.head_dim = q[2];
+        s.kv_heads = graph_.type(n.inputs[1]).shape[1];
+        s.kv_len = keys;
+        s.scale = std::get<graph::SparseAttentionAttrs>(n.attrs).scale;
+        return s;
+    }
+
     // SparseAttention node i over its sequence's caches: the indexer keys of the groups completed since the last step
     // (the others kept in its indexer slot, SharedKv::keyed), the queries' choice of groups, attention over them
     // (sycl_qsa.h). qp [T, 16, 256], iq [T, 4, 128]; scratch from the session's. `pair_axes`: each frequency's axis
@@ -4192,6 +4213,21 @@ private:
         const int64_t keys = step.kv_len - kv_base(n.inputs[1]);
         XS_CHECK(kv_base(n.inputs[1]) == 0 && kv_base(n.inputs[4]) == 0 && tokens <= keys, where(i),
                  ": sparse attention reads a whole cache");
+        // Every query keeping all the groups it may pick (graph.h): causal attention over all its keys, on the paged
+        // decode kernel for a few queries. The group keys it does not make are made by the first step past the budget.
+        if (keys / a.group <= a.budget / a.group) {
+            const sycl_be::AttentionShape s = sparse_dense_shape(i, tokens, keys);
+            if (sycl_be::attention_paged_runs(s, attention_, kv.dtype, kv_format_)) {
+                if (kv.dtype == kKvCodes) {
+                    sycl_be::attention_quantized<half>(q_, *this, shared_.kv_scratch, qp, kv_streams(kv, 0), out, s,
+                                                       attention_);
+                } else {
+                    sycl_be::attention(q_, *this, qp, reinterpret_cast<const half*>(kv.k.get()),
+                                       reinterpret_cast<const half*>(kv.v.get()), out, s, attention_);
+                }
+                return;
+            }
+        }
         const int64_t groups = keys / a.group, half_dim = index.row;  // a slot of one head, half of a key a row
         const QsaScratch b = sparse_attention_scratch(i, tokens, keys);
         const size_t pos_bytes = b.positions, sel_bytes = b.choices;
@@ -4919,8 +4955,10 @@ public:
                 attention.path = sycl_be::AttentionPath::Gemm;
             } else if (value == "flash") {
                 attention.path = sycl_be::AttentionPath::Flash;
+            } else if (value == "paged") {
+                attention.path = sycl_be::AttentionPath::Paged;
             } else if (value != "auto") {
-                fail("sycl backend option attention=", value, " is not one of auto, rows, gemm, flash");
+                fail("sycl backend option attention=", value, " is not one of auto, rows, gemm, flash, paged");
             }
         }
         XS_CHECK(!devices_.empty(), "sycl: no Level Zero GPU found");
@@ -4942,6 +4980,7 @@ public:
             it = queues_.emplace(index, std::move(q)).first;
         }
         attention.xmx = sycl_be::xmx_device(devices_[index]);
+        attention.paged = attention.xmx && options.precision == DType::F16;
         attention.compute_units = devices_[index].get_info<sycl::info::device::max_compute_units>();
         attention.local_bytes = static_cast<int64_t>(devices_[index].get_info<sycl::info::device::local_mem_size>());
         if (integrated_gpu(devices_[index])) attention.score_cache = kScoreCacheBytes;

@@ -10,19 +10,25 @@
 #include "backend/sycl/core/sycl_core.h"
 #include "backend/sycl/core/sycl_scratch.h"
 #include "quant/kv_format.h"
+#include "tensor/dtype.h"
 
 namespace xs::sycl_be {
 
-// Auto: attention_rows up to kAttentionRowsMax queries; beyond, flash_attention or, one KV head at head_dim 256,
-// mqa_attention where the device and shape allow them, GEMMs otherwise. Rows, Gemm and Flash force one (tests);
-// Flash takes GEMMs where it does not fit.
-enum class AttentionPath : uint8_t { Auto, Rows, Gemm, Flash };
+// Auto: paged_attention where the plan and the shape allow it (head_dim 256, up to kPagedAttentionRowsMax queries,
+// an f16 or int8 cache; over an f16 cache, more than kAttentionRowsMax queries from 8,192 keys); else attention_rows up
+// to kAttentionRowsMax queries; beyond, flash_attention or, one KV head at head_dim 256, mqa_attention where the device
+// and shape allow them, GEMMs otherwise. Rows, Gemm, Flash and Paged force one (tests); Flash takes GEMMs where it
+// does not fit, Paged what Auto takes.
+enum class AttentionPath : uint8_t { Auto, Rows, Gemm, Flash, Paged };
 inline constexpr int64_t kAttentionRowsMax = 8;
 inline constexpr int64_t kKvChunkKeys = 65536;
 
 struct AttentionPlan {
     AttentionPath path = AttentionPath::Auto;
     bool xmx = false;  // xmx_device(): the matrix-engine kernels run
+    // paged_attention runs (Auto, Paged): the matrix engines, and a session at f16 precision (its q in f16 is the
+    // precision of the cache it reads)
+    bool paged = false;
     int64_t compute_units = 0;
     int64_t local_bytes = 0;  // of local memory an Xe core (mqa_attention_split)
     // GEMM path: bytes of scores and probabilities that stay in the device's cache between the GEMMs and the softmax
@@ -77,12 +83,18 @@ struct AttentionScratch {
 AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, const AttentionPlan& plan,
                                                    const quant::KvFormats& formats, bool half_ct);
 
-// Attention of `count` segments of a step over several sequences in one launch of the per-row kernel (decode): `segs`
-// in device memory, `s` the shape of a segment of the most rows and keys any has, `rows` the step's tokens. A float
-// cache of KV, or with KV = void a quantized one of `formats`. attention_segments_fit: the shape takes that path.
-bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan);
+// Attention of `count` segments of a step over several sequences in one launch of the per-row kernel or of the paged
+// one (decode): `segs` in device memory, `s` the shape of a segment of the most rows and keys any has, `rows` the
+// step's tokens. A float cache of KV, or with KV = void a quantized one of `formats`. attention_segments_fit: the
+// shape takes one of them over a cache of `kv_dtype` (F16, F32, or U8: codes in `formats`).
+bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
+                            const quant::KvFormats& formats);
+// attention() and attention_quantized() run the shape on paged_attention over a cache of `kv_dtype` (as above).
+bool attention_paged_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
+                          const quant::KvFormats& formats);
 template <typename KV>
 void attention_segments(sycl::queue& q, Scratch& scratch, const float* qp, const AttentionSegment* segs, int64_t count,
-                        int64_t rows, float* out, const AttentionShape& s, const quant::KvFormats& formats = {});
+                        int64_t rows, float* out, const AttentionShape& s, const AttentionPlan& plan,
+                        const quant::KvFormats& formats = {});
 
 }  // namespace xs::sycl_be
