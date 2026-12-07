@@ -5,9 +5,9 @@
 // surface whose height stops at the block's last row (no page table, ring, window, sinks, page selection, trained
 // plans, int8-v4 values or int8 q.k); f16 DPAS in place of bf16, q (f32 or f16) and P (their "fast" numerics: P in one
 // part) in f16, int8 values times their scales staged in f16 (theirs folds the V scale into P, which f16 cannot hold
-// for small values); the softmax scale an argument; 4, 6 or 8 query heads a KV head (64, 40 or 32 rows a work-group); the
-// row blocks dispatched the longest first; the tail split planned from the device's Xe cores with its partial rows in
-// the caller's scratch; f32 output without the gate; functor kernels.
+// for small values); the softmax scale an argument; 4, 6 or 8 query heads a KV head (64, 40 or 32 rows a
+// work-group); the row blocks dispatched the longest first; the tail split planned from the device's Xe cores with its
+// partial rows in the caller's scratch; f32 output without the gate; functor kernels.
 //
 // Causal attention of a chunk of queries over a sequence's cache at head_dim 256 (flash256_attention,
 // sycl_attention.h). One work-group of NI = (QB / 8) x G threads per (block of QB rows, KV head); thread i owns the
