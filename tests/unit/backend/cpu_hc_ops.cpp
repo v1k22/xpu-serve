@@ -27,4 +27,10 @@ TEST_SUITE("cpu-ref hyper-connection ops") {
         xs::test::hc::gated_streams(cpu_env(), 1);
         xs::test::hc::gated_streams(cpu_env(), 6);
     }
+    TEST_CASE("gated residual: a branch and a read alone over q4, q8 and Q4_0 weights") {
+        using xs::test::hc::BranchFormat;
+        xs::test::hc::gated_branch(cpu_env(), 256, 128, BranchFormat::Q4, 64, {1, 9});
+        xs::test::hc::gated_branch(cpu_env(), 128, 384, BranchFormat::Q8, 32, {3});
+        xs::test::hc::gated_branch(cpu_env(), 128, 384, BranchFormat::Q4_0, 32, {2});
+    }
 }

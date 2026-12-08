@@ -1,12 +1,17 @@
 #pragma once
 
 // The residual family of the SYCL backend's kernels: the norms (RMSNorm by rows or along a strided axis, LayerNorm,
-// L2 clipping) and the hyper-connections that keep several residual streams (MhcRoute, StreamMix, GatedStreamRead,
-// GatedStreamWrite).
+// L2 clipping), the hyper-connections that keep several residual streams (MhcRoute, StreamMix, GatedStreamRead,
+// GatedStreamWrite), and Qwen4's gated residual run as a few fused kernels a branch (sycl_gated_residual.cpp).
 
+#include <cstddef>
 #include <cstdint>
 
 #include <sycl/sycl.hpp>
+
+#include "backend/sycl/core/sycl_core.h"
+#include "backend/sycl/core/sycl_scratch.h"
+#include "backend/sycl/gemm/sycl_gemm.h"
 
 namespace xs::sycl_be {
 
@@ -42,5 +47,43 @@ void gated_stream_read(sycl::queue& q, const float* u, const float* x, float* ou
 // GatedStreamWrite (graph.h): out [lead, s, d] = r + gain * sigmoid(scale * v [lead, s]) * y [lead, d].
 void gated_stream_write(sycl::queue& q, const float* r, const float* v, const float* y, float* out, int64_t lead,
                         int64_t s, int64_t d, float scale, float gain);
+
+// Qwen4's gated residual fused (sycl_gated_residual.cpp; the SYCL session's plan_gated_residual finds its ops).
+//
+// GatedStreamWrite and the RmsNorm of its output in one pass: r_out [rows, s, d] = r + gain sigmoid(scale v) y, and
+// normed = r_out / rms(r_out) * w (w holds w_rows rows of d: stream j reads row j % w_rows), the arithmetic of
+// gated_stream_write and rms_norm. fits: d a multiple of 8 up to 8192, the pointers 16-byte aligned (normed 8).
+bool gated_write_norm_fits(int64_t d, const void* r, const void* y, const void* w, const void* r_out,
+                           const void* normed);
+template <typename Y>
+void gated_write_norm(sycl::queue& q, const float* r, const float* v, const float* y, const float* w, float* r_out,
+                      Y* normed, int64_t rows, int64_t s, int64_t d, int64_t w_rows, float scale, float gain,
+                      float eps);
+
+// A gated residual's read without its gates in memory: out [m, d] = scale * sum_s sigmoid(u_s) normed_s over
+// normed [m, kGatedStreams, d], u = silu(a down) @ dequant(up)^T [m, kGatedStreams * d], down [m, rank] f32 and up a
+// pack's q8 / q4 weight. On the matrix engines (needs xmx_device), the weight and silu's output in f16; up to
+// kGemvMaxRows rows one launch (normed in f32), past them silu's output in f16 in scratch first
+// (gated_up_mix_scratch bytes) and normed in f32 or f16.
+// fits (the weight a pack's q8 / q4 without AWQ input scales, or a GGUF format read as one): four streams, d a
+// multiple of 16, rank of 128 to 512 in steps of 128, a group of 32, 64 or 128.
+inline constexpr int64_t kGatedStreams = 4;
+bool gated_up_mix_fits(int64_t group, int64_t streams, int64_t d, int64_t rank);
+size_t gated_up_mix_scratch(int64_t m, int64_t rank);
+template <typename N>
+void gated_up_mix(sycl::queue& q, Scratch& scratch, const float* down, float a, const QuantWeight& up, const N* normed,
+                  float* out, int64_t m, int64_t d, int64_t rank, float scale);
+
+// The quantized matmuls of one x past kGemvMaxRows rows with a narrow output and a long K (a gated residual's down
+// and inject: N 256 and 4 over K 8192): y_p [m, N_p] = x @ dequant(w_p)^T, x f32 or f16 read once, on the matrix
+// engines (needs xmx_device), K split between work-groups whose partial sums add up in a fixed order in a second
+// launch (gated_down_scratch bytes). fits: up to kQuantGemvParts parts that match (quant_gemv_parts_match) with
+// groups of 32, 64 or 128, no AWQ input scales, at most kGatedDownMaxN outputs in all, K a multiple of 128.
+inline constexpr int64_t kGatedDownMaxN = 512;
+bool gated_down_fits(const QuantGemvPart* parts, int count, int64_t k);
+size_t gated_down_scratch(const QuantGemvPart* parts, int count, int64_t m, int64_t k, int64_t compute_units);
+template <typename X>
+void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPart* parts, int count, int64_t m,
+                int64_t k, int64_t compute_units);
 
 }  // namespace xs::sycl_be

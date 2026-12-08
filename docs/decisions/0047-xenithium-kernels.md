@@ -1,7 +1,7 @@
 # 0047: Kernels adopted from Xenithium
 
-Status: **accepted** for decode and prefill attention at head_dim 256; the other families to follow, each with its
-own measurement · 2026-12-07
+Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-07) and Qwen4's gated residual
+(2026-12-08); the other families to follow, each with its own measurement
 
 ## Context
 
@@ -117,6 +117,63 @@ instance as theirs is not available ahead of time; at 256 registers ours is as f
 device link prints one more toolchain message than before (VC linking its math builtins into the module; the build's
 own compile stays warning-free).
 
+### Qwen4's gated residual: adopted
+
+Qwen4-35B-A3B keeps 4 residual streams of 2048 and reads and writes them around each of its 80 branches a token (an
+attention and an MLP a layer): the previous branch's output added into each stream by its gate, the streams' RMS norms,
+the down (rank 256) and inject (4) matmuls of the normed streams, silu(down / 4), the up matmul [8192 x 256] and the
+streams' mean weighted by sigmoid gates (graph.h GatedStreamWrite, RmsNorm, MatMul, Scale, Silu, GatedStreamRead;
+models/qwen3_5/qwen4_layers.cpp). Each graph op was a launch (6 a branch, 8 from 2 rows on the matrix-engine GEMV),
+the streams f32, the gates [T, 8192] written by the up matmul and read back. On the B60 that branch took 1.69 to 1.97
+times Xenithium's mixer at 1 to 8 rows (their `hc_mixer`, path `three`) and 2.6 to 4.2 times at 512 to 2,048 rows
+(`hc_mixer_rows`): about 1 ms of a Qwen4 token and 0.14 s of a 2,048-token chunk.
+
+`src/backend/sycl/residual/sycl_gated_residual.cpp` takes their structure (`hc_fused.cpp`, `hc.cpp`), three kernels a
+branch where theirs has three:
+
+- `gated_write_norm` (their `hc_combine_norm_fast`): the write and the four streams' norms in one pass, a work-group
+  per stream of a row;
+- `gated_up_mix` (their `hc_up_mix` at 1 to 8 rows, `hc_up_mix_rows` past them): silu(down / 4) as the up GEMM's A
+  operand, the up GEMM on the matrix engines with each lane dequantizing its own output feature's codes, and the gated
+  mean of the streams in its epilogue, so the gates never reach memory. At 1 to 8 rows a work-group per 16 columns of
+  the hidden width, a sub-group per stream and half of K, silu formed in the prologue from the down GEMM's f32 output;
+  past 8 rows silu's output goes to f16 by a small launch first and a work-group takes 64 rows (a sub-group per
+  stream and 32 rows), as theirs;
+- `gated_down` past 8 rows (their `hc_mixer_rows`' down GEMM split over K and `hc_sum_silu`'s in-order sum): the down
+  and inject matmuls in one launch, a work-group per 64 rows and part of K, the rows of the normed streams staged once
+  in local memory as f16 for all 17 tiles of outputs, the parts of K added in order by a second launch. Up to 8 rows
+  the down and inject stay on our GEMV (one launch of both, as fast as theirs).
+
+**How it runs: a planning pass, not new graph ops.** `plan_gated_residual` (sycl_backend.cpp, beside plan_geglu and
+plan_packed) finds the ops in a program: RmsNorm(GatedStreamWrite(...), w) with a constant weight a stream runs at the
+write (the norm's memory live from there); GatedStreamRead(Reshape(MatMul(Silu(Scale(d)), up)), normed), its
+intermediates read by nothing else, runs at the read with the three ops before it skipped; d's MatMul and its sibling
+(inject) run as one gated_down launch past 8 rows. The graph stays as Qwen4's model code builds it: `convert` and
+GPTQ's calibration find the up and down weights as matmul weights, cpu-ref (the oracle) runs every op as before, and
+no other model has these patterns. New graph ops would have had to carry the matmuls' weights inside them, which
+`convert`'s formats and GPTQ's taps do not see.
+
+**The normed streams in f16 past 8 rows** (`plan_half_normed`): when the fused kernels alone read them (the down
+launch and the read), the norm writes them in f16 at a step of more than 8 rows, as the GEMMs would round them for
+their matrix engines anyway; the decode GEMVs keep reading f32. Half the bytes of three passes over [T, 8192]: 2,048
+rows 1,423 to 1,265 us a branch on the B60.
+
+What it serves: f16 sessions on a device with the matrix engines, the up weight a pack's q4 (affine or symmetric) or
+q8 with groups of 32, 64 or 128 and no AWQ input scales, or a GGUF format the session reads as one (Q4_0, Q4_1,
+Q8_0), rank a multiple of 128 up to 512, 4 streams; the down and inject the same past 8 rows. The write and the norm
+run as one kernel at f32 precision too (f32 arithmetic, the two kernels' bits but for the sum's order). Anything else
+runs the graph's ops as before.
+
+Changes from theirs: f32 residual streams and outputs (theirs bf16), the normed streams f32 at decode and f16 past it;
+our pack's q4 / q8 weights in their stored layout, each lane dequantizing its row's codes (scale and bias per group)
+into its f16 DPAS operand, in place of their int8 dense packing; f16 DPAS in place of bf16; SIMT kernels on IGC's
+builtins in place of ESIMD; the combine and norm in our rms_norm's structure, a work-item's eight values as two runs
+of four so a sub-group's stores are contiguous (runs of eight streamed the B60's f32 writes at two thirds of the
+rate); one K split for the decode up GEMM (theirs 1, 2 or 4); the sigmoid and silu by the hardware's exponential and
+reciprocal; the down GEMM's x staged in local memory per work-group (each sub-group loading its own tiles, 17 of them
+read x 17 times through the caches and took longer) and 64 rows a work-group (32 took 1.25 times as long); no silu
+in the down's sum (the up kernel forms it); no cards, owner sums, row parts or W8A8.
+
 ## Measured
 
 Kernel, one Arc Pro B60, device time of the attention launches and the gate's elementwise program (theirs: their
@@ -230,13 +287,53 @@ Qwen4's q4 pack matches as before with an f16 cache, and with an int8 one one pr
 against the fp32 release (0.824 to 0.771, the same greedy tokens) while the KL over wiki stayed (0.09974 to 0.09946 at
 512, 0.08056 to 0.08063 at 4,096).
 
+
+Qwen4's gated residual, one branch on one Arc Pro B60 (4 streams of 2048, rank 256, the q4 pack's g32 weights; bench
+outside the repo: our `sycl_be` calls as the session makes them, before and after; theirs from the comparison, their
+int8 weights, path `three` / `hc_mixer_rows`), us. Decode: the device span of the branch behind a backlog, median of
+40; prefill: back to back.
+
+| rows | before | after | theirs | q8 before / after |
+|---|---|---|---|---|
+| 1 | 28.9 | 13.9 | 17.5 | 30.7 / 15.0 |
+| 2 | 33.4 | 16.0 | | 33.2 / 16.6 |
+| 3 | 37.6 | 21.2 | 18.2 | 41.5 / 22.2 |
+| 8 | 41.7 | 29.7 | 23.1 | 44.5 / 28.7 |
+| 16 | 118 | 60 | | 109 / 65 |
+| 64 | 118 | 62 | | 121 / 73 |
+| 512 | 726 | 380 | 167 | 731 / 416 |
+| 2,048 | 2,809 | 1,265 | 1,082 | 2,813 / 1,353 |
+
+By kernel at 1 row: write + norm 2.2 us (the write and the norm 2.8 + 2.2 before), down + inject 6.9 (unchanged),
+silu + up + read 8.7 (2.0 + 11.3 + 5.3). At 2,048 rows: write + norm 472 us (561 + 511), down + inject 402 (991:
+dequantize and oneMKL each), silu + up + read 400 (17 + 288 + 425). Ours is faster than theirs at 1 row and within
+1.3 times at 3 to 8 rows, where the down and inject stay on our GEMV (11 to 13.5 us at 3 to 8 rows against their 7.9 to
+9.1: section 1's `xmx_prep`). Past 8 rows theirs stays ahead at 512 rows (2.3 times) and 1.2 times at 2,048: the f32
+streams are twice the bytes of theirs, and each lane dequantizing its codes costs more than their int8 widening.
+Every branch gives the same bits run to run. Against the before path the read's output differs by 0.9 to 1.2e-4 at 1
+to 8 rows (max |diff| / max |value|; silu's output and the up weight in f16), 3.4 to 4.1e-4 past them (the normed
+streams too), the inject logits by 4 to 5e-4.
+
+Numerics of the model: KL of the Qwen4 q4 pack from the fp32 base over wiki at 512 (`/xs/q4/base/wiki512.base`)
+0.09893 +- 0.00477 before, 0.09788 +- 0.00467 after; the same top token 86.76 % before, 86.52 % after. Greedy text
+over four chat prompts (128 tokens) departs at near-tied words ("Filter to only" / "Filter out non-", "speed = 80" /
+"speed 80") after 70 to 420 characters, the replies alike in content. The tiny Qwen4 against transformers: at f32
+as before (passes); at f16 the same case fails as on main (chat_short's greedy 4 of 8 tokens).
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
   link. A new ESIMD kernel gets 256 registers whether it wants them or not.
 - A Qwen4 step below the sparse budget (decode or prefill) does not make its group keys; the first step past the budget
   makes them all (up to 512 groups), once.
-- Next from the same comparison (each when measured): the drafter's 8-row attention on the flash kernel, Qwen4's gated
-  residual fused, the shared expert as a routed expert, the two-stage lm_head, the vision tower's attention at
-  head_dim 72; for these kernels, the gate in the merge or the finish, their int8 q.k on the codes, head dims 128 and
-  512, windows.
+- A Qwen4 branch is three launches (four past 8 rows) where it was six to eight; the SYCL session's plan finds them, so
+  a change to how qwen4_layers.cpp builds the gated residual can silently leave the fused path (the device test
+  `gated residual` builds it the same way, and the profile names the fused kinds: `GatedWrite+RmsNorm`,
+  `GatedRead+Up`, `GatedDown`).
+- A plan's value can be f16 at one step size and f32 at another (`Plan::half_normed`): only for the normed streams,
+  which the fused kernels alone read.
+- Next from the same comparison (each when measured): the drafter's 8-row attention on the flash kernel, the shared
+  expert as a routed expert, the two-stage lm_head, the vision tower's attention at head_dim 72; for the gated
+  residual, the down and inject at 3 to 8 rows on a kernel without `xmx_prep`, and the many-row kernels' dequantizing
+  (their int8 widening is cheaper); for the attention kernels, the gate in the merge or the finish, their int8 q.k on
+  the codes, head dims 128 and 512, windows.

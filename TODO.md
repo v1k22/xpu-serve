@@ -457,6 +457,13 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       language model's checkpoint is converted by itself
 - [x] Qwen4's gated residual fused: GatedStreamRead, GatedStreamWrite, RmsNorm with a weight a stream (a 1,024-token
       prompt step 758 to 622 ms on the B60, decode at 16k 46 to 52 tok/s, KL from fp32 unchanged)
+- [x] Qwen4's gated residual as Xenithium's mixer (2026-12-08, adapted, docs/decisions/0047): the write with the
+      streams' norm, the read with silu and the up matmul over a pack's q4 / q8 (the gates never in memory), the down
+      and inject matmuls past 8 rows split over K, the normed streams in f16 past 8 rows; found by the SYCL session's
+      plan (`plan_gated_residual`), the graph unchanged. B60, a branch: 1 row 28.9 to 13.9 us, 3 rows 37.6 to 21.2,
+      2,048 rows 2.81 to 1.27 ms
+- [ ] Qwen4's gated residual beyond: the down and inject at 3 to 8 rows without `xmx_prep` (11 to 13.5 us against
+      Xenithium's 8 to 9), the many-row kernels' dequantizing (512 rows 2.3 times theirs), the f32 streams' passes
 - [x] Qwen4 decode past 2,051 tokens: a SYCL plan per step length, not per cache length, with SparseAttention (a
       new plan was built at every decode step): 56 to 66 tok/s at 16k, 58 at 64k
 - [x] Qwen4 decode at long contexts: each group's indexer key kept in the indexer's slot from step to step, made

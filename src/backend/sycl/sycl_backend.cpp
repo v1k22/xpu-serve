@@ -197,6 +197,8 @@ struct Plan {
     std::vector<std::vector<Loc>> locs;
     std::vector<uint8_t> alias;     // the node only names memory another value owns: nothing to run
     std::vector<uint8_t> in_place;  // a fused residual GEMM (mm_add_) writing into its residual's memory
+    // a gated residual's normed streams and their flat view, kept in f16 at this step (SyclProgram::half_normed_)
+    std::vector<uint8_t> half_normed;
     size_t arena_bytes = 0;
     DeviceBuffer ew_programs;  // the elementwise programs (sycl_be::EwProgram) at this plan's shapes, by group
 };
@@ -596,7 +598,7 @@ public:
         }
         infer_dtypes();
         check_ops();
-        plan_fusions();
+        plan_fusions(weights);
         plan_conv_xmx();
         plan_half_values();
         finish_packed();
@@ -1087,7 +1089,20 @@ public:
                 most = std::max(most, a.scratch);
                 kv_most = std::max(kv_most, a.kv_scratch);
             } else if (n.kind == OpKind::MatMul) {
-                most = std::max(most, matmul(n.inputs[0], n.inputs[1]));
+                const size_t lead = mm_leader_[i] >= 0 ? static_cast<size_t>(mm_leader_[i]) : i;
+                sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
+                if (const int count = gated_down_parts(lead, p, gated, false); count > 0) {  // a gated residual's down
+                    if (lead == i) {
+                        const int64_t k = shape(n.inputs[1])[1], m = numel(shape(n.inputs[0])) / k;
+                        most = std::max(most, sycl_be::gated_down_scratch(gated, count, m, k, quant_.compute_units));
+                    }
+                } else {
+                    most = std::max(most, matmul(n.inputs[0], n.inputs[1]));
+                }
+            } else if (n.kind == OpKind::GatedStreamRead && up_mix_[i] >= 0) {  // silu's output in f16
+                const int64_t rank = graph_.type(gated_reads_[static_cast<size_t>(up_mix_[i])].up).shape[1];
+                const int64_t rows = numel(p.shapes[i][0]) / p.shapes[i][0].back();
+                most = std::max(most, sycl_be::gated_up_mix_scratch(rows, rank));
             } else if (n.kind == OpKind::Add && mm_add_[i] >= 0) {  // a residual GEMM: x and w are its reads 1 and 2
                 most = std::max(most, matmul(reads_[i][1], reads_[i][2]));
             } else if (n.kind == OpKind::Attention && !std::get<graph::AttentionAttrs>(n.attrs).after_cache &&
@@ -1801,7 +1816,7 @@ private:
 
     // Mul(act(x), b) with act in {Silu, GeluTanh, Sigmoid} read only by that Mul and all shapes equal runs as one
     // act_mul; Silu(CausalConv) with the conv read only by the Silu runs inside the conv.
-    void plan_fusions() {
+    void plan_fusions(const WeightStore& weights) {
         const auto& nodes = graph_.nodes();
         std::vector<int> readers(nodes.size(), 0);
         for (const Node& n : nodes) {
@@ -1858,6 +1873,7 @@ private:
             }
         }
         plan_geglu(readers);
+        plan_gated_residual(readers, weights);
         // Add(RmsNorm(x, w), c) with c a row vector: one norm with a bias (adaptive norms' shift).
         for (size_t i = 0; i < nodes.size(); ++i) {
             const Node& n = nodes[i];
@@ -1985,6 +2001,154 @@ private:
         for (auto& parts : mm_parts_) {
             if (parts.size() == 1) parts.clear();
         }
+        for (size_t i = 0; i < nodes.size(); ++i) {  // a gated residual's down matmul leads its siblings' launch
+            if (gated_down_[i] != 0 && mm_leader_[i] >= 0) gated_down_[static_cast<size_t>(mm_leader_[i])] = 1;
+        }
+        plan_half_normed(readers);
+    }
+
+    // A gated residual's normed streams that only its fused kernels read (the down launch through their flat view,
+    // gated_down_, and the read, up_mix_) and that a norm writes: past the GEMV's rows they are written and read in
+    // f16 (build_plan's Plan::half_normed), the GEMMs' x rounded there as they would round it, half the bytes of
+    // three passes over [T, S * hidden]. A run of at most the GEMV's rows keeps them f32: the GEMVs read f32.
+    void plan_half_normed(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        for (size_t x = 0; x < nodes.size(); ++x) {
+            if (up_mix_[x] < 0) continue;
+            const Value normed = nodes[x].inputs[1];
+            const auto n = static_cast<size_t>(normed.node);
+            const auto d = static_cast<size_t>(gated_reads_[static_cast<size_t>(up_mix_[x])].down.node);
+            if (normed.index != 0 || nodes[n].kind != OpKind::RmsNorm || readers[n] != 2 ||
+                dtype_[n][0] != DType::F32 || gated_down_[d] == 0 || mm_leader_[d] >= 0 ||
+                nodes[d].inputs[0].index != 0)
+                continue;
+            const auto flat = static_cast<size_t>(nodes[d].inputs[0].node);  // the down's x: Reshape(normed)
+            if (nodes[flat].kind != OpKind::Reshape || nodes[flat].inputs[0] != normed) continue;
+            const std::vector<int32_t> one{static_cast<int32_t>(d)};
+            const std::vector<int32_t>& members = mm_parts_[d].empty() ? one : mm_parts_[d];
+            const bool all = static_cast<size_t>(readers[flat]) == members.size() &&
+                             std::all_of(members.begin(), members.end(), [&](int32_t m) {
+                                 return nodes[static_cast<size_t>(m)].inputs[0] == Value{static_cast<int32_t>(flat), 0};
+                             });
+            if (!all) continue;
+            half_normed_.push_back(
+                HalfNormed{static_cast<int32_t>(n), static_cast<int32_t>(flat), static_cast<int32_t>(d)});
+        }
+    }
+
+    // Qwen4's gated residual (models/qwen3_5/qwen4_layers.cpp; residual/sycl_gated_residual.cpp):
+    //   - RmsNorm(GatedStreamWrite(r, v, y), w) with w a constant row per stream or one row: one kernel at the write
+    //     writes the streams and the norm (gated_write_norm); the norm's memory is live from the write (norm_at_);
+    //   - GatedStreamRead(Reshape(MatMul(Silu(Scale(d)), up)), normed) at f16 on the matrix engines, `up` a pack's q4 /
+    //     q8 weight (or a GGUF format read as one) gated_up_mix takes: one kernel at the read from d, so silu's output
+    //     and the gates [T, S * hidden] are never in memory (up_mix_; reads_: d, up, normed);
+    //   - d's matmul and its siblings (the inject matmul) past the GEMV's rows: one split-K launch over x in f32
+    //     (gated_down_, settled per run: mm_parts_run).
+    // The graph's ops stay as they are for cpu-ref and every other backend, and these patterns are Qwen4's alone.
+    void plan_gated_residual(const std::vector<int>& readers, const WeightStore& weights) {
+        const auto& nodes = graph_.nodes();
+        write_norm_.assign(nodes.size(), -1);
+        norm_at_.assign(nodes.size(), -1);
+        up_mix_.assign(nodes.size(), -1);
+        gated_down_.assign(nodes.size(), 0);
+        const auto sole = [&](size_t n) { return readers[n] == 1 && fused_[n] == Fused::No; };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& n = nodes[i];
+            if (n.kind != OpKind::RmsNorm || fused_[i] != Fused::No || n.inputs.size() != 2 || n.inputs[0].index != 0 ||
+                std::get<graph::NormAttrs>(n.attrs).axis >= 0)
+                continue;
+            const auto wr = static_cast<size_t>(n.inputs[0].node);
+            if (nodes[wr].kind != OpKind::GatedStreamWrite || fused_[wr] != Fused::No || write_norm_[wr] >= 0) continue;
+            const Dims& out = nodes[wr].outputs[0].shape;
+            const Dims& ws = graph_.type(n.inputs[1]).shape;
+            const int64_t d = out.back(), s = out[out.size() - 2];
+            const int64_t w_rows = numel(ws) / d;
+            const OpKind wk = graph_.node(n.inputs[1]).kind;  // a leaf: there when the write runs, wherever it sits
+            if (d % 8 != 0 || d > 8192 || dt(n.inputs[1]) != DType::F32 || ws.back() != d ||
+                (w_rows != 1 && w_rows != s) || (wk != OpKind::Constant && wk != OpKind::Weight))
+                continue;
+            write_norm_[wr] = static_cast<int32_t>(i);
+            norm_at_[i] = static_cast<int32_t>(wr);
+            reads_[i].clear();
+        }
+        if (precision_ != DType::F16 || !attention_.xmx) return;
+        // the group of a weight gated_up_mix reads, or 0: a pack's q4 / q8 without AWQ input scales, or a GGUF format
+        // the session holds as one (sycl_be::block_as_pack: a group of 32)
+        const auto pack_group = [&](const Value& w) -> int64_t {
+            const Node& wn = graph_.node(w);
+            if (wn.kind != OpKind::Weight) return 0;
+            const TensorView& v = weights.get(std::get<graph::WeightAttrs>(wn.attrs).name);
+            if (is_quantized(v.dtype)) return v.quant.input_scales == nullptr ? v.quant.group : 0;
+            return v.dtype == DType::Block && !quant_.block_float && sycl_be::block_as_pack(v.block) ? 32 : 0;
+        };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& x = nodes[i];
+            if (x.kind != OpKind::GatedStreamRead || fused_[i] != Fused::No) continue;
+            const Value normed = x.inputs[1];
+            const auto r3 = static_cast<size_t>(x.inputs[0].node);
+            if (x.inputs[0].index != 0 || nodes[r3].kind != OpKind::Reshape || !sole(r3)) continue;
+            const auto um = static_cast<size_t>(nodes[r3].inputs[0].node);
+            if (nodes[r3].inputs[0].index != 0 || nodes[um].kind != OpKind::MatMul || !sole(um)) continue;
+            const auto sl = static_cast<size_t>(nodes[um].inputs[0].node);
+            if (nodes[um].inputs[0].index != 0 || nodes[sl].kind != OpKind::Silu || !sole(sl)) continue;
+            Value down = nodes[sl].inputs[0];
+            float a = 1.0f;
+            int64_t scale_node = -1;
+            if (const auto c = static_cast<size_t>(down.node);
+                down.index == 0 && nodes[c].kind == OpKind::Scale && sole(c)) {
+                a = std::get<graph::ScaleAttrs>(nodes[c].attrs).factor;
+                down = nodes[c].inputs[0];
+                scale_node = static_cast<int64_t>(c);
+            }
+            const Value up = nodes[um].inputs[1];
+            const Dims& ns = graph_.type(normed).shape;
+            const Dims& ds = graph_.type(down).shape;
+            const Dims& ws = graph_.type(up).shape;
+            if (ns.size() < 2 || ds.empty() || ws.size() != 2) continue;
+            const int64_t d = ns.back(), streams = ns[ns.size() - 2];
+            const bool rows = Dims(ns.begin(), ns.end() - 2) == Dims(ds.begin(), ds.end() - 1);
+            if (!rows || ws[0] != streams * d || ds.back() != ws[1] || dt(down) != DType::F32 ||
+                dt(normed) != DType::F32 || !sycl_be::gated_up_mix_fits(pack_group(up), streams, d, ws[1]))
+                continue;
+            for (const int64_t f : {static_cast<int64_t>(r3), static_cast<int64_t>(um), static_cast<int64_t>(sl),
+                                    scale_node}) {
+                if (f < 0) continue;
+                fused_[static_cast<size_t>(f)] = Fused::Skip;
+                reads_[static_cast<size_t>(f)].clear();
+            }
+            up_mix_[i] = static_cast<int32_t>(gated_reads_.size());
+            gated_reads_.push_back(GatedRead{down, a, up});
+            reads_[i] = {down, up, normed};
+            const auto dm = static_cast<size_t>(down.node);
+            if (down.index == 0 && nodes[dm].kind == OpKind::MatMul && device_quantized(dt(nodes[dm].inputs[1]))) {
+                gated_down_[dm] = 1;
+            }
+        }
+    }
+
+    // The parts of a gated residual's down launch led by MatMul `lead` (gated_down_): itself and its siblings
+    // (mm_parts_), their weights and (with `pointers`, a run's) outputs; 0 where gated_down does not take the plan's
+    // step (x of at most the GEMV's rows or not in f32 in the graph, an output not in f32, weights it does not read).
+    // The same answer for a plan whatever the run (build_plan's Plan::half_normed rests on it): x is a value of the
+    // arena, whose blocks align as gated_down needs.
+    int gated_down_parts(size_t lead, const Plan& p, sycl_be::QuantGemvPart (&parts)[sycl_be::kQuantGemvParts],
+                         bool pointers = true) const {
+        if (gated_down_[lead] == 0 || mm_leader_[lead] >= 0) return 0;
+        const Node& n = graph_.nodes()[lead];
+        const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
+        const int64_t k = graph_.type(n.inputs[1]).shape[1];
+        if (numel(x) / k <= sycl_be::kGemvMaxRows || dt(n.inputs[0]) != DType::F32) return 0;
+        const std::vector<int32_t> one{static_cast<int32_t>(lead)};
+        const std::vector<int32_t>& members = mm_parts_[lead].empty() ? one : mm_parts_[lead];
+        const auto count = static_cast<int>(members.size());
+        for (int j = 0; j < count; ++j) {
+            const auto mj = static_cast<size_t>(members[static_cast<size_t>(j)]);
+            if (dt(Value{static_cast<int32_t>(mj), 0}) != DType::F32) return 0;
+            const Value wj = graph_.nodes()[mj].inputs[1];
+            float* y = pointers ? reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(mj), 0})) : nullptr;
+            parts[j] = {leaf_quant_[static_cast<size_t>(wj.node)], y, graph_.type(wj).shape[0]};
+        }
+        return sycl_be::gated_down_fits(parts, count, k) ? count : 0;
     }
 
     // Matmuls on f16 weights over a static number of rows that sycl_be::packed_gemm takes without splitting K (it
@@ -2476,6 +2640,8 @@ private:
         if (mm_parts_[lead].empty()) return false;
         const Node& n = graph_.nodes()[lead];
         const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
+        sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
+        if (gated_down_parts(lead, p, gated) > 0) return true;  // one gated_down launch
         if (numel(x) / graph_.type(n.inputs[1]).shape[1] > sycl_be::kGemvMaxRows) return mm_parts_few(lead, p);
         return dt(n.inputs[0]) == DType::F32 && std::all_of(mm_parts_[lead].begin(), mm_parts_[lead].end(), [&](int32_t m) {
             return dt(Value{m, 0}) == DType::F32;
@@ -3131,6 +3297,7 @@ private:
     // Whether the step launches node i: not a name for other memory, and wanted by the outputs asked for.
     bool launches(size_t i, const Plan& p, const std::vector<char>* live) const {
         if (p.alias[i] != 0 || graph_.nodes()[i].kind == OpKind::Input) return false;
+        if (norm_at_[i] >= 0) return false;  // written with the gated write it reads (plan_gated_residual)
         return live == nullptr || (*live)[i] != 0;
     }
 
@@ -3190,6 +3357,7 @@ private:
                 const int32_t pk_lead = pk_of_[i] >= 0 ? pk_groups_[static_cast<size_t>(pk_of_[i])].lead : -1;
                 block_def.push_back(n.kind == OpKind::Input ? 0
                                     : mm_leader_[i] >= 0 ? static_cast<size_t>(mm_leader_[i])
+                                    : norm_at_[i] >= 0   ? static_cast<size_t>(norm_at_[i])
                                     : pk_lead >= 0       ? static_cast<size_t>(pk_lead)
                                                          : i);
                 block_last.push_back(i);
@@ -3281,6 +3449,13 @@ private:
             if (b >= 0) block_last[static_cast<size_t>(b)] = count;
         }
         if (keep_values) std::fill(block_last.begin(), block_last.end(), count);
+        p.half_normed.assign(count, 0);  // plan_half_normed: where the down launch takes this step's rows
+        for (const HalfNormed& h : half_normed_) {
+            sycl_be::QuantGemvPart parts[sycl_be::kQuantGemvParts];
+            if (gated_down_parts(static_cast<size_t>(h.down), p, parts, false) == 0) continue;
+            p.half_normed[static_cast<size_t>(h.norm)] = 1;
+            p.half_normed[static_cast<size_t>(h.flat)] = 1;
+        }
 
         // First fit over the blocks live at each node; a block is free again after its last reader.
         std::vector<std::vector<size_t>> starts_at(count), ends_at(count + 1);
@@ -3428,6 +3603,16 @@ private:
                 const int64_t k = in_shape(1)[1];
                 const int64_t m = numel(in_shape(0)) / k;
                 if (mm_leader_[i] >= 0 && mm_parts_run(static_cast<size_t>(mm_leader_[i]), p)) return;  // ran there
+                sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
+                if (const int count = gated_down_parts(i, p, gated); count > 0) {  // a gated residual's down and inject
+                    if (p.half_normed[static_cast<size_t>(n.inputs[0].node)] != 0) {  // plan_half_normed
+                        sycl_be::gated_down(q_, *this, reinterpret_cast<const half*>(in_ptr(0)), gated, count, m, k,
+                                            quant_.compute_units);
+                        return;
+                    }
+                    sycl_be::gated_down(q_, *this, in_f32(0), gated, count, m, k, quant_.compute_units);
+                    return;
+                }
                 if (mm_parts_run(i, p) && m > sycl_be::kGemvMaxRows) {  // the siblings in one quant_gemm launch
                     const auto launch_parts = [&]<typename Y>() {
                         sycl_be::QuantPart<Y> parts[sycl_be::kQuantGemvParts];
@@ -3659,10 +3844,12 @@ private:
                 }
                 const int64_t width = out_shape.back();
                 const int64_t w_rows = w != nullptr ? numel(in_shape(1)) / width : 1;
-                with_out([&](auto* y) {
+                const auto norm = [&](auto* y) {
                     sycl_be::rms_norm(q_, in_f32(0), w, static_cast<const float*>(nullptr), y, out_n / width, width,
                                       a.eps, w_rows);
-                });
+                };
+                if (p.half_normed[i] != 0) return norm(reinterpret_cast<half*>(out_raw));  // plan_half_normed
+                with_out(norm);
                 return;
             }
             case OpKind::Slice: {  // the aliasing case returned earlier: a copy
@@ -3951,15 +4138,59 @@ private:
             case OpKind::GatedStreamRead: {
                 const Dims& xs = in_shape(1);
                 const int64_t s = xs[xs.size() - 2], d = xs.back();
-                sycl_be::gated_stream_read(q_, in_f32(0), in_f32(1), out, out_n / d, s, d,
-                                           std::get<graph::GatedStreamAttrs>(n.attrs).scale);
+                const float scale = std::get<graph::GatedStreamAttrs>(n.attrs).scale;
+                if (up_mix_[i] >= 0) {  // the up matmul in its launch (plan_gated_residual); reads_: d, up, normed
+                    const GatedRead& g = gated_reads_[static_cast<size_t>(up_mix_[i])];
+                    const sycl_be::QuantWeight& up = leaf_quant_[static_cast<size_t>(g.up.node)];
+                    const int64_t rank = graph_.type(g.up).shape[1];
+                    if (p.half_normed[static_cast<size_t>(reads_[i][2].node)] != 0) {  // plan_half_normed
+                        sycl_be::gated_up_mix(q_, *this, read_f32(0), g.a, up,
+                                              reinterpret_cast<const half*>(ptr(p, reads_[i][2])), out, out_n / d, d,
+                                              rank, scale);
+                        return;
+                    }
+                    sycl_be::gated_up_mix(q_, *this, read_f32(0), g.a, up, read_f32(2), out, out_n / d, d, rank, scale);
+                    return;
+                }
+                sycl_be::gated_stream_read(q_, in_f32(0), in_f32(1), out, out_n / d, s, d, scale);
                 return;
             }
             case OpKind::GatedStreamWrite: {
                 const auto& a = std::get<graph::GatedStreamAttrs>(n.attrs);
                 const int64_t s = out_shape[out_shape.size() - 2], d = out_shape.back();
-                sycl_be::gated_stream_write(q_, in_f32(0), in_f32(1), in_f32(2), out, out_n / (s * d), s, d, a.scale,
-                                            a.gain);
+                const int64_t rows = out_n / (s * d);
+                if (write_norm_[i] >= 0) {  // and the RmsNorm reading it (plan_gated_residual)
+                    const Node& norm = graph_.nodes()[static_cast<size_t>(write_norm_[i])];
+                    const Value normed{write_norm_[i], 0};
+                    const auto* w = reinterpret_cast<const float*>(ptr(p, norm.inputs[1]));  // a leaf
+                    const int64_t w_rows = numel(graph_.type(norm.inputs[1]).shape) / d;
+                    const float eps = std::get<graph::NormAttrs>(norm.attrs).eps;
+                    char* np = ptr(p, normed);
+                    const bool f16 = dt(normed) == DType::F16 || p.half_normed[static_cast<size_t>(normed.node)] != 0;
+                    if (sycl_be::gated_write_norm_fits(d, in_f32(0), in_f32(2), w, out, np)) {
+                        if (f16) {
+                            sycl_be::gated_write_norm(q_, in_f32(0), in_f32(1), in_f32(2), w, out,
+                                                      reinterpret_cast<half*>(np), rows, s, d, w_rows, a.scale, a.gain,
+                                                      eps);
+                        } else {
+                            sycl_be::gated_write_norm(q_, in_f32(0), in_f32(1), in_f32(2), w, out,
+                                                      reinterpret_cast<float*>(np), rows, s, d, w_rows, a.scale,
+                                                      a.gain, eps);
+                        }
+                        return;
+                    }
+                    sycl_be::gated_stream_write(q_, in_f32(0), in_f32(1), in_f32(2), out, rows, s, d, a.scale, a.gain);
+                    const auto norm_out = [&](auto* y) {
+                        sycl_be::rms_norm(q_, out, w, static_cast<const float*>(nullptr), y, rows * s, d, eps, w_rows);
+                    };
+                    if (f16) {
+                        norm_out(reinterpret_cast<half*>(np));
+                    } else {
+                        norm_out(reinterpret_cast<float*>(np));
+                    }
+                    return;
+                }
+                sycl_be::gated_stream_write(q_, in_f32(0), in_f32(1), in_f32(2), out, rows, s, d, a.scale, a.gain);
                 return;
             }
             case OpKind::TopK: {
@@ -4440,7 +4671,18 @@ private:
             const Dims& ws = p.shapes[static_cast<size_t>(w.node)][static_cast<size_t>(w.index)];
             key = str_cat("MatMul+Add ", ws[0], "x", ws[1], " ", dtype_name(dt(w)));
         } else if (n.kind == OpKind::MatMul) {
-            key += str_cat(" ", shape(1)[0], "x", shape(1)[1], " ", dtype_name(dt(n.inputs[1])));
+            sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
+            const int count = gated_down_parts(i, p, gated, false);
+            key = count > 0 ? "GatedDown" : key;  // plan_gated_residual: the parts in one split-K launch
+            key += str_cat(" ", shape(1)[0]);
+            for (int j = 1; j < count; ++j) key += str_cat("+", gated[j].n);
+            key += str_cat("x", shape(1)[1], " ", dtype_name(dt(n.inputs[1])));
+        } else if (n.kind == OpKind::GatedStreamRead && up_mix_[i] >= 0) {  // the up matmul in it (plan_gated_residual)
+            const Value up = gated_reads_[static_cast<size_t>(up_mix_[i])].up;
+            const Dims& ws = graph_.type(up).shape;
+            key = str_cat("GatedRead+Up ", ws[0], "x", ws[1], " ", dtype_name(dt(up)), " T=", p.shapes[i][0][0]);
+        } else if (n.kind == OpKind::GatedStreamWrite && write_norm_[i] >= 0) {  // and the norm (plan_gated_residual)
+            key = str_cat("GatedWrite+RmsNorm T=", p.shapes[i][0][0]);
         } else if (n.kind == OpKind::Attention) {  // a cache's length only where steps are few (a kind per step else)
             key += str_cat(" T=", shape(0)[0] == kT ? step.tokens : shape(0)[0]);
             if (shape(1)[0] != kL || step.tokens > kFewTokens) {
@@ -4611,6 +4853,21 @@ private:
     std::vector<int32_t> mm_add_;            // Add run as a GEMM adding into the residual (the MatMul folded in), or -1
     std::vector<std::vector<int32_t>> mm_parts_;  // MatMul whose siblings run in its GEMV: all of them, itself first
     std::vector<int32_t> mm_leader_;         // MatMul run in a sibling's GEMV (mm_parts_): that sibling, or -1
+    // Qwen4's gated residual (plan_gated_residual)
+    std::vector<int32_t> write_norm_;  // GatedStreamWrite that also writes this RmsNorm's output, or -1
+    std::vector<int32_t> norm_at_;     // RmsNorm written by that GatedStreamWrite (not launched itself), or -1
+    struct GatedRead {                 // a GatedStreamRead run with its up matmul: out from silu(a d) @ up^T
+        Value down;
+        float a = 1.0f;
+        Value up;
+    };
+    std::vector<GatedRead> gated_reads_;
+    std::vector<int32_t> up_mix_;      // GatedStreamRead run as gated_up_mix: its GatedRead, or -1
+    std::vector<uint8_t> gated_down_;  // MatMul leading a gated_down launch past the GEMV's rows (gated_down_parts)
+    struct HalfNormed {                // normed streams in f16 past the GEMV's rows (plan_half_normed)
+        int32_t norm, flat, down;
+    };
+    std::vector<HalfNormed> half_normed_;
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)
     std::vector<char*> leaf_ptr_;  // by node index, weights and constants
     std::vector<sycl_be::QuantWeight> leaf_quant_;  // by node index, quantized weights
