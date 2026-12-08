@@ -42,6 +42,8 @@ struct QuantMatmulPlan {  // what the device favours, set once per session
     int64_t few_rows = 0;       // quant_gemm, gemm_block_xmx up to this many rows, at most kQuantGemmMaxRows (0: no)
     int64_t tiled_rows = 0;     // quant_gemm_tiled up to this many rows (0: never)
     int64_t compute_units = 0;  // the matrix-engine kernels' split of K
+    int64_t xmx_wide_from = 0;  // gemv_quant_xmx up to 8 rows: 256 registers from this many weight elements (0: all)
+    XmxDevice xmx() const { return XmxDevice{compute_units, xmx_wide_from}; }
     bool block_float = false;   // GGUF block-format weights are decoded to floats as they are uploaded
     bool moe_block = false;     // a MoE block whose weights moe_block takes runs as its launches (plan_moe)
 };

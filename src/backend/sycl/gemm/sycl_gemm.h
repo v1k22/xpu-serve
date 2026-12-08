@@ -46,6 +46,12 @@ void gemv_quant_parts(sycl::queue& q, const float* x, const QuantGemvPart* parts
 // (with `add`, y += x @ dequant(w)^T) or f16, the parts one type. `scratch` (gemv_quant_xmx_scratch bytes, 64-byte
 // aligned) holds x in f16 and its group sums while the launch runs.
 inline constexpr int64_t kXmxMaxRows = 32;
+// What gemv_quant_xmx takes from the device (QuantMatmulPlan::xmx): its compute units (the split of K) and from how
+// many weight elements (N x K over a launch's parts) up to 8 rows run at 256 registers a thread (0: every weight).
+struct XmxDevice {
+    int64_t compute_units = 0;
+    int64_t wide_from = 0;
+};
 // q8 past this many rows stays on quant_gemm: its codes widen at no cost there, and with four chains a step the
 // matrix-engine GEMV measured 0.93 to 0.98 of its time on the B60 (6144 x 5120, 5120 x 17408, 2048 x 2048 at 24 and
 // 32 rows), against 1.0 to 1.25 times faster at 9 to 16.
@@ -55,7 +61,7 @@ bool gemv_quant_xmx_fits(const QuantPart<Y>* parts, int count, int64_t k);
 size_t gemv_quant_xmx_scratch(const QuantWeight& first, int count, int64_t m, int64_t k);
 template <typename X, typename Y>
 void gemv_quant_xmx(sycl::queue& q, const X* x, const QuantPart<Y>* parts, int count, int64_t m, int64_t k,
-                    int64_t compute_units, void* scratch, bool add = false);
+                    const XmxDevice& dev, void* scratch, bool add = false);
 // y [M, N] = act(x @ dequant(wg)^T) * (x @ dequant(wu)^T) in one launch, neither product written (a gated MLP's
 // gate and up: SwiGLU, GeGLU; act Silu, GeluTanh or Sigmoid): each work-group holds both weights' slices of K for
 // the same 16 features and writes the product in its epilogue. wg and wu as two parts of gemv_quant_xmx, N each;
@@ -63,7 +69,7 @@ void gemv_quant_xmx(sycl::queue& q, const X* x, const QuantPart<Y>* parts, int c
 bool gemv_quant_xmx_glu_fits(const QuantWeight& wg, const QuantWeight& wu, UnaryOp act, int64_t n, int64_t k);
 template <typename X, typename Y>
 void gemv_quant_xmx_glu(sycl::queue& q, const X* x, const QuantWeight& wg, const QuantWeight& wu, UnaryOp act, Y* y,
-                        int64_t m, int64_t n, int64_t k, int64_t compute_units, void* scratch);
+                        int64_t m, int64_t n, int64_t k, const XmxDevice& dev, void* scratch);
 // The same on the GEMV for up to kGemvMaxRows rows (x and y in f32; weights of one format and group, no AWQ input
 // scales): a sub-group per feature reads its gate and up rows as gemv_quant_parts would, so the product is the bits
 // of the parts launch followed by act_mul.

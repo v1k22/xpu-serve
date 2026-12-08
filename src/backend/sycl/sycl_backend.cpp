@@ -303,6 +303,9 @@ constexpr int64_t kLaterBytes = int64_t{64} << 20;
 constexpr int64_t kXmxGemvRows = 2;
 // The same for q8, whose GEMV keeps up with the matrix engines for a row more than q4's does.
 constexpr int64_t kXmxQ8Rows = 3;
+// Weight elements (N x K over a launch's parts) from which the matrix-engine GEMV runs at 256 registers up to 8 rows
+// on a discrete card (QuantMatmulPlan::xmx_wide_from); an integrated GPU runs every weight there.
+constexpr int64_t kXmxWideFrom = int64_t{32} << 20;
 // The same for the GGUF block formats (gemv_block_xmx), whose GEMV costs more with every row than the q4 one.
 constexpr int64_t kXmxBlockRows = 2;
 // A step of up to this many tokens (a decode step, a speculative verify, a drafter's block) is profiled kind by kind
@@ -310,15 +313,15 @@ constexpr int64_t kXmxBlockRows = 2;
 constexpr int64_t kFewTokens = 8;
 
 // How quantized matmuls run (the GEMV option: auto, vector = the GEMV only, xmx = its matrix-engine version from one
-// row, where it fits; xmx_rows: the most rows that version takes, kXmxMaxRows when negative; few_rows: the most rows
-// quant_gemm takes past those, tiled_rows: the most quant_gemm_tiled takes past them, each the device's own choice
-// when negative; moe: auto, block = sycl_be::moe_block wherever it fits, ops = the graph's ops). moe_block needs the
-// matrix engines and an f16 session; by default a discrete card takes it, an integrated GPU (Arc B390) keeps the
-// graph's ops: its caches serve an expert two rows share, and its expert GEMVs were measured faster than Xenithium's
-// at one row.
+// row, where it fits; xmx_rows: the most rows that version takes, xmx_wide: the weight elements from which it runs at
+// 256 registers up to 8 rows (0: every weight), few_rows: the most rows quant_gemm takes past those, tiled_rows: the
+// most quant_gemm_tiled takes past them, each the device's own choice when negative; moe: auto, block =
+// sycl_be::moe_block wherever it fits, ops = the graph's ops). moe_block needs the matrix engines and an f16 session;
+// by default a discrete card takes it, an integrated GPU (Arc B390) keeps the graph's ops: its caches serve an expert
+// two rows share, and its expert GEMVs were measured faster than Xenithium's at one row.
 sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::AttentionPlan& attention, DType precision,
-                                    const std::string& gemv, int64_t xmx_rows, int64_t few_rows, int64_t tiled_rows,
-                                    bool block_float, const std::string& moe) {
+                                    const std::string& gemv, int64_t xmx_rows, int64_t xmx_wide, int64_t few_rows,
+                                    int64_t tiled_rows, bool block_float, const std::string& moe) {
     sycl_be::QuantMatmulPlan p;
     p.f32 = precision == DType::F32;
     p.block_float = block_float;
@@ -328,10 +331,14 @@ sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::Attent
         p.xmx_gemv_rows = gemv == "xmx" ? 1 : kXmxGemvRows;
         p.xmx_q8_rows = gemv == "xmx" ? 1 : kXmxQ8Rows;
         p.xmx_block_rows = gemv == "xmx" ? 1 : kXmxBlockRows;
-        // past 8 rows on a discrete card (Arc Pro B60: 1.1 to 1.65 times quant_gemm's speed at 9 to 16 rows, 1.0 to 1.5
-        // at 17 to 32); an integrated GPU keeps quant_gemm there until measured (the Arc B390's quant_gemm kept up
-        // with Xenithium's GEMM at q4 symmetric)
-        p.xmx_max_rows = xmx_rows >= 0 ? xmx_rows : integrated_gpu(d) ? sycl_be::kGemvMaxRows : sycl_be::kXmxMaxRows;
+        // past 8 rows too (against quant_gemm: Arc Pro B60 1.03 to 1.9 times its speed at 9 to 16 rows, 1.0 to 1.6 at
+        // 17 to 32 where xmx_gemv takes them; Arc B390 1.0 to 1.4 and 1.0 to 1.8)
+        p.xmx_max_rows = xmx_rows >= 0 ? xmx_rows : sycl_be::kXmxMaxRows;
+        // up to 8 rows large weights at 256 registers on a discrete card (Arc Pro B60, q4 g32: 17408 x 5120, 5120 x
+        // 17408, the 248,320 x 2048 lm_head, 9216 x 5120 and a Qwen3.5-4B gate | up 0.94 to 0.99 of the 128-register
+        // kernel's time; 6144 x 5120 and smaller 1.05 to 1.3), every weight on an integrated GPU (Arc B390: as fast or
+        // faster at every shape)
+        p.xmx_wide_from = xmx_wide >= 0 ? xmx_wide : integrated_gpu(d) ? 0 : kXmxWideFrom;
     }
     if (attention.xmx) {
         p.few_rows = few_rows >= 0 ? few_rows : sycl_be::kQuantGemmMaxRows;
@@ -2131,10 +2138,10 @@ private:
         const auto run = [&](const auto* xp) {
             if (dt(out) == DType::F16) {
                 sycl_be::gemv_quant_xmx_glu(q_, xp, wg, wu, act, reinterpret_cast<half*>(ptr(p, out)), m, n, k,
-                                            quant_.compute_units, scratch);
+                                            quant_.xmx(), scratch);
             } else {
                 sycl_be::gemv_quant_xmx_glu(q_, xp, wg, wu, act, reinterpret_cast<float*>(ptr(p, out)), m, n, k,
-                                            quant_.compute_units, scratch);
+                                            quant_.xmx(), scratch);
             }
         };
         if (dt(g.inputs[0]) == DType::F16) {
@@ -4005,7 +4012,7 @@ private:
                         }
                         void* scratch = get(sycl_be::gemv_quant_xmx_scratch(parts[0].w, count, m, k));
                         with_value(n.inputs[0], [&](const auto* x) {
-                            sycl_be::gemv_quant_xmx(q_, x, parts, count, m, k, quant_.compute_units, scratch);
+                            sycl_be::gemv_quant_xmx(q_, x, parts, count, m, k, quant_.xmx(), scratch);
                         });
                     };
                     if (dt(Value{static_cast<int32_t>(i), 0}) == DType::F16) {
@@ -5588,6 +5595,7 @@ public:
         std::string gemv = "auto";
         std::string moe = "auto";
         int64_t xmx_rows = -1;
+        int64_t xmx_wide = -1;
         int64_t few_rows = -1;
         int64_t tiled_rows = -1;
         bool block_float = false;
@@ -5619,6 +5627,13 @@ public:
                 }
                 continue;
             }
+            if (key == "xmx_wide") {
+                const bool digits = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
+                XS_CHECK(digits && value.size() <= 15, "sycl backend option xmx_wide=", value,
+                         " is not a count of weight elements");
+                xmx_wide = std::stoll(value);
+                continue;
+            }
             if (key == "few_rows") {
                 const bool digits = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
                 few_rows = digits && value.size() <= 3 ? std::stoll(value) : -1;
@@ -5648,7 +5663,8 @@ public:
             }
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
-                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, moe, tiled_rows, xmx_rows)");
+                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, moe, tiled_rows, xmx_rows, "
+                     "xmx_wide)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;
@@ -5693,8 +5709,8 @@ public:
         auto session = std::make_unique<SyclSession>(
             std::make_unique<SyclShared>(it->second, workspace, options.max_context, options.rewind_tokens));
         const sycl_be::QuantMatmulPlan quant =
-            quant_plan(devices_[index], attention, options.precision, gemv, xmx_rows, few_rows, tiled_rows, block_float,
-                       moe);
+            quant_plan(devices_[index], attention, options.precision, gemv, xmx_rows, xmx_wide, few_rows, tiled_rows,
+                       block_float, moe);
         for (const graph::Graph* graph : programs) {
             session->add(std::make_unique<SyclProgram>(*graph, weights, options, session->shared(), attention, quant));
         }

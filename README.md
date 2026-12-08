@@ -741,9 +741,10 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   (`src/backend/sycl/moe/sycl_moe_block.cpp`), from its decode MoE block (`moe.cpp`), the shared expert run as one
   more expert and the prefill GEMMs' order kept between them after its prefill block (`moe_rows.cpp`,
   `moe_rows_gu.cpp`); and the quantized GEMV on the matrix engines for 1 to 32 rows with a gated MLP's gate and up in
-  one launch (`src/backend/sycl/gemm/sycl_xmx_gemv.cpp`), from its decode W4 GEMM (`w4a16_gemm.cpp`,
-  `w4a16_c32.hpp`) and its gate | up GEMM with SwiGLU in the epilogue (`mlp.cpp`). The adapted files keep the Apache
-  License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was adapted and changed.
+  one launch (`src/backend/sycl/gemm/sycl_xmx_gemv.cpp`, `sycl_xmx_gemv_kernel.h`), from its decode W4 GEMM
+  (`w4a16_gemm.cpp`, `w4a16_c32.hpp`) and its gate | up GEMM with SwiGLU in the epilogue (`mlp.cpp`). The adapted
+  files keep the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was
+  adapted and changed.
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

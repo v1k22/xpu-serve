@@ -263,18 +263,37 @@ the repack is left for when the rest is measured.
   once, and one 2D block load of 8, 16 or 32 rows of x gives one, two or four A operands, each a DPAS chain over the
   same B (their C16 / C32 on our operands). The group's scale and bias apply to the chains' group sums as before (1 +
   q / 1024 exact in f16, x's sums per group). Past 8 rows it replaces `quant_gemm` (q8: past 16; `--backend-opt
-  xmx_rows=N` sets the bound, 8 keeps `quant_gemm` there). A row's result does not depend on the others of its launch.
+  xmx_rows=N` sets the bound, 8 keeps `quant_gemm` there), past 16 rows only on large weights (at g128 from 8M weight
+  elements, at g32 and g64 from 16M with K of 2,560 or more: on the B60 2048 x 2048 to 8192 x 2048 at g32 took 1.0 to
+  1.2 times `quant_gemm`'s time there). A row's result does not depend on the others of its launch.
 - **`xmx_prep` in parallel**: a sub-group per row and 256 columns, the group sums added over the sub-group (4 to 5 us
   a launch on the B60, any K and group, against 10 to 15 at g128 before). It writes x's columns in the order the
   widening pairs them (`perm_column`: columns 4 apart for q4, 2 apart for q8, so a dword of codes becomes four B words
   by a shift, a mask and an OR each; a DPAS sums over K in any order both operands agree on).
-- **128 registers a thread up to 8 rows (16 at q4)**: on the B60 the first kernel at 256 registers after one at 128
-  costs about 5 us of device time (an empty kernel: 5.6 us at 256 against 1.0 at 128 behind a 128-register kernel; a
-  second 256-register kernel right after the first, 1 us), and a decode step alternates norms and elementwise passes
-  (128) with its matmuls. It also doubles the threads in flight. Above 16 rows (q8: 8) the chains need 256.
-- **The split of K**: the fewest slices (powers of two, at most 8) that give 4 sub-groups per compute unit and slices
-  of at most 10 steps (their rule aims at 1,024 threads): 2048 x 2048 now runs 8 slices of one step (1,024 sub-groups)
-  where the 1,024-column rule left 2.
+- **128 registers a thread up to 8 rows (16 at q4), by size**: on the B60 the first kernel at 256 registers after one
+  at 128 costs about 5 us of device time (an empty kernel: 5.6 us at 256 against 1.0 at 128 behind a 128-register
+  kernel; a second 256-register kernel right after the first, 1 us), and a decode step alternates norms and
+  elementwise passes (128) with its matmuls. It also doubles the threads in flight. Above 16 rows (q8: 8) the chains
+  need 256. A launch's weights of 32M elements or more run at 256 up to 8 rows on a discrete card (the pack's g32 on
+  the B60: 17408 x 5120, 5120 x 17408, 9216 x 5120, the q4 lm_head and Qwen3.5-4B's gate | up 0.94 to 0.99 of the
+  128-register time, 6144 x 5120 and smaller 1.05 to 1.3 times it), every weight on an integrated GPU (the Arc B390:
+  as fast or faster at every shape); `--backend-opt xmx_wide=N` sets the bound.
+- **Where each launch is compiled**: IGC's code for the same kernel differs with the file it is compiled in, the
+  difference in its register allocation; the cause in IGC was not found, so each launch sits where it measured
+  fastest on the B60. One chain at 256 registers, and q8's two, are compiled in `sycl_quant_gemm.cpp` beside
+  `quant_gemm`'s kernels: in a file of their own one chain was about 10 % slower (17408 x 5120 at 2 rows: 160
+  against 144 us; the same with `-fsycl-device-code-split=per_kernel` or with `quant_gemm`'s kernel taken out of the
+  file, while taking `quant_gemm_tiled` out changed nothing), q8's two chains 3 to 6 %. Four chains are compiled in
+  `sycl_xmx_gemv.cpp` with the 128-register launches: beside `quant_gemm` they took 1.2 times as long (9216 x 2560 at
+  32 rows: 90 against 74 us; 17408 x 5120 270 against 226). `quant_gemm`'s own speed moves with what shares its file
+  as well (q8 at 24 and 32 rows, where both run it: 1.0 to 1.24 times main's speed across the arrangements tried).
+  The kernel and its launch are a header, `sycl_xmx_gemv_kernel.h`, that both files include.
+- **The split of K**: at 128 registers the fewest slices (powers of two, at most 8) that give 4 sub-groups per
+  compute unit and slices of at most 10 steps (their rule aims at 1,024 threads): 2048 x 2048 now runs 8 slices of
+  one step (1,024 sub-groups) where the 1,024-column rule left 2. At 256 the rule the GEMV had before (32 sub-groups a
+  compute unit, slices of at least 4 steps; with four chains on fewer than 256 work-groups at least 8: 2560 x 9216 at
+  32 rows 85 us in 4 slices, 97 in 8), as fast or faster there but at K = 4096, where the 8 steps leave 2 slices and
+  4 ran 1.2 times faster (2048 x 4096 at g128 and 24 / 32 rows: 38.3 / 39.3 against 32.2 / 33.6 us).
 - **Gate | up with act(gate) * up in one launch**: `gemv_quant_xmx_glu` gives each work-group both weights' slices of
   the same 16 features and writes act(gate) * up (SiLU, GeLU-tanh or a sigmoid gate, `act_mul`'s arithmetic, the
   hardware exponential; theirs: a table of 65,536 silu values for an ESIMD exp) in its epilogue, from 2 rows (q8: 3);
@@ -307,8 +326,8 @@ What was tried and left out:
   widening). In the kernel the packed f16 arithmetic on the operand gave wrong results (relerr 0.9 to 300; the same
   arithmetic was right in a small kernel), and the f32 form was right but 25 to 30 % slower than the epilogue. Left
   out.
-- 256 registers up to 8 rows: 3 to 4 % faster on the q4 lm_head (248,320 x 2048) and 17408 x 5120 at g32, 26 % slower
-  on 6144 x 5120 and slower on every 2048-wide matrix.
+- 256 registers up to 8 rows on every weight of a discrete card: 26 % slower on 6144 x 5120 and slower on every
+  2048-wide matrix (kept for weights of 32M elements and more, above).
 - The 1 KB tile layout (option one above): not built.
 
 ## Measured

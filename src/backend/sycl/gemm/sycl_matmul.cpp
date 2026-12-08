@@ -85,17 +85,40 @@ void matmul_half_y(sycl::queue& q, Scratch& scratch, const X* x, const half* w, 
 template void matmul_half_y<float>(sycl::queue&, Scratch&, const float*, const half*, half*, int64_t, int64_t, int64_t);
 template void matmul_half_y<half>(sycl::queue&, Scratch&, const half*, const half*, half*, int64_t, int64_t, int64_t);
 
+namespace {
+
+// Past 16 rows (four chains a widened tile) the matrix-engine GEMV beats quant_gemm on large weights, and at g32 /
+// g64 (a scale and bias to apply per 32 or 64 columns and row, the epilogue as costly as the widening) only on the
+// largest: on the Arc Pro B60 at 24 and 32 rows, g32 17408 x 5120 and 5120 x 17408 0.82 to 0.94 of quant_gemm's time,
+// 2048 x 2048 to 8192 x 2048 1.0 to 1.2 (so they keep quant_gemm); g128 0.76 to 0.88 from 2048 x 4096 on, 1.0 on
+// 2048 x 2048. The same bounds hold for a GLU launch (gemv_quant_xmx_glu): 2 x 512 x 2048 took 1.5 times quant_gemm's
+// parts and act_mul there.
+constexpr int64_t kXmxManyRowsFrom = int64_t{8} << 20;        // weight elements (N x K over the parts), g128
+constexpr int64_t kXmxManyRowsSmallGroupFrom = int64_t{16} << 20;  // g32, g64, at K of at least kXmxManyRowsSmallGroupK
+constexpr int64_t kXmxManyRowsSmallGroupK = 2560;
+
 template <typename Y>
-bool xmx_gemv(int64_t m, const QuantPart<Y>* parts, int count, int64_t k, const QuantMatmulPlan& plan) {
+bool xmx_gemv_rows(int64_t m, const QuantPart<Y>* parts, int count, int64_t k, const QuantMatmulPlan& plan) {
     const int64_t from = parts[0].w.q4 ? plan.xmx_gemv_rows : plan.xmx_q8_rows;
     const int64_t to = std::min(plan.xmx_max_rows, parts[0].w.q4 ? kXmxMaxRows : kXmxQ8MaxRows);
     if (plan.f32 || from <= 0 || m < from || m > to || !gemv_quant_xmx_fits(parts, count, k)) return false;
-    // Up to the GEMV's rows, few output rows give the matrix-engine kernel few work-groups, where the GEMV splits K
-    // between its sub-groups (kQuantSplitRows) and stays ahead. gemv=xmx, from one row, takes it wherever it fits.
     int64_t rows = 0;
     for (int j = 0; j < count; ++j)
         rows += parts[j].n;
+    if (m > 2 * kGemvMaxRows) {
+        if (parts[0].w.group >= 128) return rows * k >= kXmxManyRowsFrom;
+        return rows * k >= kXmxManyRowsSmallGroupFrom && k >= kXmxManyRowsSmallGroupK;
+    }
+    // Up to the GEMV's rows, few output rows give the matrix-engine kernel few work-groups, where the GEMV splits K
+    // between its sub-groups (kQuantSplitRows) and stays ahead. gemv=xmx, from one row, takes it wherever it fits.
     return m > kGemvMaxRows || rows >= kQuantSplitRows || from == 1;
+}
+
+}  // namespace
+
+template <typename Y>
+bool xmx_gemv(int64_t m, const QuantPart<Y>* parts, int count, int64_t k, const QuantMatmulPlan& plan) {
+    return xmx_gemv_rows(m, parts, count, k, plan);
 }
 
 template bool xmx_gemv<float>(int64_t, const QuantPart<float>*, int, int64_t, const QuantMatmulPlan&);
@@ -107,7 +130,7 @@ GluPath glu_path(int64_t m, const QuantWeight& wg, const QuantWeight& wu, UnaryO
         (act != UnaryOp::Silu && act != UnaryOp::GeluTanh && act != UnaryOp::Sigmoid))
         return GluPath::None;
     const QuantGemvPart parts[2] = {{wg, nullptr, n}, {wu, nullptr, n}};
-    if (xmx_gemv(m, parts, 2, k, plan) && gemv_quant_xmx_glu_fits(wg, wu, act, n, k)) return GluPath::Xmx;
+    if (xmx_gemv_rows(m, parts, 2, k, plan) && gemv_quant_xmx_glu_fits(wg, wu, act, n, k)) return GluPath::Xmx;
     return m <= kGemvMaxRows && gemv_quant_glu_fits(wg, wu) ? GluPath::Vector : GluPath::None;
 }
 
@@ -135,7 +158,7 @@ void matmul_quant(sycl::queue& q, Scratch& scratch, const X* x, const QuantWeigh
     XS_CHECK(!add || !kHalfY, "sycl matmul_quant: adding into an f16 y");
     if (path == QuantPath::GemvXmx && w.block == nullptr) {  // any x and y (from kGemvMaxRows + 1 rows on)
         const QuantPart<Y> part{w, y, n};
-        gemv_quant_xmx(q, x, &part, 1, m, k, plan.compute_units, scratch.get(gemv_quant_xmx_scratch(w, 1, m, k)), add);
+        gemv_quant_xmx(q, x, &part, 1, m, k, plan.xmx(), scratch.get(gemv_quant_xmx_scratch(w, 1, m, k)), add);
         return;
     }
     const bool gemv = path == QuantPath::Gemv || path == QuantPath::GemvXmx;

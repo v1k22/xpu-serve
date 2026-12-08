@@ -18,6 +18,7 @@
 
 #include "backend/sycl/core/sycl_xmx.h"
 #include "backend/sycl/gemm/sycl_gemm.h"
+#include "backend/sycl/gemm/sycl_xmx_gemv_kernel.h"
 #include "util/error.h"
 
 #include <algorithm>
@@ -38,10 +39,6 @@ typedef float float8_u __attribute__((ext_vector_type(8), aligned(4)));  // in m
 constexpr int kSg = 16;
 constexpr int kTm = 8;    // rows of x per tile
 constexpr int kTk = 16;   // K per DPAS
-
-int64_t ceil_div(int64_t a, int64_t b) {
-    return (a + b - 1) / b;
-}
 
 inline int pack_half2(half lo, half hi) {
     return static_cast<int>(sycl::bit_cast<uint32_t>(sycl::vec<half, 2>(lo, hi)));
@@ -486,6 +483,21 @@ void quant_gemm_tiled_t(sycl::queue& q, const half* x, const QuantWeight& w, Y* 
 
 
 }  // namespace
+
+// The matrix-engine GEMV's launches of one and two chains at 256 registers a thread (sycl_xmx_gemv_kernel.h: large
+// weights up to 8 rows, q8 at 9 to 16). Instantiated here, beside quant_gemm's kernels: IGC's code for them in this
+// file ran faster than in sycl_xmx_gemv.cpp (on the Arc Pro B60, 17408 x 5120 at g32 and 2 rows 143 against 152 us;
+// the GEMV before them gave 144 here, 159 alone and 160 here with quant_gemm's kernels taken out; q8 at 12 and 16 rows
+// 3 to 6 % faster). Four chains run faster there instead. Measured; what in IGC's compile of a module makes the
+// difference was not found.
+namespace xmx {
+void launch_wide(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out) {
+    XS_CHECK(xmx_tiles(m) == 1 || (xmx_tiles(m) == 2 && !quant_nibbles(quant_code(parts.w[0]))),
+             "gemv_quant_xmx: launch_wide takes up to 8 rows, q8 up to 16, not ", m);
+    if (xmx_tiles(m) == 1) return launch_tiles<1, 256, true, true>(q, parts, m, k, compute_units, out);
+    return launch_tiles<2, 256, true, false>(q, parts, m, k, compute_units, out);
+}
+}  // namespace xmx
 
 bool block_load_aligned(const void* x) {
     return reinterpret_cast<uintptr_t>(x) % 64 == 0;

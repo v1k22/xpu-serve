@@ -515,7 +515,8 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         test::TensorRng rng(48);
         // q4 affine at groups 32, 64 and 128, q8 at 32 and 64, and a symmetric q4 (Q4_0 blocks: a pack's q4 without
         // biases); N 48 (three sub-groups of 16), K 768 (three steps of 256: slices of one); xmx_rows=8 keeps
-        // quant_gemm past 8 rows, gemv=xmx takes the matrix engines from one row
+        // quant_gemm past 8 rows, gemv=xmx takes the matrix engines from one row, and with it up to 8 rows xmx_wide
+        // runs them at 256 registers a thread (0: every weight) or at 128 (a bound past any weight) on any device
         const int64_t n = 48, k = 768;
         struct Spec {
             const char* name;
@@ -534,11 +535,14 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
                 w.add_quantized(sp.name, quant::quantize(dense.view(), sp.format, sp.group));
             }
         }
-        for (const char* mode : {"auto", "xmx", "rows8"}) {
+        for (const std::string mode : {"auto", "xmx", "rows8", "wide", "narrow"}) {
             CAPTURE(mode);
             SessionOptions o = dev::options();
-            if (std::string(mode) == "xmx") o.extra["gemv"] = "xmx";
-            if (std::string(mode) == "rows8") o.extra["xmx_rows"] = "8";
+            if (mode == "xmx" || mode == "wide" || mode == "narrow") o.extra["gemv"] = "xmx";
+            if (mode == "rows8") o.extra["xmx_rows"] = "8";
+            if (mode == "wide") o.extra["xmx_wide"] = "0";
+            if (mode == "narrow") o.extra["xmx_wide"] = "1000000000000";
+            const int64_t rows = mode == "wide" || mode == "narrow" ? 8 : 32;
             for (const Spec& sp : specs) {
                 CAPTURE(sp.name);
                 Graph g;
@@ -547,7 +551,7 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
                 double w_max = 0;
                 for (const double v : w64.data) w_max = std::max(w_max, std::abs(v));
                 const double scale = w_max * std::sqrt(static_cast<double>(k));
-                for (int64_t m = 1; m <= 32; ++m) {
+                for (int64_t m = 1; m <= rows; ++m) {
                     CAPTURE(m);
                     const HostTensor x = rng.uniform(DType::F32, {m, k});
                     CHECK(dev::close("matmul_quant rows", dev::run(g, w, {{"x", x}}, o).at("out"),
