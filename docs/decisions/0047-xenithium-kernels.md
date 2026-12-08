@@ -1,8 +1,8 @@
 # 0047: Kernels adopted from Xenithium
 
 Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-07), Qwen4's gated residual
-(2026-12-08) and the mixture-of-experts block (2026-12-08); the other families to follow, each with its own
-measurement
+(2026-12-08), the mixture-of-experts block (2026-12-08) and the quantized decode GEMV of 2 to 32 rows with a gated
+MLP's gate | up in one launch (2026-12-08); the other families to follow, each with its own measurement
 
 ## Context
 
@@ -236,6 +236,80 @@ Changes from theirs: see the file's header and third_party/xenithium/README.md (
 shared logit outside the router, our GEMV body over our layout in f32, the weights in down's epilogue, SIMT in place
 of ESIMD; no cards, CPU path, rotation, W4A8, row packs or hit counts; W4A8 at prefill is a numerics change left for
 later).
+
+### The quantized decode GEMV at 2 to 32 rows and a gated MLP's gate | up: adopted (their structure, our layout)
+
+On one B60, at the same bytes (q4 symmetric g128), our quantized matmul took 1.0 to 1.19 times Xenithium's decode W4
+GEMM (`w4a16_gemm_rows`) at one row, 1.21 to 1.22 times at 2 to 8 rows and 1.67 to 1.95 times at 12 to 32 rows
+(17408 x 5120; on 2048 x 2048 2.6 to 3.4 times at 2 to 8). Theirs reads each 1 KB tile of W4 codes once, widens it
+once and feeds it to up to four 8-row DPAS chains (their C16 / C32), so its time hardly grows from 1 to 32 rows. Ours
+ran `gemv_quant_xmx` up to 8 rows behind an `xmx_prep` launch whose work-item walked a group's columns one by one (10
+to 15 us at g128), split K only while a slice kept 1,024 columns (narrow matrices got few sub-groups), and handed 9 to
+64 rows to `quant_gemm`, which streamed at 41 to 45 % of the bandwidth. Their gate | up GEMM writes SwiGLU in its
+epilogue; ours wrote gate and up and ran `act_mul` after them.
+
+Two ways were open: their kernel on their layout (the q4 weights repacked at upload into 1 KB tiles, which every
+reader of a weight would then have to read: the GEMV, this GEMV, `quant_gemm`, `quant_gemm_tiled`, `dequantize`, the
+gated residual's and the MoE block's kernels, GPTQ's taps, with one copy of each weight on the device) or their ideas
+on our row-major layout. T6 had measured their body on our layout at 220 to 300 GB/s over small expert banks, and
+their own kernel on our layout ("kn") costs them 5 to 26 % on the B60 (1.4 to 1.8 times on 2048 x 2048, section 4 of
+the comparison); the repack would touch every q4 path for that part of the gap. Their ideas on our layout came first;
+the repack is left for when the rest is measured.
+
+`src/backend/sycl/gemm/sycl_xmx_gemv.cpp` (`gemv_quant_xmx`, `gemv_quant_xmx_glu`; the old kernel moved out of
+`sycl_quant_gemm.cpp`):
+
+- **One launch from 1 to 32 rows**: each lane widens its own feature's codes (128 bytes a step) into the f16 B operand
+  once, and one 2D block load of 8, 16 or 32 rows of x gives one, two or four A operands, each a DPAS chain over the
+  same B (their C16 / C32 on our operands). The group's scale and bias apply to the chains' group sums as before (1 +
+  q / 1024 exact in f16, x's sums per group). Past 8 rows it replaces `quant_gemm` (q8: past 16; `--backend-opt
+  xmx_rows=N` sets the bound, 8 keeps `quant_gemm` there). A row's result does not depend on the others of its launch.
+- **`xmx_prep` in parallel**: a sub-group per row and 256 columns, the group sums added over the sub-group (4 to 5 us
+  a launch on the B60, any K and group, against 10 to 15 at g128 before). It writes x's columns in the order the
+  widening pairs them (`perm_column`: columns 4 apart for q4, 2 apart for q8, so a dword of codes becomes four B words
+  by a shift, a mask and an OR each; a DPAS sums over K in any order both operands agree on).
+- **128 registers a thread up to 8 rows (16 at q4)**: on the B60 the first kernel at 256 registers after one at 128
+  costs about 5 us of device time (an empty kernel: 5.6 us at 256 against 1.0 at 128 behind a 128-register kernel; a
+  second 256-register kernel right after the first, 1 us), and a decode step alternates norms and elementwise passes
+  (128) with its matmuls. It also doubles the threads in flight. Above 16 rows (q8: 8) the chains need 256.
+- **The split of K**: the fewest slices (powers of two, at most 8) that give 4 sub-groups per compute unit and slices
+  of at most 10 steps (their rule aims at 1,024 threads): 2048 x 2048 now runs 8 slices of one step (1,024 sub-groups)
+  where the 1,024-column rule left 2.
+- **Gate | up with act(gate) * up in one launch**: `gemv_quant_xmx_glu` gives each work-group both weights' slices of
+  the same 16 features and writes act(gate) * up (SiLU, GeLU-tanh or a sigmoid gate, `act_mul`'s arithmetic, the
+  hardware exponential; theirs: a table of 65,536 silu values for an ESIMD exp) in its epilogue, from 2 rows (q8: 3);
+  at 1 row (and 2 at q8) `gemv_quant_glu` (sycl_gemv.cpp) has a sub-group read a feature's gate and up rows as the
+  parts launch reads two rows, so the product is the parts launch's bits and act_mul's, one launch and no gate or up in
+  memory. The session finds the pattern (`plan_glu`, beside `plan_geglu`): Mul(act(MatMul(x, Wg)), MatMul(x, Wu)) as
+  act_mul_ runs it, quantized weights of one format and shape read by those matmuls alone, the matmuls' outputs read
+  by the Mul alone and nothing else in their sibling launch. Where a step's rows take a GLU launch, the later matmul (x
+  is live there) writes the product into the Mul's memory, which the plan makes live from there; the other matmul and
+  the Mul do not launch. At other steps (past 32 rows, an f32 session past 8, weights in two formats) the matmuls and
+  `act_mul` run as before. The graph keeps both matmuls: convert's formats and GPTQ's taps see them, and cpu-ref runs
+  the ops. Qwen3.5's and Qwen3.8's dense MLPs (and Gemma's GeGLU over q4) take it; Qwen4's shared expert is in its MoE
+  block.
+
+Changes from theirs: see the file's header and third_party/xenithium/README.md (our pack's row-major q4 / q8 with a
+scale and a bias per 32, 64 or 128 columns read in place, f16 DPAS on 1 + q / 1024 with the group sums, x prepared in
+f16 by a small launch, SIMT on IGC's builtins, two weights in place of one [gate | up] matrix, act by the hardware's
+exponential, no W4A8).
+
+**Numerics.** 1 row: as before, bit for bit (the GEMV; the GLU's product is the bits of the parts launch and
+`act_mul`). 2 to 8 rows: as before but for the order of two sums (the group sums over the sub-group, the slices of K
+at their new split): x in f16, the codes exact, f32 sums (relerr 1e-5 against an fp64 reference over the stored
+weights with x in f16). 9 to 32 rows: the same arithmetic as 2 to 8, so closer than `quant_gemm`'s, which rounded
+each dequantized weight to f16 (relerr 1.5 to 2e-4 before, 1e-5 after).
+
+What was tried and left out:
+
+- The scale in the B operand past 8 rows (q scale in f16 by one packed FMA a pair, the biases against x's group sums
+  in a DPAS of their own, no per-group epilogue: at 32 rows the epilogue's two FMAs a row and group cost as much as the
+  widening). In the kernel the packed f16 arithmetic on the operand gave wrong results (relerr 0.9 to 300; the same
+  arithmetic was right in a small kernel), and the f32 form was right but 25 to 30 % slower than the epilogue. Left
+  out.
+- 256 registers up to 8 rows: 3 to 4 % faster on the q4 lm_head (248,320 x 2048) and 17408 x 5120 at g32, 26 % slower
+  on 6144 x 5120 and slower on every 2048-wide matrix.
+- The 1 KB tile layout (option one above): not built.
 
 ## Measured
 

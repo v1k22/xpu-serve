@@ -44,14 +44,16 @@ inline float q4_unit(uint32_t word, int j) {  // 1 + (nibble j of word) / 16
     return sycl::bit_cast<float>((m & 0x00780000u) | 0x3F800000u);
 }
 
-// acc[r][m] += dequant(row rows[r] of w) . xs[m] over this lane's chunks of columns [k_lo, k_hi) of the K = k (k_lo
-// a whole number of chunks).
-template <QuantCode QC, bool AWQ, int M, int R, int CB>
-inline void quant_rows_dot(const QuantWeight& w, const int64_t (&rows)[R], const float* const (&xs)[M], int lane,
-                           int64_t k, int64_t k_lo, int64_t k_hi, float (&acc)[R][M]) {
+// acc[r][m] += dequant(row rows[r] of weight_of(r)) . xs[m] over this lane's chunks of columns [k_lo, k_hi) of the
+// K = k (k_lo a whole number of chunks). weight_of(r) is row r's weight: one weight for every row (quant_rows_dot),
+// or a gated MLP's gate and up (the weights match in format and group; AWQ's input scales are row 0's).
+template <QuantCode QC, bool AWQ, int M, int R, int CB, typename WeightOf>
+inline void quant_rows_dot_of(const WeightOf& weight_of, const int64_t (&rows)[R], const float* const (&xs)[M],
+                              int lane, int64_t k, int64_t k_lo, int64_t k_hi, float (&acc)[R][M]) {
     constexpr bool Q4 = quant_nibbles(QC);
     constexpr int kWords = CB / 4;
     constexpr int kChunk = Q4 ? 2 * CB : CB;
+    const QuantWeight& w = weight_of(0);
     const int64_t groups = k / w.group;
     const int64_t row_bytes = Q4 ? k / 2 : k;
     // the group of a column by a shift (a division is emulated, and ran once per chunk); groups are powers of two
@@ -65,11 +67,12 @@ inline void quant_rows_dot(const QuantWeight& w, const int64_t (&rows)[R], const
         float s[R];
         float b[R];
         for (int r = 0; r < R; ++r) {
-            const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(w.codes + rows[r] * row_bytes +
+            const QuantWeight& wr = weight_of(r);
+            const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(wr.codes + rows[r] * row_bytes +
                                                                                  (Q4 ? k0 / 2 : k0));
-            s[r] = static_cast<float>(w.scales[rows[r] * groups + g]);
+            s[r] = static_cast<float>(wr.scales[rows[r] * groups + g]);
             if constexpr (QC == QuantCode::Q4) {
-                b[r] = static_cast<float>(w.biases[rows[r] * groups + g]);
+                b[r] = static_cast<float>(wr.biases[rows[r] * groups + g]);
             } else {
                 b[r] = Q4 ? -8.0f * s[r] : 0.0f;
             }
@@ -112,6 +115,13 @@ inline void quant_rows_dot(const QuantWeight& w, const int64_t (&rows)[R], const
             }
         }
     }
+}
+
+template <QuantCode QC, bool AWQ, int M, int R, int CB>
+inline void quant_rows_dot(const QuantWeight& w, const int64_t (&rows)[R], const float* const (&xs)[M], int lane,
+                           int64_t k, int64_t k_lo, int64_t k_hi, float (&acc)[R][M]) {
+    quant_rows_dot_of<QC, AWQ, M, R, CB>([&](int) -> const QuantWeight& { return w; }, rows, xs, lane, k, k_lo, k_hi,
+                                         acc);
 }
 
 }  // namespace

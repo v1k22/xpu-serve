@@ -1,5 +1,6 @@
 // GEMVs: up to kGemvMaxRows rows of x times a weight read once, f16 or f32 (gemv) or a pack's q8 / q4 (gemv_quant;
-// several weights of one x in a launch, gemv_quant_parts). A GGUF block format's weight goes to its own kernels.
+// several weights of one x in a launch, gemv_quant_parts; a gated MLP's gate and up with act(gate) * up in one,
+// gemv_quant_glu). A GGUF block format's weight goes to its own kernels.
 
 #include "backend/sycl/gemm/sycl_gemm.h"
 
@@ -7,6 +8,7 @@
 #include <cstdint>
 
 #include "backend/sycl/core/sycl_launch.h"
+#include "backend/sycl/core/sycl_unary.h"
 #include "backend/sycl/gemm/block/sycl_block_kernels.h"
 #include "backend/sycl/gemm/sycl_gemv_rows.h"
 #include "util/error.h"
@@ -188,6 +190,74 @@ void gemv_quant_q(sycl::queue& q, const float* x, const QuantParts& parts, int64
     }
 }
 
+inline float glu_act(UnaryOp op, float g) {
+    switch (op) {
+        case UnaryOp::Silu: return apply_unary<UnaryOp::Silu>(g, 0.0f, 0.0f);
+        case UnaryOp::GeluTanh: return apply_unary<UnaryOp::GeluTanh>(g, 0.0f, 0.0f);
+        default: return apply_unary<UnaryOp::Sigmoid>(g, 0.0f, 0.0f);
+    }
+}
+
+// The GLU on the GEMV (gemv_quant_glu): a sub-group per feature reads its gate row and its up row as two of the rows
+// gemv_quant_t's sub-groups take, with its chunks, sums and split of K at the same rows in all (2 N), so g and u are
+// the bits the parts launch gives them, and act(g) * u act_mul's. (No AWQ input scales: gate and up may carry their
+// own.)
+template <QuantCode QC, int M>
+void gemv_quant_glu_t(sycl::queue& q, const float* x, const QuantWeight& wg, const QuantWeight& wu, UnaryOp act,
+                      float* y, int64_t n, int64_t k) {
+    using Shape = QuantGemvShape<quant_nibbles(QC), M, false>;
+    constexpr int kStride = kSubGroup * (quant_nibbles(QC) ? 2 : 1) * Shape::kBytes;
+    const bool split = 2 * n < kQuantSplitRows && k >= 2 * kQSgPerWg * kStride;
+    const int64_t wg_features = split ? 1 : kQSgPerWg;
+    const int64_t k_slice = split ? ceil_div(ceil_div(k, kQSgPerWg), kStride) * kStride : k;
+    const int64_t wgs = ceil_div(n, wg_features);
+    syclex::submit(q, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> partial(sycl::range<1>(split ? kQSgPerWg * 2 * M : 1), h);
+        syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(wgs * kQSgPerWg * kSubGroup),
+                                               kQSgPerWg * kSubGroup),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const int sgid = static_cast<int>(sg.get_group_linear_id());
+            const auto wgi = static_cast<int64_t>(it.get_group(0));
+            const int64_t f = split ? wgi : wgi * kQSgPerWg + sgid;
+            const int64_t k_lo = split ? std::min(k, sgid * k_slice) : 0;
+            const int64_t k_hi = std::min(k, k_lo + k_slice);
+            const int64_t row = std::min<int64_t>(f, n - 1);
+            const int64_t rows[2] = {row, row};
+            const float* xs[M];
+            for (int mm = 0; mm < M; ++mm)
+                xs[mm] = x + mm * k;
+            float acc[2][M] = {};
+            const auto weight_of = [&](int r) -> const QuantWeight& { return r == 0 ? wg : wu; };
+            quant_rows_dot_of<QC, false, M, 2, Shape::kBytes>(weight_of, rows, xs, lane, k, k_lo, k_hi, acc);
+            for (int mm = 0; mm < M; ++mm) {
+                const float g = sycl::reduce_over_group(sg, acc[0][mm], sycl::plus<float>());
+                const float u = sycl::reduce_over_group(sg, acc[1][mm], sycl::plus<float>());
+                if (lane != 0) continue;
+                if (split) {
+                    partial[(sgid * 2) * M + mm] = g;
+                    partial[(sgid * 2 + 1) * M + mm] = u;
+                } else if (f < n) {
+                    y[mm * n + f] = glu_act(act, g) * u;
+                }
+            }
+            if (split) {
+                sycl::group_barrier(it.get_group());
+                if (sgid == 0 && lane < M) {
+                    float g = 0.0f;
+                    float u = 0.0f;
+                    for (int j = 0; j < kQSgPerWg; ++j) {
+                        g += partial[(j * 2) * M + lane];
+                        u += partial[(j * 2 + 1) * M + lane];
+                    }
+                    y[lane * n + f] = glu_act(act, g) * u;
+                }
+            }
+        });
+    });
+}
+
 template <typename W, int M>
 void gemv_m(sycl::queue& q, const float* x, const W* w, float* y, int64_t n, int64_t k) {
     const bool vec = k % 8 == 0 && reinterpret_cast<uintptr_t>(x) % 32 == 0 &&
@@ -235,6 +305,34 @@ void gemv_quant_parts(sycl::queue& q, const float* x, const QuantGemvPart* parts
         qp.n[j] = part.n;
     }
     quant_dispatch(parts[0].w, [&]<QuantCode QC, bool AWQ>() { gemv_quant_q<QC, AWQ>(q, x, qp, m, k); });
+}
+
+bool gemv_quant_glu_fits(const QuantWeight& wg, const QuantWeight& wu) {
+    return wg.block == nullptr && quant_gemv_parts_match(wg, wu) && wg.input_scales == nullptr &&
+           wg.group == wu.group;
+}
+
+void gemv_quant_glu(sycl::queue& q, const float* x, const QuantWeight& wg, const QuantWeight& wu, UnaryOp act,
+                    float* y, int64_t m, int64_t n, int64_t k) {
+    XS_CHECK(m >= 1 && m <= kGemvMaxRows && gemv_quant_glu_fits(wg, wu), "gemv_quant_glu: [", n, ", ", k, "] at ", m,
+             " rows");
+    const auto run = [&]<QuantCode QC>() {
+        switch (m) {
+            case 1: return gemv_quant_glu_t<QC, 1>(q, x, wg, wu, act, y, n, k);
+            case 2: return gemv_quant_glu_t<QC, 2>(q, x, wg, wu, act, y, n, k);
+            case 3: return gemv_quant_glu_t<QC, 3>(q, x, wg, wu, act, y, n, k);
+            case 4: return gemv_quant_glu_t<QC, 4>(q, x, wg, wu, act, y, n, k);
+            case 5: return gemv_quant_glu_t<QC, 5>(q, x, wg, wu, act, y, n, k);
+            case 6: return gemv_quant_glu_t<QC, 6>(q, x, wg, wu, act, y, n, k);
+            case 7: return gemv_quant_glu_t<QC, 7>(q, x, wg, wu, act, y, n, k);
+            default: return gemv_quant_glu_t<QC, 8>(q, x, wg, wu, act, y, n, k);
+        }
+    };
+    switch (quant_code(wg)) {
+        case QuantCode::Q8: return run.template operator()<QuantCode::Q8>();
+        case QuantCode::Q4: return run.template operator()<QuantCode::Q4>();
+        case QuantCode::Q4Sym: return run.template operator()<QuantCode::Q4Sym>();
+    }
 }
 
 void gemv_quant(sycl::queue& q, const float* x, const QuantWeight& w, float* y, int64_t m, int64_t n, int64_t k) {

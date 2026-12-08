@@ -181,8 +181,9 @@ inline void __builtin_IB_subgroup_block_write_flat_u16_m8k16v1(long, int, int, i
 namespace xs::sycl_be {
 
 // The GEMVs on the matrix engines read x as the A operand: [M, K] in f16 (rows past M read as zero), and per group of
-// columns each row's sum of those f16 values, xs [K / group][8] (zero in the rows past M). xmx_prep writes both from x
-// in f32 (times AWQ input scales, or null) into `out`, xmx_prep_bytes long: x at the start, the sums at xmx_x_bytes.
+// columns each row's sum of those f16 values, xs [K / group][R] (R: M rounded up to 8, 16 or 32; zero in the rows past
+// M). xmx_prep writes both from x in f32 (times AWQ input scales, or null) into `out`, xmx_prep_bytes long: x at the
+// start, the sums at xmx_x_bytes (sycl_xmx_gemv.cpp). K a multiple of 256, a group of 16, 32, 64 or 128.
 size_t xmx_x_bytes(int64_t m, int64_t k);
 size_t xmx_prep_bytes(int64_t m, int64_t k, int group);
 void xmx_prep(sycl::queue& q, const float* x, const float* in_scales, void* out, int64_t m, int64_t k, int group);

@@ -482,7 +482,7 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
                 const HostTensor dense = rng.uniform(DType::F32, {n, cols}, 1.0f / std::sqrt(static_cast<float>(cols)));
                 w.add_quantized(name, quant::quantize(dense.view(), format, group));
             }
-            for (const int64_t m : {12, 24, 50, 64}) {
+            for (const int64_t m : {9, 12, 16, 17, 24, 32, 50, 64}) {
                 CAPTURE(m);
                 const HostTensor xv = rng.uniform(DType::F32, {m, k});
                 const HostTensor zero =
@@ -505,6 +505,132 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
                         if (chained) expected = test::ref::matmul(expected, to_f64(w.tensor(std::string("n") + name)));
                         CHECK(dev::close("matmul_quant parts", out.at(name), expected,
                                          dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3})));
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_CASE("quantized matmul at every row count from 1 to 32: the GEMV, its matrix-engine version, quant_gemm") {
+        test::TensorRng rng(48);
+        // q4 affine at groups 32, 64 and 128, q8 at 32 and 64, and a symmetric q4 (Q4_0 blocks: a pack's q4 without
+        // biases); N 48 (three sub-groups of 16), K 768 (three steps of 256: slices of one); xmx_rows=8 keeps
+        // quant_gemm past 8 rows, gemv=xmx takes the matrix engines from one row
+        const int64_t n = 48, k = 768;
+        struct Spec {
+            const char* name;
+            DType format;
+            int64_t group;
+        };
+        const Spec specs[] = {{"q4g32", DType::Q4, 32},  {"q4g64", DType::Q4, 64}, {"q4g128", DType::Q4, 128},
+                              {"q8g32", DType::Q8, 32},  {"q8g64", DType::Q8, 64}, {"q4sym", DType::Block, 32}};
+        test::MemoryWeights w;
+        for (const Spec& sp : specs) {
+            if (sp.format == DType::Block) {
+                w.add_block(sp.name, BlockFormat::Q4_0, {n, k},
+                            test::random_blocks(BlockFormat::Q4_0, n * k / block_layout(BlockFormat::Q4_0).weights, 7));
+            } else {
+                const HostTensor dense = rng.uniform(DType::F32, {n, k}, 1.0f / std::sqrt(static_cast<float>(k)));
+                w.add_quantized(sp.name, quant::quantize(dense.view(), sp.format, sp.group));
+            }
+        }
+        for (const char* mode : {"auto", "xmx", "rows8"}) {
+            CAPTURE(mode);
+            SessionOptions o = dev::options();
+            if (std::string(mode) == "xmx") o.extra["gemv"] = "xmx";
+            if (std::string(mode) == "rows8") o.extra["xmx_rows"] = "8";
+            for (const Spec& sp : specs) {
+                CAPTURE(sp.name);
+                Graph g;
+                g.output("out", g.matmul(g.input("x", DType::F32, {kT, k}), g.weight(w, sp.name)));
+                const Tensor64 w64 = to_f64(w.tensor(sp.name));
+                double w_max = 0;
+                for (const double v : w64.data) w_max = std::max(w_max, std::abs(v));
+                const double scale = w_max * std::sqrt(static_cast<double>(k));
+                for (int64_t m = 1; m <= 32; ++m) {
+                    CAPTURE(m);
+                    const HostTensor x = rng.uniform(DType::F32, {m, k});
+                    CHECK(dev::close("matmul_quant rows", dev::run(g, w, {{"x", x}}, o).at("out"),
+                                     test::ref::matmul(to_f64(x), w64),
+                                     dev::tolerance({2e-5 * scale, 2e-5}, {3e-3 * scale, 3e-3})));
+                }
+            }
+        }
+    }
+
+    TEST_CASE("a gated MLP's gate and up over quantized weights: one launch with act(gate) * up, or as before") {
+        test::TensorRng rng(49);
+        // SwiGLU and GeGLU over q4 (affine; and AWQ input scales, which the GEMV's GLU leaves to the parts launch) and
+        // q8; N 48 takes the GLU launch at every row count up to 32 (1: the GEMV's, from 2: the matrix engines'), N 40
+        // (no multiple of 16) the GEMV's up to 8 rows and the matmuls past them; a gate read by another op too keeps
+        // the matmuls; past 32 rows the matmuls and act_mul. A static step whose x is made by an op reads it in f16
+        // past 8 rows, and the GLU then writes f16 for the matmul after it.
+        const int64_t k = 512;
+        struct Spec {
+            const char* name;
+            DType format;
+            int64_t group;
+            int64_t n;
+            bool awq;
+        };
+        const Spec specs[] = {{"q4", DType::Q4, 32, 48, false},  {"q4n40", DType::Q4, 32, 40, false},
+                              {"q8", DType::Q8, 64, 48, false},  {"q4g128", DType::Q4, 128, 48, false},
+                              {"awq", DType::Q4, 128, 48, true}};
+        for (const Spec& sp : specs) {
+            CAPTURE(sp.name);
+            test::MemoryWeights w;
+            for (const char* part : {"gate", "up"}) {
+                const HostTensor dense = rng.uniform(DType::F32, {sp.n, k}, 1.0f / std::sqrt(static_cast<float>(k)));
+                if (sp.awq) {
+                    std::vector<double> ms(static_cast<size_t>(k), 1.0);
+                    for (int64_t c = 0; c < k; c += 29)
+                        ms[static_cast<size_t>(c)] = std::string(part) == "up" ? 7.0 : 300.0;
+                    w.add_quantized(part, quant::quantize_awq(dense.view(), sp.group, ms, nullptr));
+                } else {
+                    w.add_quantized(part, quant::quantize(dense.view(), sp.format, sp.group));
+                }
+            }
+            w.add("down", rng.uniform(DType::F32, {16, sp.n}, 1.0f / 8));
+            const Tensor64 wg = to_f64(w.tensor("gate"));
+            const Tensor64 wu = to_f64(w.tensor("up"));
+            for (const bool gelu : {false, true}) {
+                CAPTURE(gelu);
+                const auto act = [gelu](double v) {
+                    return gelu ? 0.5 * v * (1.0 + std::tanh(0.7978845608028654 * (v + 0.044715 * v * v * v)))
+                                : v / (1.0 + std::exp(-v));
+                };
+                const auto expected = [&](const HostTensor& x) {
+                    const Tensor64 g = test::ref::matmul(to_f64(x), wg);
+                    const Tensor64 u = test::ref::matmul(to_f64(x), wu);
+                    return test::ref::broadcast(g, u, [&](double a, double b) { return act(a) * b; });
+                };
+                const auto glu = [&](Graph& g, Value x) {
+                    const Value gate = g.matmul(x, g.weight(w, "gate"));
+                    const Value up = g.matmul(x, g.weight(w, "up"));
+                    return std::make_pair(gate, g.mul(gelu ? g.gelu_tanh(gate) : g.silu(gate), up));
+                };
+                Graph dyn;
+                dyn.output("h", glu(dyn, dyn.input("x", DType::F32, {kT, k})).second);
+                Graph shared;  // the gate's output read by another op: no GLU launch
+                const auto [gate, h] = glu(shared, shared.input("x", DType::F32, {kT, k}));
+                shared.output("h", h);
+                shared.output("gate", shared.scale(gate, 2.0f));
+                for (const int64_t m : {1, 2, 3, 8, 9, 16, 17, 32, 33}) {
+                    CAPTURE(m);
+                    const HostTensor x = rng.uniform(DType::F32, {m, k});
+                    const Tensor64 want = expected(x);
+                    const dev::Tolerance tol = dev::tolerance({1e-5, 1e-4}, {4e-3, 4e-3});
+                    CHECK(dev::close("glu", dev::run(dyn, w, {{"x", x}}).at("h"), want, tol));
+                    CHECK(dev::close("glu, gate shared", dev::run(shared, w, {{"x", x}}).at("h"), want, tol));
+                    for (const int64_t s : {m}) {  // static rows, x made by an op, the product read by a matmul
+                        Graph st;
+                        const Value xs =
+                            st.add(st.input("x", DType::F32, {s, k}), st.input("zero", DType::F32, {s, k}));
+                        st.output("y", st.matmul(glu(st, xs).second, st.weight(w, "down")));
+                        const HostTensor zero(DType::F32, {s, k});
+                        CHECK(dev::close("glu, static", dev::run(st, w, {{"x", x}, {"zero", zero}}).at("y"),
+                                         test::ref::matmul(want, to_f64(w.tensor("down"))),
+                                         dev::tolerance({1e-5, 1e-4}, {6e-3, 6e-3})));
                     }
                 }
             }

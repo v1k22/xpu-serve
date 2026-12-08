@@ -1,5 +1,6 @@
 #include "backend/sycl/gemm/sycl_matmul.h"
 
+#include <algorithm>
 #include <type_traits>
 #include <vector>
 
@@ -84,15 +85,30 @@ void matmul_half_y(sycl::queue& q, Scratch& scratch, const X* x, const half* w, 
 template void matmul_half_y<float>(sycl::queue&, Scratch&, const float*, const half*, half*, int64_t, int64_t, int64_t);
 template void matmul_half_y<half>(sycl::queue&, Scratch&, const half*, const half*, half*, int64_t, int64_t, int64_t);
 
-bool xmx_gemv(int64_t m, const QuantGemvPart* parts, int count, int64_t k, const QuantMatmulPlan& plan) {
+template <typename Y>
+bool xmx_gemv(int64_t m, const QuantPart<Y>* parts, int count, int64_t k, const QuantMatmulPlan& plan) {
     const int64_t from = parts[0].w.q4 ? plan.xmx_gemv_rows : plan.xmx_q8_rows;
-    if (plan.f32 || from <= 0 || m < from || m > kGemvMaxRows || !gemv_quant_xmx_fits(parts, count, k)) return false;
-    // Few output rows give the matrix-engine kernel few work-groups, where the GEMV splits K between its sub-groups
-    // (kQuantSplitRows) and stays ahead. gemv=xmx, from one row, takes it wherever it fits.
+    const int64_t to = std::min(plan.xmx_max_rows, parts[0].w.q4 ? kXmxMaxRows : kXmxQ8MaxRows);
+    if (plan.f32 || from <= 0 || m < from || m > to || !gemv_quant_xmx_fits(parts, count, k)) return false;
+    // Up to the GEMV's rows, few output rows give the matrix-engine kernel few work-groups, where the GEMV splits K
+    // between its sub-groups (kQuantSplitRows) and stays ahead. gemv=xmx, from one row, takes it wherever it fits.
     int64_t rows = 0;
     for (int j = 0; j < count; ++j)
         rows += parts[j].n;
-    return rows >= kQuantSplitRows || from == 1;
+    return m > kGemvMaxRows || rows >= kQuantSplitRows || from == 1;
+}
+
+template bool xmx_gemv<float>(int64_t, const QuantPart<float>*, int, int64_t, const QuantMatmulPlan&);
+template bool xmx_gemv<half>(int64_t, const QuantPart<half>*, int, int64_t, const QuantMatmulPlan&);
+
+GluPath glu_path(int64_t m, const QuantWeight& wg, const QuantWeight& wu, UnaryOp act, int64_t n, int64_t k,
+                 const QuantMatmulPlan& plan) {
+    if (wg.block != nullptr || wu.block != nullptr || !quant_gemv_parts_match(wg, wu) ||
+        (act != UnaryOp::Silu && act != UnaryOp::GeluTanh && act != UnaryOp::Sigmoid))
+        return GluPath::None;
+    const QuantGemvPart parts[2] = {{wg, nullptr, n}, {wu, nullptr, n}};
+    if (xmx_gemv(m, parts, 2, k, plan) && gemv_quant_xmx_glu_fits(wg, wu, act, n, k)) return GluPath::Xmx;
+    return m <= kGemvMaxRows && gemv_quant_glu_fits(wg, wu) ? GluPath::Vector : GluPath::None;
 }
 
 QuantPath quant_path(int64_t m, int64_t n, int64_t k, const QuantWeight& w, const QuantMatmulPlan& plan) {
@@ -101,10 +117,9 @@ QuantPath quant_path(int64_t m, int64_t n, int64_t k, const QuantWeight& w, cons
         if (m > kGemvMaxRows) return fits && m <= plan.few_rows ? QuantPath::FewRows : QuantPath::Dequant;
         return fits && plan.xmx_block_rows > 0 && m >= plan.xmx_block_rows ? QuantPath::GemvXmx : QuantPath::Gemv;
     }
-    if (m <= kGemvMaxRows) {
-        const QuantGemvPart part{w, nullptr, n};
-        return xmx_gemv(m, &part, 1, k, plan) ? QuantPath::GemvXmx : QuantPath::Gemv;
-    }
+    const QuantGemvPart part{w, nullptr, n};
+    if (xmx_gemv(m, &part, 1, k, plan)) return QuantPath::GemvXmx;
+    if (m <= kGemvMaxRows) return QuantPath::Gemv;
     if (plan.f32) return QuantPath::Dequant;
     if (m <= plan.few_rows && quant_gemm_fits(m, n, k, w)) return QuantPath::FewRows;
     if (m <= plan.tiled_rows && quant_gemm_tiled_fits(m, n, k, w)) return QuantPath::Tiled;
@@ -117,18 +132,19 @@ void matmul_quant(sycl::queue& q, Scratch& scratch, const X* x, const QuantWeigh
     constexpr bool kHalfX = std::is_same_v<X, half>;
     constexpr bool kHalfY = std::is_same_v<Y, half>;
     QuantPath path = quant_path(m, n, k, w, plan);
+    XS_CHECK(!add || !kHalfY, "sycl matmul_quant: adding into an f16 y");
+    if (path == QuantPath::GemvXmx && w.block == nullptr) {  // any x and y (from kGemvMaxRows + 1 rows on)
+        const QuantPart<Y> part{w, y, n};
+        gemv_quant_xmx(q, x, &part, 1, m, k, plan.compute_units, scratch.get(gemv_quant_xmx_scratch(w, 1, m, k)), add);
+        return;
+    }
     const bool gemv = path == QuantPath::Gemv || path == QuantPath::GemvXmx;
     XS_CHECK(!gemv || (!kHalfX && !kHalfY && !add), "sycl matmul_quant: the GEMVs take f32 x and y");
-    XS_CHECK(!add || !kHalfY, "sycl matmul_quant: adding into an f16 y");
     if (gemv) {
         if constexpr (!kHalfX && !kHalfY) {
-            if (path == QuantPath::GemvXmx && w.block != nullptr) {
+            if (path == QuantPath::GemvXmx) {
                 gemv_block_xmx(q, x, *w.block, y, m, n, k, plan.compute_units,
                                scratch.get(gemv_block_xmx_scratch(m, k)));
-            } else if (path == QuantPath::GemvXmx) {
-                const QuantGemvPart part{w, y, n};
-                gemv_quant_xmx(q, x, &part, 1, m, k, plan.compute_units,
-                               scratch.get(gemv_quant_xmx_scratch(&part, 1, m, k)));
             } else {
                 if (reinterpret_cast<uintptr_t>(x) % 16 != 0) {  // the GEMV loads x in float4s
                     auto* aligned = static_cast<float*>(scratch.get(static_cast<size_t>(m * k) * sizeof(float)));
@@ -255,10 +271,7 @@ size_t matmul_scratch_bytes(int64_t m, int64_t n, int64_t k, const QuantWeight* 
     switch (quant_path(m, n, k, *w, plan)) {
         case QuantPath::GemvXmx:
             if (w->block != nullptr) return gemv_block_xmx_scratch(m, k);
-            {
-                const QuantGemvPart part{*w, nullptr, n};
-                return gemv_quant_xmx_scratch(&part, 1, m, k);
-            }
+            return gemv_quant_xmx_scratch(*w, kQuantGemvParts, m, k);  // its siblings' or a GLU's launch too
         case QuantPath::Gemv:
             return static_cast<size_t>(m * k) * sizeof(float);  // x copied where it is not 16-byte aligned
         case QuantPath::Dequant:

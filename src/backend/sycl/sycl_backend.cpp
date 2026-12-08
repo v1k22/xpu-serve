@@ -310,14 +310,15 @@ constexpr int64_t kXmxBlockRows = 2;
 constexpr int64_t kFewTokens = 8;
 
 // How quantized matmuls run (the GEMV option: auto, vector = the GEMV only, xmx = its matrix-engine version from one
-// row, where it fits; few_rows: the most rows quant_gemm takes, tiled_rows: the most quant_gemm_tiled takes past
-// them, each the device's own choice when negative; moe: auto, block = sycl_be::moe_block wherever it fits, ops = the
-// graph's ops). moe_block needs the matrix engines and an f16 session; by default a discrete card takes it, an
-// integrated GPU (Arc B390) keeps the graph's ops: its caches serve an expert two rows share, and its expert GEMVs
-// were measured faster than Xenithium's at one row.
+// row, where it fits; xmx_rows: the most rows that version takes, kXmxMaxRows when negative; few_rows: the most rows
+// quant_gemm takes past those, tiled_rows: the most quant_gemm_tiled takes past them, each the device's own choice
+// when negative; moe: auto, block = sycl_be::moe_block wherever it fits, ops = the graph's ops). moe_block needs the
+// matrix engines and an f16 session; by default a discrete card takes it, an integrated GPU (Arc B390) keeps the
+// graph's ops: its caches serve an expert two rows share, and its expert GEMVs were measured faster than Xenithium's
+// at one row.
 sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::AttentionPlan& attention, DType precision,
-                                    const std::string& gemv, int64_t few_rows, int64_t tiled_rows, bool block_float,
-                                    const std::string& moe) {
+                                    const std::string& gemv, int64_t xmx_rows, int64_t few_rows, int64_t tiled_rows,
+                                    bool block_float, const std::string& moe) {
     sycl_be::QuantMatmulPlan p;
     p.f32 = precision == DType::F32;
     p.block_float = block_float;
@@ -327,6 +328,10 @@ sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::Attent
         p.xmx_gemv_rows = gemv == "xmx" ? 1 : kXmxGemvRows;
         p.xmx_q8_rows = gemv == "xmx" ? 1 : kXmxQ8Rows;
         p.xmx_block_rows = gemv == "xmx" ? 1 : kXmxBlockRows;
+        // past 8 rows on a discrete card (Arc Pro B60: 1.1 to 1.65 times quant_gemm's speed at 9 to 16 rows, 1.0 to 1.5
+        // at 17 to 32); an integrated GPU keeps quant_gemm there until measured (the Arc B390's quant_gemm kept up
+        // with Xenithium's GEMM at q4 symmetric)
+        p.xmx_max_rows = xmx_rows >= 0 ? xmx_rows : integrated_gpu(d) ? sycl_be::kGemvMaxRows : sycl_be::kXmxMaxRows;
     }
     if (attention.xmx) {
         p.few_rows = few_rows >= 0 ? few_rows : sycl_be::kQuantGemmMaxRows;
@@ -2037,6 +2042,106 @@ private:
             }
         }
         plan_half_normed(readers);
+        plan_glu(readers);
+    }
+
+    // Mul(act(x @ Wg^T), x @ Wu^T) as act_mul_ runs it (SwiGLU, GeGLU, a sigmoid gate), Wg and Wu quantized weights of
+    // one format and shape that these matmuls alone read, their outputs read by the Mul alone and nothing else in
+    // their sibling launch (mm_parts_): where the step's rows take a GLU launch (glu_run) the later of the two matmuls
+    // (x is live there) writes act(gate) * up into the Mul's memory, live from there (build_plan), and the other and
+    // the Mul do not launch; at other steps the matmuls and act_mul run as before. The graph keeps both matmuls, so
+    // convert and GPTQ's taps see them.
+    void plan_glu(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        glu_lead_.assign(nodes.size(), -1);
+        glu_of_.assign(nodes.size(), -1);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (act_mul_[i] < 0 || geglu_[i] != 0 || reads_[i].size() != 2) continue;
+            const auto gm = static_cast<size_t>(reads_[i][0].node);
+            const auto um = static_cast<size_t>(reads_[i][1].node);
+            const Node& g = nodes[gm];
+            const Node& u = nodes[um];
+            if (gm == um || reads_[i][0].index != 0 || reads_[i][1].index != 0 || g.kind != OpKind::MatMul ||
+                u.kind != OpKind::MatMul || fused_[gm] != Fused::No || fused_[um] != Fused::No || readers[gm] != 1 ||
+                readers[um] != 1 || g.inputs[0] != u.inputs[0] || mm_add_[i] >= 0 || gated_down_[gm] != 0 ||
+                gated_down_[um] != 0)
+                continue;
+            const auto wg = static_cast<size_t>(g.inputs[1].node);
+            const auto wu = static_cast<size_t>(u.inputs[1].node);
+            if (nodes[wg].kind != OpKind::Weight || nodes[wu].kind != OpKind::Weight ||
+                !device_quantized(dt(g.inputs[1])) || dt(g.inputs[1]) != dt(u.inputs[1]) ||
+                graph_.type(g.inputs[1]).shape != graph_.type(u.inputs[1]).shape)
+                continue;
+            const size_t first = std::min(gm, um);  // their sibling launch: these two and nothing else
+            const size_t leader = mm_leader_[first] >= 0 ? static_cast<size_t>(mm_leader_[first]) : first;
+            const std::vector<int32_t>& sib = mm_parts_[leader];
+            const auto has = [&](size_t m) {
+                return std::find(sib.begin(), sib.end(), static_cast<int32_t>(m)) != sib.end();
+            };
+            if (!sib.empty() && (sib.size() != 2 || !has(gm) || !has(um))) continue;
+            glu_lead_[i] = static_cast<int32_t>(std::max(gm, um));
+            glu_of_[gm] = static_cast<int32_t>(i);
+            glu_of_[um] = static_cast<int32_t>(i);
+        }
+    }
+
+    // How a GLU's Mul (plan_glu) runs this step: its launch, or (None) the matmuls and act_mul.
+    sycl_be::GluPath glu_run(size_t mul, const Plan& p) const {
+        if (glu_lead_.empty() || glu_lead_[mul] < 0) return sycl_be::GluPath::None;
+        const Node& g = graph_.nodes()[static_cast<size_t>(reads_[mul][0].node)];
+        const Node& u = graph_.nodes()[static_cast<size_t>(reads_[mul][1].node)];
+        const Dims& x = p.shapes[static_cast<size_t>(g.inputs[0].node)][static_cast<size_t>(g.inputs[0].index)];
+        const Dims& ws = graph_.type(g.inputs[1]).shape;
+        const int64_t m = numel(x) / ws[1];
+        const sycl_be::QuantWeight& wg = leaf_quant_[static_cast<size_t>(g.inputs[1].node)];
+        const sycl_be::QuantWeight& wu = leaf_quant_[static_cast<size_t>(u.inputs[1].node)];
+        const auto act = static_cast<sycl_be::UnaryOp>(act_mul_[mul]);
+        const sycl_be::GluPath path = sycl_be::glu_path(m, wg, wu, act, ws[0], ws[1], quant_);
+        // the GEMV's GLU reads x and writes the product in f32
+        if (path == sycl_be::GluPath::Vector &&
+            (dt(g.inputs[0]) != DType::F32 || dt(Value{static_cast<int32_t>(mul), 0}) != DType::F32))
+            return sycl_be::GluPath::None;
+        return path;
+    }
+
+    // The GLU's launch (plan_glu), at its lead matmul.
+    void run_glu(size_t mul, const Plan& p) {
+        const Node& g = graph_.nodes()[static_cast<size_t>(reads_[mul][0].node)];
+        const Node& u = graph_.nodes()[static_cast<size_t>(reads_[mul][1].node)];
+        const Dims& x = p.shapes[static_cast<size_t>(g.inputs[0].node)][static_cast<size_t>(g.inputs[0].index)];
+        const Dims& ws = graph_.type(g.inputs[1]).shape;
+        const int64_t n = ws[0];
+        const int64_t k = ws[1];
+        const int64_t m = numel(x) / k;
+        const sycl_be::QuantWeight& wg = leaf_quant_[static_cast<size_t>(g.inputs[1].node)];
+        const sycl_be::QuantWeight& wu = leaf_quant_[static_cast<size_t>(u.inputs[1].node)];
+        const auto act = static_cast<sycl_be::UnaryOp>(act_mul_[mul]);
+        const Value out{static_cast<int32_t>(mul), 0};
+        if (glu_run(mul, p) == sycl_be::GluPath::Vector) {
+            const auto* xp = reinterpret_cast<const float*>(ptr(p, g.inputs[0]));
+            if (reinterpret_cast<uintptr_t>(xp) % 16 != 0) {  // the GEMV loads x in float4s
+                auto* aligned = static_cast<float*>(get(static_cast<size_t>(m * k) * sizeof(float)));
+                q_.memcpy(aligned, xp, static_cast<size_t>(m * k) * sizeof(float));
+                xp = aligned;
+            }
+            sycl_be::gemv_quant_glu(q_, xp, wg, wu, act, reinterpret_cast<float*>(ptr(p, out)), m, n, k);
+            return;
+        }
+        void* scratch = get(sycl_be::gemv_quant_xmx_scratch(wg, 2, m, k));
+        const auto run = [&](const auto* xp) {
+            if (dt(out) == DType::F16) {
+                sycl_be::gemv_quant_xmx_glu(q_, xp, wg, wu, act, reinterpret_cast<half*>(ptr(p, out)), m, n, k,
+                                            quant_.compute_units, scratch);
+            } else {
+                sycl_be::gemv_quant_xmx_glu(q_, xp, wg, wu, act, reinterpret_cast<float*>(ptr(p, out)), m, n, k,
+                                            quant_.compute_units, scratch);
+            }
+        };
+        if (dt(g.inputs[0]) == DType::F16) {
+            run(reinterpret_cast<const half*>(ptr(p, g.inputs[0])));
+        } else {
+            run(reinterpret_cast<const float*>(ptr(p, g.inputs[0])));
+        }
     }
 
     // A gated residual's normed streams that only its fused kernels read (the down launch through their flat view,
@@ -2878,10 +2983,30 @@ private:
         const Node& n = graph_.nodes()[lead];
         const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
         if (gated_down_group(lead, p, false).count > 0) return true;  // one gated_down launch
+        if (mm_parts_xmx(lead, p)) return true;
         if (numel(x) / graph_.type(n.inputs[1]).shape[1] > sycl_be::kGemvMaxRows) return mm_parts_few(lead, p);
         return dt(n.inputs[0]) == DType::F32 && std::all_of(mm_parts_[lead].begin(), mm_parts_[lead].end(), [&](int32_t m) {
             return dt(Value{m, 0}) == DType::F32;
         });
+    }
+    // Whether the siblings take one gemv_quant_xmx launch this step: every one there (sycl_be::xmx_gemv), the outputs
+    // of one type (f32 up to the GEMV's rows, where x is f32 too).
+    bool mm_parts_xmx(size_t lead, const Plan& p) const {
+        const Node& n = graph_.nodes()[lead];
+        const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
+        const int64_t k = graph_.type(n.inputs[1]).shape[1];
+        const int64_t m = numel(x) / k;
+        const DType y = dt(Value{static_cast<int32_t>(lead), 0});
+        if (m <= sycl_be::kGemvMaxRows && (dt(n.inputs[0]) != DType::F32 || y != DType::F32)) return false;
+        sycl_be::QuantPart<float> parts[sycl_be::kQuantGemvParts];
+        const auto count = static_cast<int>(mm_parts_[lead].size());
+        for (int j = 0; j < count; ++j) {
+            const int32_t mj = mm_parts_[lead][static_cast<size_t>(j)];
+            if (dt(Value{mj, 0}) != y) return false;
+            const Value wj = graph_.nodes()[static_cast<size_t>(mj)].inputs[1];
+            parts[j] = {leaf_quant_[static_cast<size_t>(wj.node)], nullptr, graph_.type(wj).shape[0]};
+        }
+        return sycl_be::xmx_gemv(m, parts, count, k, quant_);
     }
     bool mm_parts_few(size_t lead, const Plan& p) const {
         const Node& n = graph_.nodes()[lead];
@@ -3535,6 +3660,14 @@ private:
     bool launches(size_t i, const Plan& p, const std::vector<char>* live) const {
         if (p.alias[i] != 0 || graph_.nodes()[i].kind == OpKind::Input) return false;
         if (norm_at_[i] >= 0) return false;  // written with the gated write it reads (plan_gated_residual)
+        // a GLU's other matmul and its Mul, where its lead matmul writes the product (plan_glu)
+        const int32_t mul = glu_of_.empty()     ? -1
+                            : glu_of_[i] >= 0   ? glu_of_[i]
+                            : glu_lead_[i] >= 0 ? static_cast<int32_t>(i)
+                                                : -1;
+        if (mul >= 0 && glu_lead_[static_cast<size_t>(mul)] != static_cast<int32_t>(i) &&
+            glu_run(static_cast<size_t>(mul), p) != sycl_be::GluPath::None)
+            return false;
         return live == nullptr || (*live)[i] != 0;
     }
 
@@ -3593,6 +3726,7 @@ private:
                 // sibling's launch, from the sibling.
                 const int32_t pk_lead = pk_of_[i] >= 0 ? pk_groups_[static_cast<size_t>(pk_of_[i])].lead : -1;
                 block_def.push_back(n.kind == OpKind::Input ? 0
+                                    : glu_lead_[i] >= 0  ? static_cast<size_t>(glu_lead_[i])
                                     : mm_leader_[i] >= 0 ? static_cast<size_t>(mm_leader_[i])
                                     : gated_lead_[i] >= 0 ? static_cast<size_t>(gated_lead_[i])
                                     : norm_at_[i] >= 0   ? static_cast<size_t>(norm_at_[i])
@@ -3840,6 +3974,10 @@ private:
                 const int64_t rows = in_shape(1)[0];
                 const int64_t k = in_shape(1)[1];
                 const int64_t m = numel(in_shape(0)) / k;
+                if (glu_of_[i] >= 0 && glu_run(static_cast<size_t>(glu_of_[i]), p) != sycl_be::GluPath::None) {
+                    run_glu(static_cast<size_t>(glu_of_[i]), p);  // the lead of a GLU (plan_glu; launches)
+                    return;
+                }
                 if (mm_leader_[i] >= 0 && mm_parts_run(static_cast<size_t>(mm_leader_[i]), p)) return;  // ran there
                 if (gated_lead_[i] >= 0 && gated_down_group(static_cast<size_t>(gated_lead_[i]), p, false).count > 0) {
                     return;  // ran in its gated residual's down launch
@@ -3852,6 +3990,29 @@ private:
                     }
                     sycl_be::gated_down(q_, *this, in_f32(0), g.parts, g.count, g.dense_ptr(), m, k,
                                         quant_.compute_units);
+                    return;
+                }
+                if (mm_parts_run(i, p) && mm_parts_xmx(i, p)) {  // the siblings in one gemv_quant_xmx launch
+                    const auto launch_parts = [&]<typename Y>() {
+                        sycl_be::QuantPart<Y> parts[sycl_be::kQuantGemvParts];
+                        const auto count = static_cast<int>(mm_parts_[i].size());
+                        for (int j = 0; j < count; ++j) {
+                            const auto mj = static_cast<size_t>(mm_parts_[i][static_cast<size_t>(j)]);
+                            const Value wj = graph_.nodes()[mj].inputs[1];
+                            parts[j] = {leaf_quant_[static_cast<size_t>(wj.node)],
+                                        reinterpret_cast<Y*>(ptr(p, Value{static_cast<int32_t>(mj), 0})),
+                                        graph_.type(wj).shape[0]};
+                        }
+                        void* scratch = get(sycl_be::gemv_quant_xmx_scratch(parts[0].w, count, m, k));
+                        with_value(n.inputs[0], [&](const auto* x) {
+                            sycl_be::gemv_quant_xmx(q_, x, parts, count, m, k, quant_.compute_units, scratch);
+                        });
+                    };
+                    if (dt(Value{static_cast<int32_t>(i), 0}) == DType::F16) {
+                        launch_parts.template operator()<half>();
+                    } else {
+                        launch_parts.template operator()<float>();
+                    }
                     return;
                 }
                 if (mm_parts_run(i, p) && m > sycl_be::kGemvMaxRows) {  // the siblings in one quant_gemm launch
@@ -3876,7 +4037,7 @@ private:
                     }
                     return;
                 }
-                if (mm_parts_run(i, p)) {
+                if (mm_parts_run(i, p)) {  // the GEMV's parts (f32)
                     sycl_be::QuantGemvPart parts[sycl_be::kQuantGemvParts];
                     const auto count = static_cast<int>(mm_parts_[i].size());
                     for (int j = 0; j < count; ++j) {
@@ -3887,11 +4048,6 @@ private:
                                     graph_.type(wj).shape[0]};
                     }
                     const float* x = in_f32(0);
-                    if (sycl_be::xmx_gemv(m, parts, count, k, quant_)) {
-                        sycl_be::gemv_quant_xmx(q_, x, parts, count, m, k, quant_.compute_units,
-                                                get(sycl_be::gemv_quant_xmx_scratch(parts, count, m, k)));
-                        return;
-                    }
                     if (reinterpret_cast<uintptr_t>(x) % 16 != 0) {  // the GEMV loads x in float4s
                         auto* aligned = static_cast<float*>(get(static_cast<size_t>(m * k) * sizeof(float)));
                         q_.memcpy(aligned, x, static_cast<size_t>(m * k) * sizeof(float));
@@ -4927,6 +5083,9 @@ private:
             const Value w = reads_[i][2];
             const Dims& ws = p.shapes[static_cast<size_t>(w.node)][static_cast<size_t>(w.index)];
             key = str_cat("MatMul+Add ", ws[0], "x", ws[1], " ", dtype_name(dt(w)));
+        } else if (n.kind == OpKind::MatMul && glu_of_[i] >= 0 &&
+                   glu_run(static_cast<size_t>(glu_of_[i]), p) != sycl_be::GluPath::None) {  // plan_glu
+            key = str_cat("MatMul GLU 2x", shape(1)[0], "x", shape(1)[1], " ", dtype_name(dt(n.inputs[1])));
         } else if (n.kind == OpKind::MatMul) {
             const GatedDown g = gated_down_group(i, p, false);
             key = g.count > 0 ? "GatedDown" : key;  // plan_gated_residual: the parts in one split-K launch
@@ -5110,6 +5269,10 @@ private:
     std::vector<int32_t> mm_add_;            // Add run as a GEMM adding into the residual (the MatMul folded in), or -1
     std::vector<std::vector<int32_t>> mm_parts_;  // MatMul whose siblings run in its GEMV: all of them, itself first
     std::vector<int32_t> mm_leader_;         // MatMul run in a sibling's GEMV (mm_parts_): that sibling, or -1
+    // A gated MLP's gate and up in one launch with act(gate) * up (plan_glu): the Mul's matmul that runs it, or -1;
+    // a MatMul's GLU (its Mul), or -1
+    std::vector<int32_t> glu_lead_;
+    std::vector<int32_t> glu_of_;
     // Qwen4's gated residual (plan_gated_residual)
     std::vector<int32_t> write_norm_;  // GatedStreamWrite that also writes this RmsNorm's output, or -1
     std::vector<int32_t> norm_at_;     // RmsNorm written by that GatedStreamWrite (not launched itself), or -1
@@ -5424,6 +5587,7 @@ public:
         sycl_be::AttentionPlan attention;
         std::string gemv = "auto";
         std::string moe = "auto";
+        int64_t xmx_rows = -1;
         int64_t few_rows = -1;
         int64_t tiled_rows = -1;
         bool block_float = false;
@@ -5444,6 +5608,15 @@ public:
                 if (value != "auto" && value != "block" && value != "ops")
                     fail("sycl backend option moe=", value, " is not one of auto, block, ops");
                 moe = value;
+                continue;
+            }
+            if (key == "xmx_rows") {
+                const bool digits = !value.empty() && value.find_first_not_of("0123456789") == std::string::npos;
+                xmx_rows = digits && value.size() <= 2 ? std::stoll(value) : -1;
+                if (xmx_rows < sycl_be::kGemvMaxRows || xmx_rows > sycl_be::kXmxMaxRows) {
+                    fail("sycl backend option xmx_rows=", value, " is not a row count of ", sycl_be::kGemvMaxRows,
+                         " to ", sycl_be::kXmxMaxRows);
+                }
                 continue;
             }
             if (key == "few_rows") {
@@ -5475,7 +5648,7 @@ public:
             }
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
-                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, moe, tiled_rows)");
+                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, moe, tiled_rows, xmx_rows)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;
@@ -5520,7 +5693,8 @@ public:
         auto session = std::make_unique<SyclSession>(
             std::make_unique<SyclShared>(it->second, workspace, options.max_context, options.rewind_tokens));
         const sycl_be::QuantMatmulPlan quant =
-            quant_plan(devices_[index], attention, options.precision, gemv, few_rows, tiled_rows, block_float, moe);
+            quant_plan(devices_[index], attention, options.precision, gemv, xmx_rows, few_rows, tiled_rows, block_float,
+                       moe);
         for (const graph::Graph* graph : programs) {
             session->add(std::make_unique<SyclProgram>(*graph, weights, options, session->shared(), attention, quant));
         }
