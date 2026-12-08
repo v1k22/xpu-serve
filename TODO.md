@@ -595,6 +595,8 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
 | 8 | Liquid LFM3-1.7B (main text model) | `LiquidAI/LFM3-1.7B` | small |
 | 9 | Flint | `RecursiveSI/flint` | |
 | 10 | Granite Docling v2 2B | `ibm-granite/granite-docling-v2-2b` | Later (asked 2026-12-06). Document conversion from page images (`GraniteDoclingForConditionalGeneration`, `granite_docling`, Apache-2.0, released 2026-11-23): a Granite text decoder (24 layers of 2,048, GQA 16 / 4, tied head, Granite's embedding, residual, attention and logit multipliers), a SigLIP-style tower (27 layers of 1,152, 512-pixel tiles of 16-pixel patches, pixel shuffle by 2) and a density router; one bf16 safetensors file |
+| 11 | Cohere Transcribe 2.0 | `CohereLabs/cohere-transcribe-2.0` | Later (asked 2026-12-08). Speech recognition (`CohereAsrV2ForConditionalGeneration`, `cohere_asr_v2`, Apache-2.0, released 2026-12-04, 2.15B parameters): a Conformer-style encoder (48 layers of 1,280, 8 heads, MLP 3,840 with a 0.5 residual scale, conv kernel 9, q/k norm, RoPE; 128 mel bins, subsampling by 8 through 256-channel convs) and a decoder (8 layers of 1,024, GQA 8 / 4 of 128, MLP 3,072, vocabulary 16,384); one safetensors file plus `fp8_scales.safetensors`, a chat template, an alignment tokenizer; served as vLLM's `/v1/audio/transcriptions` like Qwen3-ASR |
+| 12 | Cohere Transcribe 2.0 nano | `CohereLabs/cohere-transcribe-2.0-nano` | Later (asked 2026-12-08). The same `cohere_asr_v2` architecture at 456M parameters: encoder 24 layers of 768 (MLP 2,304), decoder 4 layers of 1,024; enable together with #11 |
 
 ---
 
