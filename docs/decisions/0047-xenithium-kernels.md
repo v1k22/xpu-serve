@@ -552,81 +552,129 @@ The tiny Qwen4 against transformers as on main (dense f32 passes; f16 and the sp
 shapes do not take). The device suites pass at f16 and f32 (139 each).
 
 The quantized decode GEMV, one Arc Pro B60, us a call: the device span of the call's launches behind a busy kernel
-after a pass that evicts the caches, median of 15 (bench outside the repo: `matmul_quant` along the session's paths;
-before = main eb08b65, after = this; theirs = Xenithium's `w4a16_gemm_rows` at their bytes, q4 symmetric g128 in
-their 1 KB tiles, timed the same way). The pack's format (q4 affine g32), before / after:
+after a pass that evicts the caches, the median of 15 calls, the median of four rounds run shape by shape, main and
+this back to back (bench outside the repo: `matmul_quant` along the session's paths; before = main eb08b65, after =
+this; theirs = Xenithium's `w4a16_gemm_rows` at their bytes, q4 symmetric g128 in their 1 KB tiles, timed the same
+way). The pack's format (q4 affine g32), before / after:
 
-| shape (N x K) | 1 | 2 | 3 | 8 | 12 | 16 | 24 | 32 |
-|---|---|---|---|---|---|---|---|---|
-| 17408 x 5120 (Qwen3.8-27B gate, up) | 138 / 138 | 144 / 157 | 146 / 159 | 151 / 163 | 262 / 179 | 267 / 184 | 319 / 220 | 342 / 227 |
-| 5120 x 17408 (its down) | 147 / 148 | 154 / 165 | 156 / 166 | 167 / 171 | 323 / 201 | 314 / 197 | 346 / 274 | 378 / 308 |
-| 9216 x 2560 (Qwen3.5-4B gate, up) | 41.8 / 42.1 | 50.2 / 49.8 | 50.7 / 50.3 | 51.5 / 51.2 | 84.7 / 54.3 | 85.1 / 55.8 | 90.9 / 71.8 | 94.6 / 73.8 |
-| 2560 x 9216 (its down) | 39.6 / 39.7 | 53.2 / 49.1 | 54.5 / 49.3 | 60.5 / 50.1 | 80.9 / 55.8 | 82.6 / 57.4 | 94.9 / 68.7 | 110 / 77 |
-| 8192 x 2048 (Qwen4 GDN qkv) | 32.3 / 32.9 | 41.1 / 39.0 | 41.2 / 39.3 | 47.1 / 40.2 | 60.5 / 43.3 | 61.4 / 44.2 | 64.8 / 62.7 | 66.3 / 64.0 |
-| 2048 x 4096 (Qwen4 out, o) | 17.6 / 17.6 | 27.9 / 25.0 | 29.7 / 24.8 | 39.6 / 24.5 | 38.2 / 27.5 | 38.5 / 28.0 | 42.0 / 40.7 | 44.5 / 42.5 |
-| 2048 x 2048 | 10.8 / 10.8 | 20.1 / 16.1 | 20.4 / 15.9 | 25.3 / 15.5 | 23.8 / 17.0 | 23.6 / 17.4 | 25.0 / 27.6 | 25.9 / 28.9 |
-| 248,320 x 2048 (Qwen4 lm_head) | 731 / 734 | 740 / 785 | 749 / 794 | 787 / 825 | 1312 / 876 | 1338 / 909 | | |
+| shape (N x K) | 2 | 3 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|---|
+| 17408 x 5120 (Qwen3.8-27B gate, up) | 144 / 143 | 145 / 144 | 151 / 149 | 261 / 176 | 266 / 180 | 292 / 214 | 313 / 237 |
+| 5120 x 17408 (its down) | 153 / 150 | 156 / 151 | 165 / 159 | 315 / 191 | 302 / 195 | 341 / 291 | 377 / 318 |
+| 6144 x 5120 | 64.0 / 60.5 | 65.1 / 61.5 | 68.2 / 63.2 | 110 / 73.1 | 112 / 75.8 | 125 / 96.2 | 134 / 99.4 |
+| 9216 x 2560 (Qwen3.5-4B gate, up) | 50.8 / 49.8 | 51.2 / 50.0 | 52.1 / 51.1 | 84.7 / 55.0 | 85.6 / 56.6 | 91.2 / 72.1 | 94.8 / 74.1 |
+| 2560 x 9216 (its down) | 53.8 / 49.5 | 55.0 / 49.6 | 61.4 / 50.7 | 82.2 / 56.9 | 84.3 / 58.3 | 96.4 / 72.9 | 108 / 80.5 |
+| 8192 x 2048 (Qwen4 GDN qkv) | 41.6 / 38.9 | 42.5 / 39.3 | 48.1 / 40.2 | 61.3 / 43.2 | 61.3 / 44.2 | 65.3 / 65.4 | 66.7 / 66.9 |
+| 2048 x 4096 (Qwen4 out, o) | 27.9 / 24.9 | 29.8 / 24.6 | 40.0 / 24.4 | 38.5 / 27.5 | 38.8 / 28.1 | 42.3 / 42.3 | 44.8 / 44.7 |
+| 2048 x 2048 | 20.1 / 15.9 | 20.5 / 15.7 | 25.5 / 15.4 | 23.8 / 17.0 | 23.8 / 17.4 | 25.0 / 25.0 | 25.8 / 25.8 |
+| 248,320 x 2048 (Qwen4 lm_head) | 740 / 739 | 748 / 746 | 783 / 775 | 1308 / 868 | 1334 / 891 | | |
+
+At 1 row both run the GEMV, unchanged: over ten alternated processes the fewest 137.4 / 137.7 us on 17408 x 5120
+(each process's weight lands at 137 to 141 us or at 152 to 172, before and after alike), 41.8 / 42.0 on 9216 x 2560,
+17.6 / 17.7 on 2048 x 4096.
 
 At their bytes (q4 symmetric g128), before / after (theirs):
 
 | shape | 2 | 8 | 16 | 32 |
 |---|---|---|---|---|
-| 17408 x 5120 | 132 / 134 (106) | 136 / 131 (108) | 229 / 149 (114) | 286 / 194 (138) |
-| 9216 x 2560 | 50.3 / 42.3 (30.3) | 52.6 / 43.6 (31.4) | 83.0 / 46.1 (36.7) | 88.5 / 63.6 (45.0) |
-| 8192 x 2048 | 43.6 / 34.2 (22.4) | 45.9 / 35.4 (23.2) | 60.6 / 37.9 (27.3) | 63.5 / 57.8 (35.8) |
-| 2048 x 4096 | 30.4 / 23.0 (12.3) | 38.0 / 22.1 (12.8) | 37.4 / 25.0 (16.9) | 40.2 / 38.2 (20.6) |
-| 2048 x 2048 | 25.3 / 14.6 (7.3) | 27.4 / 14.5 (7.9) | 23.0 / 15.8 (10.1) | 25.0 / 26.6 (12.2) |
+| 17408 x 5120 | 131 / 124 (106) | 136 / 127 (108) | 228 / 147 (114) | 251 / 187 (138) |
+| 9216 x 2560 | 50.7 / 42.5 (30.3) | 53.0 / 43.3 (31.4) | 83.0 / 46.2 (36.7) | 88.5 / 64.6 (45.0) |
+| 8192 x 2048 | 43.8 / 34.3 (22.4) | 46.1 / 35.1 (23.2) | 61.1 / 38.0 (27.3) | 64.0 / 58.1 (35.8) |
+| 2048 x 4096 | 30.7 / 22.7 (12.3) | 38.2 / 22.2 (12.8) | 37.8 / 24.8 (16.9) | 40.6 / 39.4 (20.6) |
+| 2048 x 2048 | 25.3 / 14.7 (7.3) | 27.6 / 14.3 (7.9) | 23.3 / 15.9 (10.1) | 25.2 / 25.2 (12.2) |
 
-After against before over 11 shapes (the above, 6144 x 5120, 8192 x 2560, 4096 x 2048): q4 affine g32 0.91 to 1.63
-times faster at 2 to 8 rows, 1.35 to 1.66 at 9 to 16, 0.90 to 1.51 at 17 to 32; q4 symmetric g128 0.99 to 1.89, 1.44
-to 1.91, 0.94 to 1.52; q8 g64 0.96 to 1.52, 0.95 to 1.23, 0.93 to 1.23 (q8 keeps `quant_gemm` past 16 rows). The 1-row
-GEMV is unchanged (0.98 to 1.02). Ours against theirs at their bytes: 1.21 to 1.30 at 2 to 8 rows on the big shapes
-(1.21 to 1.38 before), 1.22 to 1.38 at 12 to 16 (1.82 to 2.11), 1.40 to 1.78 at 24 to 32 (1.48 to 2.07); on Qwen4's
-2048-wide matrices 1.5 to 2.0 at 2 to 8 rows (1.9 to 3.5 before). The losses: the pack's g32 on the biggest matrices
-at 2 to 8 rows (1.03 to 1.09 times before's time: 17408 x 5120, 5120 x 17408, the q4 lm_head), and 24 to 32 rows on
-2048 x 2048 and 4096 x 2048 (1.05 to 1.10).
+After against before over 11 shapes (the above, 8192 x 2560, 4096 x 2048): q4 affine g32 1.00 to 1.66 times as fast
+at 2 to 8 rows, 1.36 to 1.65 at 9 to 16, 1.00 to 1.37 at 17 to 32; q4 symmetric g128 1.06 to 1.93, 1.43 to 1.92,
+1.00 to 1.41; q8 g64 1.00 to 1.54, 1.03 to 1.28, 0.98 to 1.00 (q8 keeps `quant_gemm` past 16 rows, as do the g32 and
+g64 weights under the many-row bound). No shape and row count from 2 rows on takes longer than before by more than
+2.2 %, and those are q8 at 32 rows, where both run `quant_gemm`. Around the register-file bound, at 256 registers
+(from 32M elements) against before at 2 / 3 / 4 / 8 rows: 7168 x 5120 1.02 / 0.99 / 0.99 / 0.97, 8192 x 5120 1.01 /
+0.98 / 0.98 / 0.97, 9216 x 5120 1.03 / 0.99 / 0.99 / 0.98 (medians of five rounds; at 2 rows the rounds spread 5 to
+17 % and their fewest are equal); at 128 registers 9216 x 5120 took 1.02 to 1.09 times before's time, which put the
+bound at 32M rather than the 48M first chosen. Ours against theirs at their bytes: 1.15 to 1.20 at 2 to 8 rows on the
+big shapes (1.23 to 1.37 before), 1.22 to 1.36 at 12 to 16 (1.88 to 2.00), 1.31 to 1.78 at 24 to 32 (1.54 to 2.04);
+on Qwen4's 2048-wide matrices 1.51 to 2.02 at 2 to 8 rows (1.95 to 3.48 before).
 
-A gated MLP's gate | up with its product, us (before: the parts launch and `act_mul`; after: the GLU launch; theirs:
-`w4a16_gemm_rows_swiglu` at their bytes):
+The first version of this change (22d5949) lost to main on the pack's g32 at 2 to 8 rows on the biggest matrices (1.03
+to 1.09 times main's time: 17408 x 5120, 5120 x 17408, the q4 lm_head, 45 us of a 3-row Qwen4 verify) and at 24 to
+32 rows on 2048 x 2048 and 4096 x 2048 (1.05 to 1.10): the first went to 256 registers by size, the second to
+`quant_gemm` by the many-row bound. Compiling four chains beside `quant_gemm`, as first tried for the 256-register
+launches, lost a fifth of their 24- to 32-row gain (a Qwen3.5-4B step of 32 rows, one session: 19.3 ms beside
+`quant_gemm`, 17.4 for the first version, which compiled them in `sycl_xmx_gemv.cpp` as this does, 20.0 on main).
+
+A gated MLP's gate | up with its product, us (before: the parts launch and `act_mul`; after: the GLU launch):
 
 | gate, up (q4 affine g32) | 1 | 2 | 8 | 16 | 32 |
 |---|---|---|---|---|---|
-| 2 x 9216 x 2560 (Qwen3.5-4B) | 77.6 / 72.0 | 86.3 / 87.8 | 89.0 / 89.7 | 157.1 / 99.3 | 177.9 / 129.0 |
-| 2 x 17408 x 5120 (Qwen3.8-27B) | 266 / 256 | 270 / 305 | 283 / 310 | 522 / 341 | 643 / 442 |
-| 2 x 512 x 2048 | 9.2 / 7.1 | 18.4 / 12.4 | 23.6 / 12.5 | 20.6 / 14.0 | 21.8 / 20.0 |
+| 2 x 9216 x 2560 (Qwen3.5-4B) | 77.5 / 72.0 | 87.0 / 85.4 | 89.5 / 88.3 | 157 / 102 | 178 / 135 |
+| 2 x 17408 x 5120 (Qwen3.8-27B) | 272 / 256 | 271 / 270 | 283 / 274 | 521 / 334 | 647 / 445 |
+| 2 x 512 x 2048 | 9.2 / 7.1 | 18.9 / 12.4 | 24.2 / 12.4 | 20.9 / 14.0 | 22.2 / 22.3 |
 
-At one row the GLU is 1.04 to 1.3 times faster than the parts launch and `act_mul` in every format (the same bits:
-the outputs compared equal); from 2 rows 0 to 8 % faster than the new parts launch with `act_mul`. At their bytes
-(q4 symmetric g128) on 2 x 9216 x 2560: ours 61.6 / 74.1 / 75.0 / 80.6 us at 1 / 2 / 8 / 16 rows (before 69.9 / 82.5 /
-85.8 / 151.2), theirs 58.2 / 58.9 / 60.4 / 67.2.
+At one row the GLU is 1.04 to 1.31 times as fast as the parts launch and `act_mul` in every format (the same bits:
+the outputs compared equal); from 2 rows 1.00 to 2.0 times (q4 affine g32 1.01 to 1.95 at 2 to 8 rows, 1.50 to 1.56
+at 9 to 16, 1.00 to 1.51 at 17 to 32; past 16 rows the small ones take the parts launch on `quant_gemm`). Qwen3.5-4B's
+gate | up (47M elements) runs at 256 registers up to 8 rows: at 128 it took 1.02 to 1.035 times before's time. At
+their bytes (q4 symmetric g128) on 2 x 9216 x 2560: ours 61.7 / 74.3 / 75.9 / 81.5 us at 1 / 2 / 8 / 16 rows (before
+70.3 / 82.6 / 85.7 / 151.2), theirs 58.2 / 58.9 / 60.4 / 67.2.
+
+On the Arc B390 (ptl-86, oneAPI 2025.3, a box shared with other jobs: the fewest of eight rounds run shape by shape,
+main and this back to back), with an integrated GPU's defaults (every weight at 256 registers up to 8 rows, the
+matrix-engine GEMV up to 32 rows), the pack's g32, before / after:
+
+| shape (N x K) | 2 | 8 | 12 | 16 | 24 | 32 |
+|---|---|---|---|---|---|---|
+| 17408 x 5120 | 496 / 495 | 501 / 497 | 605 / 532 | 629 / 533 | 717 / 527 | 755 / 541 |
+| 5120 x 17408 | 499 / 494 | 516 / 500 | 647 / 552 | 675 / 577 | 876 / 561 | 1016 / 609 |
+| 9216 x 2560 | 140 / 139 | 143 / 140 | 187 / 151 | 190 / 152 | 230 / 165 | 238 / 169 |
+| 2560 x 9216 | 146 / 141 | 156 / 144 | 182 / 151 | 186 / 150 | 282 / 165 | 302 / 178 |
+| 8192 x 2048 | 104 / 104 | 111 / 105 | 123 / 111 | 124 / 112 | 131 / 134 | 141 / 142 |
+| 2048 x 4096 | 60.3 / 57.6 | 72.9 / 59.2 | 81.7 / 65.1 | 84.2 / 66.5 | 99.8 / 99.1 | 106 / 105 |
+| 2048 x 2048 | 32.7 / 32.3 | 38.2 / 33.0 | 44.0 / 36.6 | 44.6 / 37.6 | 48.8 / 48.6 | 51.8 / 51.8 |
+| 248,320 x 2048 | 2863 / 2870 | 2883 / 2892 | 2982 / 2916 | 3014 / 2946 | | |
+
+Over the 11 shapes: q4 affine g32 0.99 to 1.23 times as fast at 2 to 8 rows, 1.02 to 1.31 at 9 to 16, 0.98 to 1.71
+at 17 to 32; q4 symmetric g128 1.01 to 1.31, 1.05 to 1.42, 0.99 to 1.47; q8 g64 0.99 to 1.16, 1.01 to 1.27, 0.98 to
+1.03; the GLU (q4 affine g32) 1.00 to 1.29, 1.08 to 1.19, 1.00 to 1.45. No shape and row count takes longer than
+before by more than 2.5 %, and those run the same kernel in both (the 1-row GEMV, `quant_gemm`). At 128 registers,
+the B60's choice for smaller weights, the B390 took up to 1.12 times main's time (5120 x 17408 q8 at 8 rows; the g32
+1.03 to 1.06 at 2 rows on 17408 x 5120, 5120 x 17408 and 2048 x 2048), so it runs every weight at 256; and past 8
+rows, where it kept `quant_gemm` until measured, the matrix-engine GEMV is as fast or faster at every shape, so it
+takes them. Its device suites pass at f16 and f32 (140 each: the case that reserves the most memory the driver
+reports free cannot get it on this shared box, which holds 31 GB for the system and the GPU; it does not touch the
+quantized matmuls).
 
 One step of N rows end to end (`xpu-serve bench`, a prompt of N tokens: one step from an empty cache, the median of
 the warm runs, two alternated rounds, ms), main / this:
 
 | rows | 3 | 8 | 16 | 32 |
 |---|---|---|---|---|
-| Qwen3.5-4B q4 | 11.4 / 10.9 | 12.6 / 11.7 | 17.2 / 13.8 | 19.9 / 17.3 |
-| Qwen4-35B-A3B q4 | 16.3 / 15.9 | 24.3 / 23.3 | 32.6 / 31.8 | 41.6 / 41.7 |
+| Qwen3.5-4B q4, B60 | 11.4 / 11.1 | 12.6 / 11.6 | 17.4 / 14.0 | 20.1 / 17.2 |
+| Qwen4-35B-A3B q4, B60 | 16.7 / 16.0 | 24.4 / 23.5 | 33.0 / 31.6 | 41.5 / 41.6 |
+| Qwen3.5-4B q4, B390 | 29.7 / 29.1 | 30.7 / 29.6 | 36.7 / 32.5 | 46.4 / 36.2 |
 
-`XS_SYCL_PROFILE` of the Qwen3.5-4B steps (host-timed ops): 16 rows 21.0 to 17.3 ms, 32 rows 24.6 to 20.8 ms; the MLP
-front at 16 rows 5.41 (two matmuls) + `act_mul` to 3.78 ms (the GLU). Qwen4's steps past 8 rows are mostly its MoE
-block. End to end on one B60 (`e2e.sh`, Qwen4 and Qwen3.5-4B, main run twice in the same session around this): decode
-and prefill as main within its spread (Qwen4 p512 decode 85.0 / 85.5 main, 84.5 this; chat with MTP 105.5 / 100.9 main,
-103.3 this at 2.15 / 2.17 tokens a verify; Qwen3.5-4B 103.7 to 105.5 on every case on both; Qwen3.8-27B Q8_0 on two
-B60s, whose block formats share only the prep, 767 / 13.7, 905 / 13.7 and 845 / 13.3 prefill / decode tok/s at 512,
-2,048 and 16K against 765 / 13.6, 904 / 13.6 and 841 / 13.2 after the MoE block). A 3-row verify gains 2 to 4 % of its
-step (above); the Qwen4 q4 lm_head at 3 rows loses 45 us of it.
+`XS_SYCL_PROFILE` of the Qwen3.5-4B steps on the B60 (host-timed ops, with the first version, whose step times this
+matches): 16 rows 21.0 to 17.3 ms, 32 rows 24.6 to 20.8 ms; the MLP front at 16 rows 5.41 (two matmuls) + `act_mul`
+to 3.78 ms (the GLU). Qwen4's steps past 8 rows are
+mostly its MoE block. End to end on one B60 (`e2e.sh`, Qwen4 and Qwen3.5-4B, main run in the same session): decode
+and prefill as main within its spread (Qwen4 p512 / 2,048 / 16K decode 84.4 / 77.8 / 74.0 main, 83.0 / 77.9 / 75.3
+this; chat with MTP 101.2 main, 104.9 this at 2.15 / 2.17 tokens a verify; Qwen3.5-4B 92.2 to 105.2 on both, its
+short chat prompts' prefill 1,561 to 1,640 tok/s). On the B390 Qwen3.5-4B decodes as main (35.4 / 35.5 tok/s after a
+512-token prompt, 36.4 / 36.4 over six chat prompts with n-gram drafts), and those prompts' prefill goes from 620 to
+669 tok/s. Qwen3.8-27B Q8_0 on two B60s, whose block formats share only the prep (measured with the first version):
+767 / 13.7, 905 / 13.7 and 845 / 13.3 prefill / decode tok/s at 512, 2,048 and 16K against 765 / 13.6, 904 / 13.6
+and 841 / 13.2 after the MoE block.
 
 Numerics: relerr against fp64 over the stored weights with x in f16: 1e-5 at 2 to 32 rows (`quant_gemm` before:
 1.5 to 2.2e-4 past 8 rows); the 1-row GEMV and the GEMV's GLU give the bits they gave. KL from the fp32 base,
-`xpu-serve perplexity --kl-base`, main / this (chunks run in steps of 512, 1, 3, 16 and 32 rows: prefill, the GEMV,
+`xpu-serve perplexity --kl-base`, main / this (chunks run in steps of 512, 1, 3, 8, 16 and 32 rows: prefill, the GEMV,
 the matrix-engine GEMV at one, two and four chains): Qwen4 q4 pack (wiki512.base) 0.09992 / 0.09992, 0.09809 /
-0.09809, 0.10046 / 0.09864, 0.10145 / 0.09885, 0.09995 / 0.10158 (+- 0.005); Qwen3.5-4B q4 pack against main's run of
-the checkpoint (4 chunks of 2,048) 0.03361 / 0.03361, 0.03358 / 0.03358, 0.03360 / 0.03358, 0.03358 / 0.03359,
-0.03360 / 0.03357 (+- 0.0049). Model parity as main (the tiny Qwen3.5 VL at f32 and f16, the Qwen3.5-4B MTP head
-pass; the tiny Qwen4 and the Qwen4 q4 pack fail as on main with the same numbers but the two shortest Qwen4 prompts,
-cosine 0.981714 to 0.981688 and 0.964493 to 0.966433, the same greedy matches). The device suites pass at f16 and
-f32 (141 each: two new cases, every row count from 1 to 32 at five formats, and the GLU).
+0.09809, 0.10046 / 0.09864, - / 0.10068, 0.10145 / 0.09885, 0.09995 / 0.09995 (+- 0.005); Qwen3.5-4B q4 pack against
+main's run of the checkpoint (4 chunks of 2,048) 0.03361 / 0.03361, 0.03358 / 0.03358, 0.03360 / 0.03359, - /
+0.03360, 0.03358 / 0.03359, 0.03360 / 0.03365 (+- 0.0049). Model parity as main (the tiny Qwen3.5 VL at f32 and f16,
+the Qwen3.5-4B MTP head pass; the tiny Qwen4 and the Qwen4 q4 pack fail as on main with the same numbers but the two
+shortest Qwen4 prompts, cosine 0.981714 to 0.981688 and 0.964493 to 0.966433, the same greedy matches). The device
+suites pass at f16 and f32 on the B60 (141 each: two new cases, every row count from 1 to 32 at six formats under
+both register files, and the GLU), and the CPU tests (822).
 
 ## Consequences
 
@@ -650,13 +698,21 @@ f32 (141 each: two new cases, every row count from 1 to 32 at five formats, and 
 - A gated MLP over quantized weights is one launch up to 32 rows (`MatMul GLU` in the profile; `plan_glu`), so a change
   to how a model builds its MLP (blocks' gated MLP: Mul(act(gate), up)) can silently leave it; the device test `a gated
   MLP's gate and up` builds it the same way.
-- The decode GEMV runs at 128 registers a thread up to 8 rows: on the B60 a 256-register kernel between 128-register
-  ones costs about 5 us of device time a launch, which every kernel of a decode step at 256 pays (the paged attention,
-  the gated residual's, quant_gemm and the MoE block's matrix-engine kernels); worth measuring each at 128.
+- The decode GEMV runs at 128 registers a thread up to 8 rows on a discrete card but for weights of 32M elements or
+  more: on the B60 a 256-register kernel between 128-register ones costs about 5 us of device time a launch, which
+  every kernel of a decode step at 256 pays (the paged attention, the gated residual's, quant_gemm and the MoE block's
+  matrix-engine kernels); worth measuring each at 128. An integrated GPU runs every weight at 256 (the B390 measured
+  no gain from 128).
+- Where a matrix-engine GEMV launch is compiled moves its speed and quant_gemm's (IGC, above: up to a fifth), so a
+  change that moves a launch between `sycl_xmx_gemv.cpp` and `sycl_quant_gemm.cpp`, or adds kernels to either, needs
+  the decode shapes measured again at every row count, not only the ones it targets.
 - Next for the decode GEMV (each when measured): the 1 KB tile repack (their layout; every q4 reader), x in f16 and its
   group sums written by the norm before the matmuls (no prep launch), the scale in the B operand past 8 rows (wrong
-  results with packed f16 arithmetic, above), 256 registers for the largest matrices, the Arc B390 past 8 rows
-  (`xmx_rows=8` there until measured).
+  results with packed f16 arithmetic, above), the many-row bounds measured again now that four chains are compiled in
+  `sycl_xmx_gemv.cpp` (the first version, compiled so, ran 8192 x 2048 and 2048 x 4096 at g32 4 to 5 % faster than
+  `quant_gemm` at 24 and 32 rows, which they keep), at most 4 slices for four chains on fewer than 256 work-groups in
+  place of 8 steps a slice (2048 x 4096 at g128, 24 and 32 rows: 1.2 times faster; 2560 x 9216 as now), and why
+  IGC's code for a kernel depends on its file.
 - Next from the same comparison (each when measured): the drafter's 8-row attention on the flash kernel, the two-stage
   lm_head, the vision tower's attention at head_dim 72; for the gated
   residual, the down and inject at 3 to 8 rows on a kernel without `xmx_prep`, and the many-row kernels' dequantizing
