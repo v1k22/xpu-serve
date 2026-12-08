@@ -430,8 +430,8 @@ shared expert's GEMV took x in f16), prefill to 1.7 to 2.4e-4 (as before); every
 What was tried and left out: their body ported as a lane per feature over our row-major banks (DPAS, x and h in f16 by
 a lane layout): gate_up 42 us at 1 row and 280 to 400 at 8 rows, 40 and 266 with its arithmetic removed (the loads
 alone); down 21 / 150 to 200. A lane per output feature for down's short K with h staged in local memory: 16 us
-more at 1 row. Eight rows a down sub-group: spilled. The routing's dot product for the shared gate in the route's single work-group: 15 us
-(32 serial loads); in the prep work-groups beside it: none.
+more at 1 row. Eight rows a down sub-group: spilled. The routing's dot product for the shared gate in the route's single
+work-group: 15 us (32 serial loads); in the prep work-groups beside it: none.
 
 End to end on one B60 (`xpu-serve bench`, the Qwen4 q4 pack, the median of the warm runs; main at 39032bb run in the
 same session, mia-main, against this branch, prefill / decode tok/s):
