@@ -405,6 +405,59 @@ tiny Qwen4 against transformers on the GPU: at f32 as on main (passes); at f16 t
 (chat_short's greedy 4 of 8 tokens); the sparse one runs on cpu-ref alone (the GPU's sparse attention is built for
 Qwen4-35B-A3B's shapes), as on main. The device suites pass at f16 and f32.
 
+The MoE block, Qwen4-35B-A3B's shapes (256 experts of 512, top 8, a shared expert of 512, hidden 2048) on one Arc
+Pro B60 (bench outside the repo: the lt-kernel comparison's routing and hashed weights; before = the graph's ops as
+main's session runs them, the same `sycl_be` calls; after = the router's MatMul and moe_block; the device span of the
+block behind a busy kernel and a pass that evicts the caches, median of 21 calls (7 past 8 rows), three alternated
+rounds within 2 %), us; theirs from the comparison (their own events, a harness of theirs, at their bytes):
+
+| rows | q4 g32 (the pack's) before | after | q4 symmetric g128 (their bytes) before | after | theirs (W4A16) |
+|---|---|---|---|---|---|
+| 1 | 89.6 | 70.8 | 85.0 | 65.6 | 51.7 |
+| 3 | 174.2 | 141.4 | 175.6 | 130.5 | 94.0 |
+| 8 | 340.0 | 313.4 | 323.0 | 287.5 | 186.4 |
+| 512 | 2,684 | 2,230 | 2,560 | 1,977 | 1,840 |
+| 2,048 | 7,385 | 5,759 | 7,430 | 5,393 | 5,650 |
+
+1.08 to 1.28 times faster at the pack's format, 1.12 to 1.38 at their bytes; past their W4A16 block at 2,048 rows, 1.07
+times it at 512, 1.27 / 1.39 / 1.54 times it at 1 / 3 / 8 rows. By launch at 1 / 3 / 8 rows (device time of each
+launch alone, g32): route 7.5 / 8.6 / 8.3, gate_up 33 / 85 / 171, down 22 / 52 / 121, combine 3 / 4 / 4.5 (the
+router's GEMV 3.6 beside them); theirs route 12.3, gate_up 22.6 / 51 / 109, down 12.2 / 28 / 58, combine 1.8. At 2,048
+rows: route 0.05 ms, grouping 0.03, x gathered 0.55, gate_up with the GLU 3.06, down 1.52, combine 0.45. The decode
+outputs match an fp64 reference to 5 to 9e-7 (x and h in f32; before: 8.6e-7 at 1 row, 1.7e-4 from 3 rows, where the
+shared expert's GEMV took x in f16), prefill to 1.7 to 2.4e-4 (as before); every call the same bits run to run.
+
+What was tried and left out: their body ported as a lane per feature over our row-major banks (DPAS, x and h in f16 by
+a lane layout): gate_up 42 us at 1 row and 280 to 400 at 8 rows, 40 and 266 with its arithmetic removed (the loads
+alone); down 21 / 150 to 200. A lane per output feature for down's short K with h staged in local memory: 16 us more at 1 row. Eight
+rows a down sub-group: spilled. The routing's dot product for the shared gate in the route's single work-group: 15 us
+(32 serial loads); in the prep work-groups beside it: none.
+
+End to end on one B60 (`xpu-serve bench`, the Qwen4 q4 pack, the median of the warm runs; main at 39032bb run in the
+same session, mia-main, against this branch, prefill / decode tok/s):
+
+| case | main | after |
+|---|---|---|
+| prompt 512 | 2,622 / 78.0 | 2,836 / 78.2 |
+| prompt 2,048 | 2,853 / 70.3 | 3,216 / 75.3 |
+| prompt 16K | 2,689 / 71.9 | 2,971 / 75.6 |
+| six chat prompts | 976 / 75.6 | 999 / 78.5 |
+| the same, MTP k = 2 | 893 / 98.6 (2.20 a verify) | 879 / 96.4 (2.15) |
+| three 16K prompts, MTP k = 2 | 2,154 / 87.6 (2.12) | 2,338 / 97.2 (2.20) |
+
+Prefill 1.08 to 1.13 times main; decode 1.00 to 1.07 (a decode step's device time, `XS_SYCL_PROFILE` after a
+512-token prompt: 9.91 to 9.20 ms, the MoE 3.4 to 2.9 ms of it; a 512-token prefill step 200.5 to 180.7 ms). With MTP
+the acceptance moved with the numerics (2.20 to 2.15 over the chat prompts, 2.12 to 2.20 over 16K ones), and the rate
+with it. Qwen3.5-4B and Qwen3.8-27B (two B60s) as on main within 1 %.
+
+Numerics of the model: KL of the Qwen4 q4 pack from the fp32 base over wiki at 512 (`/xs/q4/base/wiki512.base`) 0.09992
++- 0.00484 (main 0.09992); the same chunks in steps of 8 / 3 / 1 rows (the decode path, `perplexity --step`): main
+0.10036 / 0.10076 / 0.09719, after 0.10068 / 0.10046 / 0.09809 (+- 0.005). The q8 pack on two B60s: 0.02298 to 0.02180,
+in steps of 3 rows 0.02257 to 0.02309. Greedy text over four chat prompts departs at near ties (' provide' -0.843 /
+' write' -0.865 becomes -0.861 / -0.855; ' He' -0.755 / ' The' -0.765 becomes -0.760 / -0.759), one prompt as before.
+The tiny Qwen4 against transformers as on main (dense f32 passes; f16 and the sparse one as main, which the GPU's
+shapes do not take). The device suites pass at f16 and f32 (139 each).
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -417,8 +470,15 @@ Qwen4-35B-A3B's shapes), as on main. The device suites pass at f16 and f32.
   `GatedRead+Up`, `GatedDown`).
 - A plan's value can be f16 at one step size and f32 at another (`Plan::half_normed`): only for the normed streams,
   which the fused kernels alone read.
-- Next from the same comparison (each when measured): the drafter's 8-row attention on the flash kernel, the shared
-  expert as a routed expert, the two-stage lm_head, the vision tower's attention at head_dim 72; for the gated
+- A MoE block of Qwen4 or Qwen3.5's MoE is one op on a discrete card (`MoeBlock` in the profile; `plan_moe`), so a
+  change to blocks::moe can silently leave it (the device test `moe block as one op` builds it the same way).
+- Next for the MoE block (each when measured): the experts' GEMV at 3 to 8 rows of a slot on the matrix engines
+  (their slots compute every row in one DPAS; ours re-reads x per row past two), down's short K, a repack of the banks
+  into tiles their bodies take (it would serve the decode and prefill bodies both), W4A8 at prefill (a numerics
+  change: their 1.55 times at 2,048 rows), the gather of x at prefill (0.55 ms of a 2,048-row block: theirs reads x in
+  place by index), and `moe=block` measured on the Arc B390.
+- Next from the same comparison (each when measured): the drafter's 8-row attention on the flash kernel, the two-stage
+  lm_head, the vision tower's attention at head_dim 72; for the gated
   residual, the down and inject at 3 to 8 rows on a kernel without `xmx_prep`, and the many-row kernels' dequantizing
   (their int8 widening is cheaper); for the attention kernels, the gate in the merge or the finish, their int8 q.k on
   the codes, head dims 128 and 512, windows.

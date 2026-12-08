@@ -465,6 +465,15 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [ ] Qwen4's gated residual beyond: the down and the f16 inject at 1 to 8 rows as one launch without `xmx_prep`
       (12 to 22 us against Xenithium's 7 to 9), the many-row kernels' dequantizing (512 rows 2.1 times theirs), the
       f32 streams' passes
+- [x] Qwen4's mixture of experts as Xenithium's MoE block (2026-12-08, adapted, docs/decisions/0047): one route
+      launch, the step's experts listed once with the shared expert as one more slot, gate_up with the GLU in its
+      epilogue and down with the weights in its epilogue over the listed experts, a combine in pick order; past 8 rows
+      the shared expert's rows in the grouped GEMMs, h and y kept in the grouped order; found by the SYCL session's plan
+      (`plan_moe`), the graph unchanged. B60, a block: 1 / 3 / 8 rows 89.6 / 174 / 340 to 70.8 / 141 / 313 us, 2,048
+      rows 7.39 to 5.76 ms; Qwen4 q4 prefill 1.08 to 1.13 times, decode 1.00 to 1.07
+- [ ] The MoE block beyond: a slot's 3 to 8 rows in one DPAS (their gate_up and down 1.4 to 1.6 times faster at 3 to 8
+      rows), down's short K, the banks repacked into tiles at upload, W4A8 at prefill (a numerics change), x read in
+      place at prefill (its gather 0.55 ms of a 2,048-row block), `moe=block` measured on the Arc B390
 - [x] Qwen4 decode past 2,051 tokens: a SYCL plan per step length, not per cache length, with SparseAttention (a
       new plan was built at every decode step): 56 to 66 tok/s at 16k, 58 at 64k
 - [x] Qwen4 decode at long contexts: each group's indexer key kept in the indexer's slot from step to step, made
