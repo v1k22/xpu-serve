@@ -1,5 +1,12 @@
 // ExpertMatMul over a pack's q8 / q4 expert bank for many (token, expert) pairs on the matrix engines
 // (expert_gemm_quant): a grouped GEMM that reads the bank's codes where they are, with no f16 copy of the bank.
+// moe_block's two GEMMs past kMoeBlockRows rows (moe_gemm) run the same body over its (row, pick) pairs: the shared
+// expert's rows as one more expert beside the bank's, gate and up in one launch with silu(gate) * up in its epilogue
+// (h in f16 with its group sums, in the pairs' grouped order), and down reading h where it lies and leaving y there for
+// the block's combine; the pairs grouped once for both by one work-group (group_pairs). The ideas are Xenithium's
+// prefill MoE (src/kernels/moe/moe_rows.cpp, moe_rows_gu.cpp gate_up_both: the GLU epilogue, the list order kept
+// between the two GEMMs, a weighted combine; https://github.com/Niluthon/Xenithium, commit ab8e45b, Apache-2.0); the
+// code is ours.
 //
 // Before the GEMM, four small launches: the pairs counted by expert, one work-group scanning the counts into offsets
 // and a table of passes (up to kPassRows rows of one expert each), the pairs placed in expert order, and x gathered in
@@ -149,6 +156,55 @@ void place_pairs(sycl::queue& q, const I* idx, int64_t pairs, int64_t experts, i
     });
 }
 
+// The pairs grouped as count_experts, scan_experts and place_pairs do, in one work-group of kScanItems with the
+// counts and cursors in local memory (no atomics to device memory: one launch for a MoE block's both GEMMs).
+// idx [pairs] int32 ids in [0, E); order and place [pairs], the pass table as scan_experts writes it.
+void group_pairs(sycl::queue& q, const int32_t* idx, int64_t pairs, int64_t experts, int32_t* order, int32_t* place,
+                 int32_t* passes) {
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<int32_t, 1> counts(sycl::range<1>(static_cast<size_t>(experts)), cgh);
+        syclex::nd_launch(cgh, sycl::nd_range<1>(kScanItems, kScanItems), [=](sycl::nd_item<1> it) {
+            const auto g = it.get_group();
+            const auto lid = static_cast<int64_t>(it.get_local_linear_id());
+            using LocalRef = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                              sycl::access::address_space::local_space>;
+            for (int64_t e = lid; e < experts; e += kScanItems)
+                counts[e] = 0;
+            sycl::group_barrier(g);
+            for (int64_t p = lid; p < pairs; p += kScanItems)
+                LocalRef(counts[idx[p]]).fetch_add(1);
+            sycl::group_barrier(g);
+            int32_t row_base = 0, pass_base = 0;
+            for (int64_t e0 = 0; e0 < experts; e0 += kScanItems) {
+                const int64_t e = e0 + lid;
+                const int32_t c = e < experts ? counts[e] : 0;
+                const int32_t np = static_cast<int32_t>((c + kPassRows - 1) / kPassRows);
+                const int32_t first = row_base + sycl::exclusive_scan_over_group(g, c, sycl::plus<int32_t>());
+                const int32_t p0 = pass_base + sycl::exclusive_scan_over_group(g, np, sycl::plus<int32_t>());
+                if (e < experts) {
+                    for (int32_t j = 0; j < np; ++j) {
+                        int32_t* entry = passes + 1 + (p0 + j) * kPassFields;
+                        entry[0] = static_cast<int32_t>(e);
+                        entry[1] = first + j * kPassRows;
+                        entry[2] = std::min<int32_t>(kPassRows, c - j * kPassRows);
+                    }
+                }
+                row_base += sycl::reduce_over_group(g, c, sycl::plus<int32_t>());
+                pass_base += sycl::reduce_over_group(g, np, sycl::plus<int32_t>());
+                sycl::group_barrier(g);              // every item has read its count
+                if (e < experts) counts[e] = first;  // the expert's cursor
+            }
+            if (lid == 0) passes[0] = pass_base;
+            sycl::group_barrier(g);
+            for (int64_t p = lid; p < pairs; p += kScanItems) {
+                const int32_t pos = LocalRef(counts[idx[p]]).fetch_add(1);
+                order[pos] = static_cast<int32_t>(p);
+                place[p] = pos;
+            }
+        });
+    });
+}
+
 // xh [pairs, K] f16: row i is x's row of pair order[i] (x [T, K] by its token, or per_slot [T, S, K] by the pair) times
 // the AWQ input scales (or null), each 8 columns in a code dword's order (position 2 d + e holds column d + (perm / 2)
 // e of its run of `perm`, 8 at q4, 4 at q8); sums [pairs, 2 padded groups]: the f32 sum of each group's f16 values as
@@ -195,25 +251,58 @@ void gather_x(sycl::queue& q, const float* x, const float* in_scales, bool per_s
         });
 }
 
-template <QuantCode QC, int G>
-struct ExpertGemmQuant {
-    static constexpr bool Q4 = quant_nibbles(QC);
-    static constexpr bool BIAS = QC == QuantCode::Q4;
-    static constexpr int kCols = Q4 ? 2 * kStepBytes : kStepBytes;  // columns of a whole step
-
-    const half* xh;    // [pairs, K], the pairs in expert order
-    const half* sums;  // [pairs, 2 padded groups]
+// Where a lane's feature row lies: expert e's rows of the bank (per_expert a expert, from `offset`), or for e =
+// experts (the MoE block's shared expert, moe_gemm) row f of `alt`.
+struct ExpertRows {
+    QuantWeight bank, alt;
+    int64_t experts = 0, per_expert = 0, offset = 0;
+};
+struct RowRef {
     const uint8_t* codes;
     const half* scales;
     const half* biases;
+};
+
+// What a GEMM reads and writes: Plain, expert_gemm_quant's (x gathered with its sums, the outputs scattered to the
+// pairs' rows); Glu, moe_gemm's gate_up (gate and up rows by halves of the work-group's sub-groups, h = silu(gate) *
+// up in f16 in the grouped order, its columns in the order the down codes lie in a dword, and its sums per group as
+// gather_x writes x's); Ordered, moe_gemm's down (x = that h, read where it lies, the outputs in the grouped order).
+enum class GemmMode { Plain, Glu, Ordered };
+
+template <QuantCode QC, int G, GemmMode MODE>
+struct ExpertGemmQuant {
+    static constexpr bool Q4 = quant_nibbles(QC);
+    static constexpr bool BIAS = QC == QuantCode::Q4;
+    static constexpr bool GLU = MODE == GemmMode::Glu;
+    static constexpr int kCols = Q4 ? 2 * kStepBytes : kStepBytes;  // columns of a whole step
+    static constexpr int kWgFeatures = GLU ? kFeatures / 2 : kFeatures;  // a Glu work-group's halves share features
+
+    const half* xh;    // [pairs, K], the pairs in expert order
+    const half* sums;  // [pairs, 2 padded groups]
+    ExpertRows rows;   // Glu: the gate's
+    ExpertRows up;     // Glu: the up's
     const int32_t* order;
     const int32_t* passes;
-    float* out;
-    int64_t pairs, n, k, blocks;  // blocks: work-groups of a pass (its features kFeatures at a time)
+    float* out;   // Plain, Ordered: [pairs, N]
+    half* h;      // Glu: [pairs, N]
+    half* hsums;  // Glu: h's sums [pairs, 2 padded groups of N]
+    // Glu: the up halves' sums [8 sub-groups][kMaxMt 8 rows][16 lanes], then the gate halves' 16 columns' sums of h
+    // [8 sub-groups][kPassRows]
+    sycl::local_accessor<float, 1> slm;
+    int64_t pairs, n, k, blocks;  // blocks: work-groups of a pass (kWgFeatures at a time)
     bool vec_scales;              // a whole step's scales are aligned as a vector: K a multiple of kCols
+    int perm;                     // Glu: the down codes' run (8 at q4, 4 at q8)
 
     auto get(syclex::properties_tag) const {
         return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<256>};
+    }
+
+    static RowRef row_ref(const ExpertRows& r, int64_t expert, int64_t f, int64_t k) {
+        const bool alt = expert >= r.experts;
+        const QuantWeight& w = alt ? r.alt : r.bank;
+        const int64_t row = alt ? f : expert * r.per_expert + r.offset + f;
+        const half* scales = w.scales + row * (k / G);
+        return {w.codes + row * (Q4 ? k / 2 : k), scales, BIAS ? w.biases + row * (k / G) : scales};
     }
 
     // The B operand of 16 columns of a lane's feature from its code dwords `c` (Q4: two, Q8: four), each code as the
@@ -248,9 +337,9 @@ struct ExpertGemmQuant {
     };
 
     template <int COLS>
-    void load(int64_t row, int64_t kk, Weights<COLS>& w) const {
+    void load(const RowRef& rr, int64_t kk, Weights<COLS>& w) const {
         using W = Weights<COLS>;
-        const uint8_t* src = codes + row * (Q4 ? k / 2 : k) + (Q4 ? kk / 2 : kk);
+        const uint8_t* src = rr.codes + (Q4 ? kk / 2 : kk);
         if constexpr (W::kWords == 16) {
             const codes16_v v = *reinterpret_cast<const codes16_v*>(src);
 #pragma unroll
@@ -267,16 +356,16 @@ struct ExpertGemmQuant {
             for (int i = 0; i < 4; ++i)
                 w.c[i] = v[i];
         }
-        const int64_t at = row * (k / G) + kk / G;
+        const half* scales = rr.scales + kk / G;
         if (W::kGroups > 1 && vec_scales) {  // the step's groups in one load
-            const typename W::Groups sv = *reinterpret_cast<const typename W::Groups*>(scales + at);
+            const typename W::Groups sv = *reinterpret_cast<const typename W::Groups*>(scales);
 #pragma unroll
             for (int g = 0; g < W::kGroups; ++g)
                 w.sc[g] = 1024.0f * static_cast<float>(sycl::bit_cast<half>(sv[g]));
         } else {
 #pragma unroll
             for (int g = 0; g < W::kGroups; ++g)
-                w.sc[g] = 1024.0f * static_cast<float>(scales[at + g]);
+                w.sc[g] = 1024.0f * static_cast<float>(scales[g]);
         }
     }
 
@@ -347,24 +436,32 @@ struct ExpertGemmQuant {
         }
     }
 
+    // x's sums of groups [g0, g0 + 16) of the 8 rows of each tile from `first`, hi and lo, as A operands (lane l:
+    // group g0 + l): 2D block loads of the sums surface.
+    template <int MT>
+    void sum_tiles(int32_t first, int64_t g0, short8_v (&ahi)[MT], short8_v (&alo)[MT]) const {
+        const int64_t padded = padded_groups(k / G);
+        const int width = static_cast<int>(padded * 4) - 1;  // the sums as a [pairs, 2 padded] f16 surface
+        const int height = static_cast<int>(pairs) - 1;
+        const auto base = reinterpret_cast<long>(sums);
+        a_tiles<MT>(base, width, height, static_cast<int>(g0), first, ahi);
+        a_tiles<MT>(base, width, height, static_cast<int>(padded + g0), first, alo);
+    }
+
     // acc[mt] += sum over the groups of (b - 1024 s) xs (symmetric q4: b = -8 s; q8: the codes read as
     // 1 + (code + 128) / 1024, so -1152 s xs): sixteen groups a DPAS, both factors as f16 pairs hi + lo (the
     // product of the two lows left out).
     template <int MT>
-    void bias(int64_t row, int32_t first, float8_v (&acc)[MT]) const {
+    void bias(const RowRef& rr, int32_t first, float8_v (&acc)[MT]) const {
         const int64_t groups = k / G;
-        const int64_t padded = padded_groups(groups);
-        const int width = static_cast<int>(padded * 4) - 1;  // the sums as a [pairs, 2 padded] f16 surface
-        const int height = static_cast<int>(pairs) - 1;
-        const auto base = reinterpret_cast<long>(sums);
         for (int64_t g0 = 0; g0 < groups; g0 += 16) {
             // the sixteen groups' scales and biases: one load each when they lie whole in the row
             half s16[16], b16[16];
             if (groups % 16 == 0) {
                 typedef uint16_t u16x16 __attribute__((ext_vector_type(16)));
-                const u16x16 sh = *reinterpret_cast<const u16x16*>(scales + row * groups + g0);
+                const u16x16 sh = *reinterpret_cast<const u16x16*>(rr.scales + g0);
                 u16x16 bh = 0;
-                if constexpr (BIAS) bh = *reinterpret_cast<const u16x16*>(biases + row * groups + g0);
+                if constexpr (BIAS) bh = *reinterpret_cast<const u16x16*>(rr.biases + g0);
 #pragma unroll
                 for (int j = 0; j < 16; ++j) {
                     s16[j] = sycl::bit_cast<half>(sh[j]);
@@ -374,28 +471,27 @@ struct ExpertGemmQuant {
 #pragma unroll
                 for (int j = 0; j < 16; ++j) {
                     const bool in = g0 + j < groups;
-                    s16[j] = in ? scales[row * groups + g0 + j] : half(0.0f);
-                    b16[j] = in && BIAS ? biases[row * groups + g0 + j] : half(0.0f);
+                    s16[j] = in ? rr.scales[g0 + j] : half(0.0f);
+                    b16[j] = in && BIAS ? rr.biases[g0 + j] : half(0.0f);
                 }
             }
             int8_v bhi, blo;
 #pragma unroll
             for (int d = 0; d < 8; ++d) {
-                half h[2], l[2];
+                half hh[2], ll[2];
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                     const float sf = static_cast<float>(s16[2 * d + e]);
                     const float bc = QC == QuantCode::Q4      ? static_cast<float>(b16[2 * d + e]) - 1024.0f * sf
                                      : QC == QuantCode::Q4Sym ? -1032.0f * sf
                                                               : -1152.0f * sf;
-                    split_half(bc, static_cast<uint16_t>(k >> 40), h[e], l[e]);
+                    split_half(bc, static_cast<uint16_t>(k >> 40), hh[e], ll[e]);
                 }
-                bhi[d] = static_cast<int>(sycl::bit_cast<uint16_t>(h[0]) | (sycl::bit_cast<uint16_t>(h[1]) << 16));
-                blo[d] = static_cast<int>(sycl::bit_cast<uint16_t>(l[0]) | (sycl::bit_cast<uint16_t>(l[1]) << 16));
+                bhi[d] = static_cast<int>(sycl::bit_cast<uint16_t>(hh[0]) | (sycl::bit_cast<uint16_t>(hh[1]) << 16));
+                blo[d] = static_cast<int>(sycl::bit_cast<uint16_t>(ll[0]) | (sycl::bit_cast<uint16_t>(ll[1]) << 16));
             }
             short8_v ahi[MT], alo[MT];
-            a_tiles<MT>(base, width, height, static_cast<int>(g0), first, ahi);
-            a_tiles<MT>(base, width, height, static_cast<int>(padded + g0), first, alo);
+            sum_tiles<MT>(first, g0, ahi, alo);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 acc[mt] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(acc[mt], ahi[mt], bhi);
@@ -405,16 +501,10 @@ struct ExpertGemmQuant {
         }
     }
 
+    // acc[mt] (row 8 mt + r of the pass at element r) = the pass's rows of x times feature row `rr` over the whole K.
     template <int MT>
-    void pass(const sycl::nd_item<1>& it, int64_t expert, int32_t first, int rows) const {
-        const sycl::sub_group sg = it.get_sub_group();
-        const int lane = static_cast<int>(sg.get_local_linear_id());
-        const int sgid = static_cast<int>(sg.get_group_linear_id());
-        const int64_t n0 = (static_cast<int64_t>(it.get_group(0)) % blocks) * kFeatures + sgid * kSg;
-        if (n0 >= n) return;  // a sub-group of its own: no barrier waits for it
-        // this lane's row of the bank (features past N read the last one's and are not stored)
-        const int64_t row = expert * n + std::min<int64_t>(n0 + lane, n - 1);
-        float8_v acc[MT], dot[MT];
+    void gemm(const RowRef& rr, int32_t first, float8_v (&acc)[MT]) const {
+        float8_v dot[MT];
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             acc[mt] = 0.0f;
@@ -424,29 +514,111 @@ struct ExpertGemmQuant {
         const int64_t steps = k / kCols;
         if (steps > 0) {
             Weights<kCols> cur;
-            load(row, 0, cur);
+            load(rr, 0, cur);
             for (int64_t s = 0; s < steps; ++s) {
                 Weights<kCols> nxt;
-                if (s + 1 < steps) load(row, (s + 1) * kCols, nxt);
+                if (s + 1 < steps) load(rr, (s + 1) * kCols, nxt);
                 compute<MT>(cur, first, s * kCols, dot, acc);
                 cur = nxt;
             }
         }
         for (int64_t kk = steps * kCols; kk < k; kk += kTail) {  // the columns past them (K a multiple of kTail)
             Weights<kTail> w;
-            load(row, kk, w);
+            load(rr, kk, w);
             compute<MT>(w, first, kk, dot, acc);
         }
-        bias<MT>(row, first, acc);
-        // element r of acc[mt] at lane l: row 8 mt + r of the pass, feature n0 + l
-        const int64_t f = n0 + lane;
+        bias<MT>(rr, first, acc);
+    }
+
+    template <int MT>
+    void pass(const sycl::nd_item<1>& it, int64_t expert, int32_t first, int rows_in) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int64_t block = static_cast<int64_t>(it.get_group(0)) % blocks;
+        if constexpr (GLU) {
+            // sub-groups [0, kSgs / 2): gate features n0 + lane, the others the same features' up; every sub-group
+            // runs to the barrier (N a multiple of kWgFeatures)
+            const int half_id = sgid % (kSgs / 2);
+            const bool is_up = sgid >= kSgs / 2;
+            const int64_t n0 = block * kWgFeatures + half_id * kSg;
+            const int64_t f = n0 + lane;
+            float8_v acc[MT];
+            gemm<MT>(row_ref(is_up ? up : rows, expert, f, k), first, acc);
+            if (is_up) {
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) {
+                for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
-            for (int r = 0; r < kTm; ++r) {
-                const int pr = mt * kTm + r;
-                if (pr >= rows) break;
-                if (f < n) out[static_cast<int64_t>(order[first + pr]) * n + f] = acc[mt][r];
+                    for (int r = 0; r < kTm; ++r)
+                        slm[((half_id * kMaxMt + mt) * kTm + r) * kSg + lane] = acc[mt][r];
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            // h's column f at its place in a run of `perm` as the down codes lie in a dword (gather_x's order), and
+            // the 16 columns' sums of its f16 values per row into local memory
+            constexpr int kSums = kSgs / 2 * kMaxMt * kTm * kSg;  // where they start
+            const auto zero = static_cast<uint16_t>(k >> 40);
+            if (!is_up) {
+                const int64_t j = f % perm, run = perm / 2;
+                const int64_t at = f - j + 2 * (j % run) + j / run;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                    for (int r = 0; r < kTm; ++r) {
+                        const int pr = mt * kTm + r;
+                        if (pr >= rows_in) break;  // uniform across the work-group
+                        const float g = acc[mt][r];
+                        const float u = slm[((half_id * kMaxMt + mt) * kTm + r) * kSg + lane];
+                        const half hv = static_cast<half>(g / (1.0f + sycl::exp(-g)) * u);
+                        h[(first + pr) * n + at] = hv;
+                        const float v = static_cast<float>(
+                            sycl::bit_cast<half>(static_cast<uint16_t>(sycl::bit_cast<uint16_t>(hv) ^ zero)));
+                        const float sum16 = sycl::reduce_over_group(sg, v, sycl::plus<float>());
+                        if (lane == 0) slm[kSums + half_id * kPassRows + pr] = sum16;
+                    }
+                }
+            }
+            sycl::group_barrier(it.get_group());
+            // sub-group gi: group gi of the work-group's features, its 16 columns' sums added in column order, as f16
+            // hi + lo into h's sums surface (gather_x's form), a pass row a lane
+            constexpr int kWgGroups = kWgFeatures / G;
+            if (sgid < kWgGroups) {
+                const int64_t padded = padded_groups(n / G);
+                const int64_t g = block * kWgGroups + sgid;
+                for (int pr = lane; pr < rows_in; pr += kSg) {
+                    float total = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < G / kSg; ++j)
+                        total += slm[kSums + (sgid * (G / kSg) + j) * kPassRows + pr];
+                    half* row_sums = hsums + (first + pr) * 2 * padded;
+                    split_half(total, zero, row_sums[g], row_sums[padded + g]);
+                }
+            } else if (sgid == kWgGroups && block == 0) {  // the padding groups zero (bias() reads whole tiles)
+                const int64_t groups = n / G, padded = padded_groups(groups);
+                for (int pr = lane; pr < rows_in; pr += kSg) {
+                    half* row_sums = hsums + (first + pr) * 2 * padded;
+                    for (int64_t g = groups; g < padded; ++g)
+                        row_sums[g] = row_sums[padded + g] = half(0.0f);
+                }
+            }
+            return;
+        } else {
+            const int64_t n0 = block * kWgFeatures + sgid * kSg;
+            if (n0 >= n) return;  // a sub-group of its own: no barrier waits for it
+            // this lane's row (features past N read the last one's and are not stored)
+            const int64_t f = n0 + lane;
+            float8_v acc[MT];
+            gemm<MT>(row_ref(rows, expert, std::min<int64_t>(f, n - 1), k), first, acc);
+            // element r of acc[mt] at lane l: row 8 mt + r of the pass, feature n0 + l
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+                for (int r = 0; r < kTm; ++r) {
+                    const int pr = mt * kTm + r;
+                    if (pr >= rows_in) break;
+                    const int64_t row = MODE == GemmMode::Ordered ? first + pr : order[first + pr];
+                    if (f < n) out[row * n + f] = acc[mt][r];
+                }
             }
         }
     }
@@ -455,29 +627,73 @@ struct ExpertGemmQuant {
         const int64_t p = static_cast<int64_t>(it.get_group(0)) / blocks;
         if (p >= passes[0]) return;  // uniform across the work-group
         const int32_t* entry = passes + 1 + p * kPassFields;
-        const int rows = entry[2];
-        if (rows <= kTm) {
-            pass<1>(it, entry[0], entry[1], rows);
-        } else if (rows <= 2 * kTm) {
-            pass<2>(it, entry[0], entry[1], rows);
-        } else if (rows <= 4 * kTm) {
-            pass<4>(it, entry[0], entry[1], rows);
+        const int rows_in = entry[2];
+        if (rows_in <= kTm) {
+            pass<1>(it, entry[0], entry[1], rows_in);
+        } else if (rows_in <= 2 * kTm) {
+            pass<2>(it, entry[0], entry[1], rows_in);
         } else {
-            pass<kMaxMt>(it, entry[0], entry[1], rows);
+            pass<kMaxMt>(it, entry[0], entry[1], rows_in);
         }
     }
 };
 
-template <QuantCode QC, int G>
-void expert_gemm_quant_t(sycl::queue& q, const half* xh, const half* sums, const QuantWeight& w, const int32_t* order,
-                         const int32_t* passes, float* out, int64_t pairs, int64_t experts, int64_t n, int64_t k) {
-    using K = ExpertGemmQuant<QC, G>;
-    const int64_t blocks = ceil_div(n, kFeatures);
+template <QuantCode QC, int G, GemmMode MODE>
+void expert_gemm_quant_t(sycl::queue& q, const half* xh, const half* sums, const ExpertRows& rows, const ExpertRows& up,
+                         const int32_t* order, const int32_t* passes, float* out, half* h, half* hsums, int64_t pairs,
+                         int64_t experts, int64_t n, int64_t k, int perm) {
+    using K = ExpertGemmQuant<QC, G, MODE>;
+    const int64_t blocks = ceil_div(n, K::kWgFeatures);
     const auto wgs = static_cast<size_t>(max_passes(pairs, experts) * blocks);
-    syclex::nd_launch(
-        q, sycl::nd_range<1>(wgs * kSgs * kSg, kSgs * kSg),
-        K{xh, sums, w.codes, w.scales, w.biases, order, passes, out, pairs, n, k, blocks, k % K::kCols == 0});
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> slm(
+            sycl::range<1>(MODE == GemmMode::Glu ? static_cast<size_t>(kSgs / 2 * (kMaxMt * kTm * kSg + kPassRows))
+                                                 : 1),
+            cgh);
+        syclex::nd_launch(
+            cgh, sycl::nd_range<1>(wgs * kSgs * kSg, kSgs * kSg),
+            K{xh, sums, rows, up, order, passes, out, h, hsums, slm, pairs, n, k, blocks, k % K::kCols == 0, perm});
+    });
 }
+
+// Calls f.template operator()<QC, G>() for w's codes and group (32, 64 or 128).
+template <typename F>
+void gemm_dispatch(const QuantWeight& w, F&& f) {
+    const auto by_group = [&]<QuantCode QC>() {
+        switch (w.group) {
+            case 32:
+                return f.template operator()<QC, 32>();
+            case 64:
+                return f.template operator()<QC, 64>();
+            default:
+                return f.template operator()<QC, 128>();
+        }
+    };
+    switch (quant_code(w)) {
+        case QuantCode::Q8:
+            return by_group.template operator()<QuantCode::Q8>();
+        case QuantCode::Q4:
+            return by_group.template operator()<QuantCode::Q4>();
+        case QuantCode::Q4Sym:
+            return by_group.template operator()<QuantCode::Q4Sym>();
+    }
+}
+
+// moe_gemm's scratch: the grouping of expert_gemm_quant (x gathered in f16 with its sums), each pair's place in the
+// grouped order, h [pairs, I] f16 with its 16 columns' sums [pairs, I / 16], y [pairs, H].
+struct MoeScratch {
+    Scratch group;
+    size_t place, h, hsum, y, bytes;
+    MoeScratch(const MoeBlockWeights& w, int64_t pairs) : group(pairs, w.experts + 1, w.hidden, w.gate_up.group) {
+        const auto align = [](size_t v) { return (v + 63) / 64 * 64; };
+        const auto p = static_cast<size_t>(pairs);
+        place = group.bytes;
+        h = place + align(p * sizeof(int32_t));
+        hsum = h + align(p * static_cast<size_t>(w.inter) * sizeof(half));
+        y = hsum + align(p * 2 * static_cast<size_t>(padded_groups(w.inter / w.gate_up.group)) * sizeof(half));
+        bytes = y + align(p * static_cast<size_t>(w.hidden) * sizeof(float));
+    }
+};
 
 }  // namespace
 
@@ -514,29 +730,58 @@ void expert_gemm_quant(sycl::queue& q, const float* x, bool per_slot, const Quan
     scan_experts(q, counts, experts, offsets, passes);
     place_pairs(q, idx, pairs, experts, offsets, order);
     gather_x(q, x, w.input_scales, per_slot, slots, order, pairs, k, w.group, w.q4 ? 8 : 4, xh, sums);
-    const auto run = [&]<QuantCode QC>() {
-        switch (w.group) {
-            case 32:
-                return expert_gemm_quant_t<QC, 32>(q, xh, sums, w, order, passes, out, pairs, experts, n, k);
-            case 64:
-                return expert_gemm_quant_t<QC, 64>(q, xh, sums, w, order, passes, out, pairs, experts, n, k);
-            default:
-                return expert_gemm_quant_t<QC, 128>(q, xh, sums, w, order, passes, out, pairs, experts, n, k);
-        }
-    };
-    switch (quant_code(w)) {
-        case QuantCode::Q8:
-            return run.template operator()<QuantCode::Q8>();
-        case QuantCode::Q4:
-            return run.template operator()<QuantCode::Q4>();
-        case QuantCode::Q4Sym:
-            return run.template operator()<QuantCode::Q4Sym>();
-    }
+    ExpertRows rows;
+    rows.bank = w;
+    rows.experts = experts;
+    rows.per_expert = n;
+    gemm_dispatch(w, [&]<QuantCode QC, int G>() {
+        expert_gemm_quant_t<QC, G, GemmMode::Plain>(q, xh, sums, rows, rows, order, passes, out, nullptr, nullptr,
+                                                    pairs, experts, n, k, 0);
+    });
 }
 
 template void expert_gemm_quant<int32_t>(sycl::queue&, const float*, bool, const QuantWeight&, const int32_t*, float*,
                                          int64_t, int64_t, int64_t, int64_t, int64_t, void*);
 template void expert_gemm_quant<int64_t>(sycl::queue&, const float*, bool, const QuantWeight&, const int64_t*, float*,
                                          int64_t, int64_t, int64_t, int64_t, int64_t, void*);
+
+size_t moe_gemm_scratch(const MoeBlockWeights& w, int64_t pairs) {
+    return MoeScratch(w, pairs).bytes;
+}
+
+MoeGemmOut moe_gemm(sycl::queue& q, const float* x, const int32_t* idx, const MoeBlockWeights& w, int64_t rows,
+                    int64_t slots, void* scratch) {
+    const int64_t pairs = rows * slots, experts = w.experts + 1;  // the shared expert's id: w.experts
+    const MoeScratch at(w, pairs);
+    char* base = static_cast<char*>(scratch);
+    auto* order = reinterpret_cast<int32_t*>(base + at.group.order);
+    auto* passes = reinterpret_cast<int32_t*>(base + at.group.passes);
+    auto* xh = reinterpret_cast<half*>(base + at.group.x);
+    auto* sums = reinterpret_cast<half*>(base + at.group.sums);
+    auto* place = reinterpret_cast<int32_t*>(base + at.place);
+    auto* h = reinterpret_cast<half*>(base + at.h);
+    auto* hsums = reinterpret_cast<half*>(base + at.hsum);
+    auto* y = reinterpret_cast<float*>(base + at.y);
+    group_pairs(q, idx, pairs, experts, order, place, passes);
+    const int perm = w.gate_up.q4 ? 8 : 4;
+    gather_x(q, x, nullptr, false, slots, order, pairs, w.hidden, w.gate_up.group, perm, xh, sums);
+    ExpertRows gate, up, down;
+    gate.bank = up.bank = w.gate_up;
+    gate.alt = w.shared_gate;
+    up.alt = w.shared_up;
+    gate.experts = up.experts = down.experts = w.experts;
+    gate.per_expert = up.per_expert = 2 * w.inter;
+    up.offset = w.inter;
+    down.bank = w.down;
+    down.alt = w.shared_down;
+    down.per_expert = w.hidden;
+    gemm_dispatch(w.gate_up, [&]<QuantCode QC, int G>() {
+        expert_gemm_quant_t<QC, G, GemmMode::Glu>(q, xh, sums, gate, up, order, passes, nullptr, h, hsums, pairs,
+                                                  experts, w.inter, w.hidden, perm);
+        expert_gemm_quant_t<QC, G, GemmMode::Ordered>(q, h, hsums, down, down, order, passes, y, nullptr, nullptr,
+                                                      pairs, experts, w.hidden, w.inter, 0);
+    });
+    return {y, place};
+}
 
 }  // namespace xs::sycl_be

@@ -736,9 +736,12 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   (`src/backend/sycl/attention/sycl_paged_attention.cpp`) from its grouped GQA decode kernel and its merge
   (`gqa_seg.hpp`, `gqa.cpp`) and prefill (`src/backend/sycl/attention/sycl_flash256_attention.cpp`) from its flash
   body (`gqa_fa.cpp`); so is Qwen4's gated residual as a few fused kernels a branch
-  (`src/backend/sycl/residual/sycl_gated_residual.cpp`), from its hyper-connection mixer (`hc_fused.cpp`, `hc.cpp`).
-  The adapted files keep the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list
-  of what was adapted and changed.
+  (`src/backend/sycl/residual/sycl_gated_residual.cpp`), from its hyper-connection mixer (`hc_fused.cpp`, `hc.cpp`);
+  and a mixture-of-experts block of a softmax router and a shared expert as a few launches
+  (`src/backend/sycl/moe/sycl_moe_block.cpp`), from its decode MoE block (`moe.cpp`), the shared expert run as one
+  more expert and the prefill GEMMs' order kept between them after its prefill block (`moe_rows.cpp`,
+  `moe_rows_gu.cpp`). The adapted files keep the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`,
+  `NOTICE` and the list of what was adapted and changed.
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

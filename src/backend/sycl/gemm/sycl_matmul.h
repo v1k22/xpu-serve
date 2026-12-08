@@ -42,6 +42,7 @@ struct QuantMatmulPlan {  // what the device favours, set once per session
     int64_t tiled_rows = 0;     // quant_gemm_tiled up to this many rows (0: never)
     int64_t compute_units = 0;  // the matrix-engine kernels' split of K
     bool block_float = false;   // GGUF block-format weights are decoded to floats as they are uploaded
+    bool moe_block = false;     // a MoE block whose weights moe_block takes runs as its launches (plan_moe)
 };
 // The path for these shapes and this weight (x assumed 64-byte aligned; matmul_quant falls back to Dequant if not).
 QuantPath quant_path(int64_t m, int64_t n, int64_t k, const QuantWeight& w, const QuantMatmulPlan& plan);

@@ -31,6 +31,10 @@ struct Env {
     double rtol = 1e-5;
     double mm_atol = 1e-5;  // ops with an inner product over weights (expert matmuls, the block)
     double mm_rtol = 1e-4;
+    // moe_block_fused: the error allowed (max |a - e| / max |e|); and, where the backend runs the block as one op,
+    // a compile that runs the graph's ops instead (it must match the reference too)
+    double block_rel = 2e-5;
+    std::function<std::unique_ptr<Session>(const Graph&, const WeightStore&)> compile_ops;
 };
 
 inline TensorMap run(const Env& env, const Graph& g, const WeightStore& w, const TensorMap& inputs) {
@@ -567,6 +571,162 @@ inline void moe_selection_bias(const Env& env, bool scaled = false) {
     if (scaled) {  // and: the bank's factor left out; the two factors exchanged
         CHECK_FALSE(all_close(out, expected_with(true, false, false, ones, out_scale), env.mm_atol, env.mm_rtol));
         CHECK_FALSE(all_close(out, expected_with(true, false, false, out_scale, bank_scale), env.mm_atol, env.mm_rtol));
+    }
+}
+
+// The MoE block as Qwen4 and Qwen3.5's mixtures of experts build it: a softmax router renormalized over its top k,
+// the gate and up banks fused (gate rows first), a shared expert weighed by sigmoid(x . w) (or none), every expert
+// weight a pack's q4 / q8 of one format and group; decode rows, a verify's and prefill chunks in one session, against
+// fp64 over the weights' values (what the SYCL session runs as moe_block), the same bits twice; with env.compile_ops,
+// the graph's ops as well. Planted: the shared expert unweighed; the routed weights not renormalized.
+struct FusedCase {
+    DType format;
+    int64_t group, experts, top_k, hidden, inter;
+    bool shared;
+    std::vector<int64_t> tokens;
+};
+
+inline double max_rel(const HostTensor& actual, const Tensor64& expected) {
+    double scale = 0;
+    for (const double e : expected.data)
+        scale = std::max(scale, std::abs(e));
+    return max_abs_diff(actual, expected) / std::max(scale, 1e-30);
+}
+
+inline void moe_block_fused(const Env& env, const FusedCase& c) {
+    CAPTURE(dtype_name(c.format));
+    CAPTURE(c.group);
+    CAPTURE(c.experts);
+    CAPTURE(c.top_k);
+    CAPTURE(c.hidden);
+    CAPTURE(c.inter);
+    CAPTURE(c.shared);
+    const int64_t experts = c.experts, top_k = c.top_k, hidden = c.hidden, inter = c.inter;
+    TensorRng rng(static_cast<uint32_t>(41 + experts + top_k + hidden / 64 + inter / 32 + c.group));
+    MemoryWeights w;
+    const float s_in = 1.0f / std::sqrt(static_cast<float>(hidden));
+    const float s_mid = 1.0f / std::sqrt(static_cast<float>(inter));
+    const auto quantized = [&](const std::string& name, const Dims& shape, float range) {
+        const HostTensor dense = rng.uniform(DType::F32, shape, range);
+        w.add_quantized(name, quant::quantize(dense.view(), c.format, c.group));
+    };
+    w.add("router", rng.uniform(DType::F32, {experts, hidden}, 8.0f * s_in));
+    quantized("gate_up", {experts, 2 * inter, hidden}, 2.0f * s_in);
+    quantized("down", {experts, hidden, inter}, s_mid);
+    if (c.shared) {
+        quantized("s_gate", {inter, hidden}, 2.0f * s_in);
+        quantized("s_up", {inter, hidden}, 2.0f * s_in);
+        quantized("s_down", {hidden, inter}, s_mid);
+        w.add("s_gg", rng.uniform(DType::F32, {1, hidden}, 2.0f * s_in));
+    }
+    Graph g;
+    blocks::MoeSpec spec;
+    spec.experts = experts;
+    spec.top_k = top_k;
+    blocks::MoeParts parts;
+    parts.router = g.weight(w, "router");
+    parts.gate_up = g.weight(w, "gate_up");
+    parts.down = g.weight(w, "down");
+    if (c.shared) {
+        parts.shared_gate = blocks::matmul_by(g, g.weight(w, "s_gate"));
+        parts.shared_up = blocks::matmul_by(g, g.weight(w, "s_up"));
+        parts.shared_down = blocks::matmul_by(g, g.weight(w, "s_down"));
+        parts.shared_expert_gate = g.weight(w, "s_gg");
+    }
+    g.output("out", blocks::moe(g, g.input("x", DType::F32, {kT, hidden}), spec, parts));
+    const std::unique_ptr<Session> session = env.compile(g, w);
+    const std::unique_ptr<Session> ops = env.compile_ops ? env.compile_ops(g, w) : nullptr;
+
+    const Tensor64 router_w = to_f64(w.tensor("router")), bank = to_f64(w.tensor("gate_up"));
+    const Tensor64 down = to_f64(w.tensor("down"));
+    const auto silu = [](double v) { return v / (1.0 + std::exp(-v)); };
+    for (const int64_t tokens : c.tokens) {
+        CAPTURE(tokens);
+        // Tokens whose k-th and (k+1)-th logits are within 0.05 are drawn again (a near tie may pick either at f16).
+        HostTensor x = rng.uniform(DType::F32, {tokens, hidden});
+        std::vector<std::vector<std::pair<double, int64_t>>> ranked(static_cast<size_t>(tokens));
+        for (int64_t t = 0; t < tokens; ++t) {
+            for (int attempt = 0;; ++attempt) {
+                REQUIRE(attempt < 200);
+                auto& row = ranked[static_cast<size_t>(t)];
+                row.clear();
+                for (int64_t e = 0; e < experts; ++e) {
+                    double logit = 0;
+                    for (int64_t k = 0; k < hidden; ++k)
+                        logit += router_w[e * hidden + k] * x.data<float>()[t * hidden + k];
+                    row.emplace_back(logit, e);
+                }
+                std::sort(row.begin(), row.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                if (top_k == experts ||
+                    row[static_cast<size_t>(top_k - 1)].first - row[static_cast<size_t>(top_k)].first > 0.05)
+                    break;
+                const HostTensor redraw = rng.uniform(DType::F32, {1, hidden});
+                std::copy(redraw.data<float>(), redraw.data<float>() + hidden, x.data<float>() + t * hidden);
+            }
+        }
+        TensorMap out, again;
+        session->run({{"x", x}}, out);
+        session->run({{"x", x}}, again);
+        // fp64: the picks' softmax weights renormalized (`norm`), their experts, the shared expert (weighed or not)
+        const Tensor64 x64 = to_f64(x);
+        const auto expected = [&](bool norm, bool weigh_shared) {
+            Tensor64 result({tokens, hidden});
+            for (int64_t t = 0; t < tokens; ++t) {
+                const auto& row = ranked[static_cast<size_t>(t)];
+                double z = 0, picked = 0;
+                for (const auto& [logit, e] : row)
+                    z += std::exp(logit - row[0].first);
+                for (int64_t j = 0; j < top_k; ++j)
+                    picked += std::exp(row[static_cast<size_t>(j)].first - row[0].first);
+                for (int64_t j = 0; j < top_k; ++j) {
+                    const int64_t e = row[static_cast<size_t>(j)].second;
+                    const double wj = std::exp(row[static_cast<size_t>(j)].first - row[0].first) / (norm ? picked : z);
+                    std::vector<double> h(static_cast<size_t>(inter));
+                    for (int64_t n = 0; n < inter; ++n) {
+                        double gate = 0, up = 0;
+                        for (int64_t k = 0; k < hidden; ++k) {
+                            gate += bank[(e * 2 * inter + n) * hidden + k] * x64[t * hidden + k];
+                            up += bank[(e * 2 * inter + inter + n) * hidden + k] * x64[t * hidden + k];
+                        }
+                        h[static_cast<size_t>(n)] = silu(gate) * up;
+                    }
+                    for (int64_t k = 0; k < hidden; ++k) {
+                        double y = 0;
+                        for (int64_t n = 0; n < inter; ++n)
+                            y += down[(e * hidden + k) * inter + n] * h[static_cast<size_t>(n)];
+                        result[t * hidden + k] += wj * y;
+                    }
+                }
+            }
+            if (c.shared) {
+                const Tensor64 sg = ref::map(ref::matmul(x64, to_f64(w.tensor("s_gate"))), silu);
+                const Tensor64 su = ref::matmul(x64, to_f64(w.tensor("s_up")));
+                const Tensor64 s = ref::matmul(ref::broadcast(sg, su, [](double a, double b) { return a * b; }),
+                                               to_f64(w.tensor("s_down")));
+                const Tensor64 gg = ref::matmul(x64, to_f64(w.tensor("s_gg")));
+                for (int64_t t = 0; t < tokens; ++t) {
+                    const double gate_t = weigh_shared ? 1.0 / (1.0 + std::exp(-gg[t])) : 1.0;
+                    for (int64_t k = 0; k < hidden; ++k)
+                        result[t * hidden + k] += gate_t * s[t * hidden + k];
+                }
+            }
+            return result;
+        };
+        const HostTensor& got = out.at("out");
+        const double rel = max_rel(got, expected(true, true));
+        CAPTURE(rel);
+        CHECK(rel < env.block_rel);
+        CHECK(max_rel(got, expected(false, true)) > 10 * env.block_rel);
+        if (c.shared) CHECK(max_rel(got, expected(true, false)) > 10 * env.block_rel);
+        const HostTensor& twice = again.at("out");
+        CHECK(std::memcmp(got.data<float>(), twice.data<float>(), static_cast<size_t>(got.numel()) * sizeof(float)) ==
+              0);
+        if (ops != nullptr) {
+            TensorMap by_ops;
+            ops->run({{"x", x}}, by_ops);
+            const HostTensor& o = by_ops.at("out");
+            CHECK(max_rel(o, expected(true, true)) < env.block_rel);
+        }
     }
 }
 

@@ -1,8 +1,9 @@
 #pragma once
 
 // The mixture-of-experts family of the SYCL backend's kernels: ExpertMatMul's GEMVs over a float or quantized bank,
-// the grouping of (token, slot) pairs by expert that the grouped paths share, and the grouped GEMM over a pack's
-// bank on the matrix engines (expert_gemm_quant). moe/sycl_expert_matmul.h picks among them.
+// the grouping of (token, slot) pairs by expert that the grouped paths share, the grouped GEMM over a pack's bank on
+// the matrix engines (expert_gemm_quant), and a whole MoE block of a softmax router and a shared expert run as a few
+// launches (moe_block, sycl_moe_block.cpp). moe/sycl_expert_matmul.h picks among the ExpertMatMul paths.
 
 #include <cstddef>
 #include <cstdint>
@@ -70,5 +71,56 @@ size_t expert_gemm_quant_scratch(int64_t pairs, int64_t experts, int64_t k, int6
 template <typename I>
 void expert_gemm_quant(sycl::queue& q, const float* x, bool per_slot, const QuantWeight& w, const I* idx, float* out,
                        int64_t tokens, int64_t slots, int64_t experts, int64_t n, int64_t k, void* scratch);
+
+// ---- A whole MoE block (sycl_moe_block.cpp; the session's plan_moe finds blocks::moe's ops in a program) ----
+//
+// out [T, H] = sum over the k experts a row picks of w_j y_j, plus sigmoid(x . w_s) y_shared when there is a shared
+// expert, where the picks are TopK(Softmax(logits), k) (ties to the lower index), w_j their probabilities divided by
+// their sum, and y_e = down_e(silu(gate_e(x)) * up_e(x)) with gate_e and up_e the rows of the fused bank [E, 2 I, H]
+// (gate rows first). The shared expert (gate and up [I, H], down [H, I]) runs as one more expert, E, beside the routed
+// ones in the same launches. Reads x [T, H] and the router's logits [T, E] (f32); the weights a pack's q8 / q4 (affine
+// or symmetric) of one format and group (32, 64 or 128), without AWQ input scales.
+//   - Up to kMoeBlockRows rows (a decode step, a speculative verify): one route launch (each row's picks and weights,
+//     the step's experts each listed once with the rows that picked it, the shared one last; the shared gate logit's
+//     parts), gate_up over the listed experts (every row that picked one in each pass over its codes, silu(gate) * up
+//     in the epilogue), down likewise times each row's weight, and a combine per row in its picks' order, the shared
+//     expert last. An expert two rows share is read once; x and h in f32, the GEMV's arithmetic.
+//   - Past them: the route by rows, the (row, pick) pairs and each row's shared pair grouped by expert, gate_up and
+//     down as expert_gemm_quant's grouped GEMMs in the pairs' grouped order (h in f16, no gather or scatter between
+//     them; x and h enter the matrix engines in f16), and the combine reading each row's pairs where the grouping put
+//     them.
+// No float atomics: every output element is one lane's sum in a fixed order, the same bits run to run.
+inline constexpr int64_t kMoeBlockRows = 8;
+inline constexpr int64_t kMoeBlockMaxTopK = 16;
+inline constexpr int64_t kMoeBlockMaxExperts = 512;
+struct MoeBlockWeights {
+    QuantWeight gate_up;  // [E, 2 I, H]
+    QuantWeight down;     // [E, H, I]
+    QuantWeight shared_gate, shared_up, shared_down;  // [I, H], [I, H], [H, I]; shared_gate.codes null: none
+    const void* shared_logit = nullptr;  // [H]: the shared expert's weight is sigmoid(x . shared_logit); null: 1
+    bool shared_logit_f16 = false;       // f16, else f32
+    int64_t experts = 0, inter = 0, hidden = 0, top_k = 0;
+    bool shared() const { return shared_gate.codes != nullptr; }
+};
+// Whether moe_block takes these weights (and, `rows` > kMoeBlockRows, that many rows): the formats above, H and I
+// multiples of 256, E up to kMoeBlockMaxExperts, k up to kMoeBlockMaxTopK, the codes 64-byte aligned.
+bool moe_block_fits(const MoeBlockWeights& w, int64_t rows);
+size_t moe_block_scratch(const MoeBlockWeights& w, int64_t rows);
+// `scratch`: moe_block_scratch(w, rows) bytes, 64-byte aligned; x 16-byte aligned.
+void moe_block(sycl::queue& q, const float* x, const float* logits, const MoeBlockWeights& w, float* out, int64_t rows,
+               void* scratch);
+
+// The grouped GEMMs of moe_block past kMoeBlockRows rows (sycl_expert_gemm.cpp) over its (row, slot) pairs, whose
+// expert ids idx [rows, slots] (E: the shared expert) the route wrote: the pairs grouped by expert into passes, x
+// gathered in that order, gate_up writing h [pairs, I] in f16 in that order with silu(gate) * up in its epilogue (and
+// its sums per group), down reading it there and writing y [pairs, H] in f32 in that order; place [pairs]: where each
+// pair's row of y is. `scratch`: moe_gemm_scratch bytes, 64-byte aligned; y and place point into it.
+struct MoeGemmOut {
+    const float* y = nullptr;
+    const int32_t* place = nullptr;
+};
+size_t moe_gemm_scratch(const MoeBlockWeights& w, int64_t pairs);
+MoeGemmOut moe_gemm(sycl::queue& q, const float* x, const int32_t* idx, const MoeBlockWeights& w, int64_t rows,
+                    int64_t slots, void* scratch);
 
 }  // namespace xs::sycl_be

@@ -1,7 +1,8 @@
 # 0047: Kernels adopted from Xenithium
 
-Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-07) and Qwen4's gated residual
-(2026-12-08); the other families to follow, each with its own measurement
+Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-07), Qwen4's gated residual
+(2026-12-08) and the mixture-of-experts block (2026-12-08); the other families to follow, each with its own
+measurement
 
 ## Context
 
@@ -175,6 +176,66 @@ rate); one K split for the decode up GEMM (theirs 1, 2 or 4); the sigmoid and si
 reciprocal; the down GEMM's x staged in local memory per work-group (each sub-group loading its own tiles, 17 of them
 read x 17 times through the caches and took longer) and 64 rows a work-group (32 took 1.25 times as long); no silu
 in the down's sum (the up kernel forms it); no cards, owner sums, row parts or W8A8.
+
+### The mixture-of-experts block: adopted (structure); our expert GEMV body kept
+
+Qwen4-35B-A3B's MoE (256 experts of 512, top 8, a shared expert of 512 weighed by sigmoid(x . w), hidden 2048, 40
+layers) was our largest decode cost. blocks::moe ran it as the graph's ops: the router's MatMul, Softmax, TopK, the
+renormalizing ReduceSum and Div, the gate|up ExpertMatMul, the GLU over its two slices, the down ExpertMatMul, the
+weights' Mul and the ReduceSum over k, then the shared expert's own gate and up GEMV, its GLU, its down GEMV, its gate's
+GEMV and an elementwise program: 15 to 16 launches at decode, every (token, expert) pair reading its expert itself.
+Xenithium's decode block (`moe.cpp`, `moe_decode`) is five: the router, one route launch (top k, the softmax over the
+picks, the step's experts listed once with the rows that picked them), gate_up and down over the listed experts with
+the shared expert as one more slot, and a weighted combine. On one B60 ours took 1.45 to 1.81 times theirs at 1 to 8
+rows; at prefill 1.32 to 1.42 times their W4A16 block (`moe_rows.cpp`, `moe_rows_gu.cpp`).
+
+`src/backend/sycl/moe/sycl_moe_block.cpp` (`moe_block`) takes their structure:
+
+- **One route launch** (their `route`): a sub-group a row ranks the softmax probabilities (ties to the lower id, as
+  TopK(Softmax) does: f32 values, a maximum then a minimum over the lanes that hold it, where theirs ranks bf16 logits
+  in one 32-bit key) and renormalizes the picks; the step's experts are listed once in ascending id with the rows that
+  picked them (their presence bitmap and popcounts), the shared expert as the last slot. Further work-groups of the
+  launch make the shared gate logit's parts (its dot product with x by 256 columns), which down adds up in order.
+- **The shared expert as one more expert**: its gate, up and down weights (a pack's q4 / q8 of the banks' format) are
+  read where they are for the slot whose expert id is E; no copy, no change to the pack. Its gate row is not appended
+  to the router: the router stays the graph's MatMul (and its convert and GPTQ taps), the shared logit a dot product.
+- **gate_up and down over the listed experts**: a work-group per (slot, block of features), every row that picked the
+  slot read with each chunk of the expert's codes, so an expert two rows share is read once; silu(gate) * up in
+  gate_up's epilogue (a sub-group makes two features from their gate and up rows); the routed weights and the shared
+  gate in down's epilogue, so the combine adds each row's slots in its pick order, the shared expert last.
+- **Past 8 rows** (prefill, a long verify): the route by rows writes each row's picks with the shared expert as expert
+  E; our grouped GEMM (`sycl_expert_gemm.cpp`, `moe_gemm`) takes the (row, pick) pairs grouped by one work-group in
+  local memory, the shared expert's rows as one more expert, gate and up in one launch with the GLU in its epilogue (h
+  in f16 with its group sums, as `gather_x` writes x's), h and y left in the grouped order between the two GEMMs (no
+  scatter back and gather again), and a combine by rows that reads each row's pairs where the grouping put them (the
+  ideas of their `moe_rows_gu.cpp` `gate_up_both` and `moe_rows.cpp`; the code is ours).
+
+**Their gate_up and down bodies were not ported, by measurement.** They read 1 KB W4 tiles laid out for them, a
+lane per output feature (the DPAS B operand). Ported to our layout (a pack's row-major q4 / q8, every lane its own
+feature's codes as DPAS operands, x and h in f16 by a lane layout), the gate_up launch took 40 us at 1 row and 266 us at
+8 rows even with the arithmetic removed (the loads alone): a lane reads 128 bytes of its row a step, 16 rows 1 KB apart,
+which streams our banks at 220 to 300 GB/s. Our GEMV body (`sycl_gemv_rows.h`, the expert GEMVs' own: lanes along K,
+256 contiguous bytes of a row a load) streams them at 340 GB/s and more, and over every row of a slot it reads each
+chunk of codes once. So the slots run on it, in f32 (x and h as the graph's ExpertMatMul has them: the same numerics as
+before at decode). A repack of the banks into tiles at upload (theirs) would serve both bodies, and the prefill GEMM
+reads the row-major layout too; left for later.
+
+How it runs: `plan_moe` (sycl_backend.cpp, beside plan_gated_residual) finds blocks::moe's ops in a program, from
+TopK(Softmax(logits)) to the block's output (the Add of the shared expert, or the routed ReduceSum), every intermediate
+read by nothing else; those ops are skipped and the output node runs moe_block (reads_: x and the logits). The graph
+stays as the model builds it: convert's formats and GPTQ's taps see the banks, cpu-ref runs every op. What it serves:
+f16 sessions on a device with the matrix engines, by default a discrete card (`--backend-opt moe=auto|block|ops`);
+banks fused gate|up (gate rows first) with a softmax router renormalized over its top k (up to 16 of up to 512 experts),
+SwiGLU experts, the shared expert (or none) in the banks' format; a pack's q4 (affine or symmetric) or q8 with groups of
+32, 64 or 128, no AWQ input scales; H and I multiples of 256. Qwen4-35B-A3B and Qwen3.6-35B-A3B have it; GGUF
+block-format banks, Inkling 2 (a selection bias, interleaved rows), Gemma 4 (its router input, per-expert scales,
+GeGLU) and f32 sessions keep the graph's ops. On the Arc B390 the graph's ops stay by default: its caches serve an
+expert two rows share, and its expert GEMVs were faster than Xenithium's at one row; `moe=block` there is unmeasured.
+
+Changes from theirs: see the file's header and third_party/xenithium/README.md (f32 ranking of the probabilities, the
+shared logit outside the router, our GEMV body over our layout in f32, the weights in down's epilogue, SIMT in place
+of ESIMD; no cards, CPU path, rotation, W4A8, row packs or hit counts; W4A8 at prefill is a numerics change left for
+later).
 
 ## Measured
 

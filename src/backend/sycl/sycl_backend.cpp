@@ -311,13 +311,18 @@ constexpr int64_t kFewTokens = 8;
 
 // How quantized matmuls run (the GEMV option: auto, vector = the GEMV only, xmx = its matrix-engine version from one
 // row, where it fits; few_rows: the most rows quant_gemm takes, tiled_rows: the most quant_gemm_tiled takes past
-// them, each the device's own choice when negative).
+// them, each the device's own choice when negative; moe: auto, block = sycl_be::moe_block wherever it fits, ops = the
+// graph's ops). moe_block needs the matrix engines and an f16 session; by default a discrete card takes it, an
+// integrated GPU (Arc B390) keeps the graph's ops: its caches serve an expert two rows share, and its expert GEMVs
+// were measured faster than Xenithium's at one row.
 sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::AttentionPlan& attention, DType precision,
-                                    const std::string& gemv, int64_t few_rows, int64_t tiled_rows, bool block_float) {
+                                    const std::string& gemv, int64_t few_rows, int64_t tiled_rows, bool block_float,
+                                    const std::string& moe) {
     sycl_be::QuantMatmulPlan p;
     p.f32 = precision == DType::F32;
     p.block_float = block_float;
     p.compute_units = attention.compute_units;
+    p.moe_block = attention.xmx && !p.f32 && (moe == "block" || (moe == "auto" && !integrated_gpu(d)));
     if (attention.xmx && !p.f32 && gemv != "vector") {
         p.xmx_gemv_rows = gemv == "xmx" ? 1 : kXmxGemvRows;
         p.xmx_q8_rows = gemv == "xmx" ? 1 : kXmxQ8Rows;
@@ -1121,6 +1126,9 @@ public:
                 most = std::max(most, sycl_be::attention_scratch_bytes(
                                           s, attention_, dt(k) == DType::F16, dt(n.inputs[0]) == DType::F16,
                                           dt(Value{static_cast<int32_t>(i), 0}) == DType::F16, attn_split_[i] >= 0));
+            } else if (moe_[i] >= 0) {  // a MoE block's launches (plan_moe)
+                const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
+                most = std::max(most, sycl_be::moe_block_scratch(moe_weights(m), numel(shape(m.x)) / m.hidden));
             } else if (n.kind == OpKind::ExpertMatMul && device_quantized(dt(n.inputs[1]))) {
                 const Dims& ws = shape(n.inputs[1]);
                 const Dims& is = shape(n.inputs[2]);
@@ -1842,6 +1850,7 @@ private:
         reads_.resize(nodes.size());
         for (size_t i = 0; i < nodes.size(); ++i)
             reads_[i] = nodes[i].inputs;
+        plan_moe(readers, weights);
         const auto act_of = [](OpKind k) -> int {
             switch (k) {
                 case OpKind::Silu: return static_cast<int>(sycl_be::UnaryOp::Silu);
@@ -1881,7 +1890,7 @@ private:
         // Add(RmsNorm(x, w), c) with c a row vector: one norm with a bias (adaptive norms' shift).
         for (size_t i = 0; i < nodes.size(); ++i) {
             const Node& n = nodes[i];
-            if (n.kind != OpKind::Add || fused_[i] != Fused::No) continue;
+            if (n.kind != OpKind::Add || fused_[i] != Fused::No || moe_[i] >= 0) continue;
             const Dims& out = n.outputs[0].shape;
             for (size_t k = 0; k < 2; ++k) {
                 const Value x = n.inputs[k];
@@ -1926,7 +1935,7 @@ private:
         // reads_: a, x, w.
         for (size_t i = 0; i < nodes.size(); ++i) {
             const Node& n = nodes[i];
-            if (n.kind != OpKind::Add || fused_[i] != Fused::No || norm_bias_[i] >= 0) continue;
+            if (n.kind != OpKind::Add || fused_[i] != Fused::No || norm_bias_[i] >= 0 || moe_[i] >= 0) continue;
             const Dims& out = n.outputs[0].shape;
             for (size_t k = 0; k < 2; ++k) {
                 const auto mm = static_cast<size_t>(n.inputs[1 - k].node);
@@ -2150,6 +2159,194 @@ private:
         }
     }
 
+    struct MoePlan {  // a MoE block run as sycl_be::moe_block (plan_moe)
+        Value x, logits, gate_up, down;
+        Value shared_gate, shared_up, shared_down, shared_logit;  // invalid: no shared expert
+        int64_t experts = 0, inter = 0, hidden = 0, top_k = 0;
+    };
+    // blocks::moe as Qwen3.5's mixtures of experts and Qwen4 build it: a softmax router whose top k are renormalized,
+    // SwiGLU experts in one gate|up bank, and a shared expert weighed by sigmoid(x . w) or none, its weights a pack's
+    // q8 / q4 of one format that sycl_be::moe_block takes (models/common/blocks.cpp; moe/sycl_moe_block.cpp). From
+    // TopK(Softmax(logits)) to the block's output (the Add of the shared expert, or the routed ReduceSum) every op is
+    // skipped and the output node runs the block's launches (moe_: its MoePlan; reads_: x, the logits); the router's
+    // MatMul runs as before. The graph stays as the model builds it: convert's formats and GPTQ's taps see the banks,
+    // and cpu-ref runs every op. The Adds of a shared expert are matched first, then routed sums alone.
+    void plan_moe(const std::vector<int>& readers, const WeightStore& weights) {
+        const auto& nodes = graph_.nodes();
+        moe_.assign(nodes.size(), -1);
+        if (!quant_.moe_block) return;
+        for (const bool shared : {true, false}) {
+            for (size_t out = 0; out < nodes.size(); ++out) {
+                if (fused_[out] != Fused::No || moe_[out] >= 0) continue;
+                MoeMatch m;
+                if (!match_moe(out, shared, readers, weights, m)) continue;
+                for (const int64_t s : m.skip) {
+                    fused_[static_cast<size_t>(s)] = Fused::Skip;
+                    reads_[static_cast<size_t>(s)].clear();
+                }
+                moe_[out] = static_cast<int32_t>(moes_.size());
+                moes_.push_back(m.plan);
+                reads_[out] = {m.plan.x, m.plan.logits};
+            }
+        }
+        if (!moes_.empty()) log::debug("sycl: ", moes_.size(), " mixture-of-experts blocks run as moe_block");
+    }
+    struct MoeMatch {
+        MoePlan plan;
+        std::vector<int64_t> skip;  // the block's nodes but the output and the router
+    };
+    // Whether node `out` is a block's output: the Add of the routed sum and the shared expert (`shared`), or the
+    // routed sum ReduceSum(Mul(ExpertMatMul(h, down, idx), Reshape(weights)), axis 1).
+    bool match_moe(size_t out, bool shared, const std::vector<int>& readers, const WeightStore& weights,
+                   MoeMatch& m) const {
+        const auto& nodes = graph_.nodes();
+        const auto in = [&](int64_t n, size_t k) { return nodes[static_cast<size_t>(n)].inputs[k]; };
+        // the value v as node kind k's output 0, read by nothing but its reader here: its node, or -1
+        const auto sole = [&](const Value& v, OpKind k, int reads = 1) -> int64_t {
+            const auto n = static_cast<size_t>(v.node);
+            if (v.index != 0 || nodes[n].kind != k || readers[n] != reads || fused_[n] != Fused::No) return -1;
+            return static_cast<int64_t>(n);
+        };
+        // binary node n's operands as kinds a and b, in either order: {a's node, b's node}, or -1s
+        const auto operands = [&](int64_t n, OpKind a, OpKind b) -> std::pair<int64_t, int64_t> {
+            for (size_t k = 0; k < 2; ++k) {
+                const int64_t x = sole(in(n, k), a), y = sole(in(n, 1 - k), b);
+                if (x >= 0 && y >= 0) return {x, y};
+            }
+            return {-1, -1};
+        };
+        int64_t routed = static_cast<int64_t>(out), shared_mul = -1;
+        if (shared) {
+            if (nodes[out].kind != OpKind::Add) return false;
+            std::tie(routed, shared_mul) = operands(static_cast<int64_t>(out), OpKind::ReduceSum, OpKind::Mul);
+            if (routed < 0) return false;
+            m.skip.push_back(routed);
+        } else if (nodes[out].kind != OpKind::ReduceSum) {
+            return false;
+        }
+        if (std::get<graph::AxisAttrs>(nodes[static_cast<size_t>(routed)].attrs).axis != 1) return false;
+        const int64_t mul = sole(in(routed, 0), OpKind::Mul);
+        if (mul < 0) return false;
+        const auto [y, wr] = operands(mul, OpKind::ExpertMatMul, OpKind::Reshape);
+        if (y < 0) return false;
+        const Value idx = in(y, 2), down = in(y, 1);
+        // h = Mul(Silu(Slice(both, 2, 0, I)), Slice(both, 2, I, 2 I)), both = ExpertMatMul(x, gate_up, idx)
+        const int64_t hm = sole(in(y, 0), OpKind::Mul);
+        if (hm < 0) return false;
+        const auto [silu, usl] = operands(hm, OpKind::Silu, OpKind::Slice);
+        if (silu < 0) return false;
+        const int64_t gsl = sole(in(silu, 0), OpKind::Slice);
+        if (gsl < 0 || in(gsl, 0) != in(usl, 0)) return false;
+        const int64_t both = sole(in(gsl, 0), OpKind::ExpertMatMul, 2);
+        if (both < 0 || in(both, 2) != idx) return false;
+        const Value x = in(both, 0), gate_up = in(both, 1);
+        const Dims& gs = graph_.type(gate_up).shape;
+        const Dims& xs = graph_.type(x).shape;
+        if (gs.size() != 3 || xs.size() != 2 || dt(x) != DType::F32 || graph_.type(in(y, 0)).shape.size() != 3)
+            return false;
+        const int64_t experts = gs[0], inter = gs[1] / 2, hidden = gs[2];
+        const auto slice_is = [&](int64_t sl, int64_t begin, int64_t end) {
+            const auto& a = std::get<graph::SliceAttrs>(nodes[static_cast<size_t>(sl)].attrs);
+            return a.axis == 2 && a.begin == begin && (a.end == end || (a.end == graph::kSliceEnd && end == 2 * inter));
+        };
+        if (!slice_is(gsl, 0, inter) || !slice_is(usl, inter, 2 * inter) || xs[1] != hidden ||
+            graph_.type(down).shape != Dims{experts, hidden, inter})
+            return false;
+        // idx, weights = TopK(Softmax(logits)), the weights renormalized: Reshape(Div(w, Reshape(ReduceSum(w, 1))))
+        const auto topk = static_cast<int64_t>(idx.node);
+        if (idx.index != 1 || nodes[static_cast<size_t>(topk)].kind != OpKind::TopK) return false;
+        const Value tw{static_cast<int32_t>(topk), 0};
+        const int64_t div = sole(in(wr, 0), OpKind::Div);
+        const int64_t sr = div < 0 || in(div, 0) != tw ? -1 : sole(in(div, 1), OpKind::Reshape);
+        const int64_t ss = sr < 0 ? -1 : sole(in(sr, 0), OpKind::ReduceSum);
+        if (ss < 0 || in(ss, 0) != tw || std::get<graph::AxisAttrs>(nodes[static_cast<size_t>(ss)].attrs).axis != 1)
+            return false;
+        // the values read by the sum and the div, the ids by the two expert matmuls
+        if (readers[static_cast<size_t>(topk)] != 4 || fused_[static_cast<size_t>(topk)] != Fused::No) return false;
+        const int64_t sm = sole(in(topk, 0), OpKind::Softmax);
+        if (sm < 0) return false;
+        const Value logits = in(sm, 0);
+        const Node& router = graph_.node(logits);
+        if (logits.index != 0 || router.kind != OpKind::MatMul || router.inputs[0] != x || dt(logits) != DType::F32 ||
+            graph_.type(logits).shape != Dims{xs[0], experts})
+            return false;
+        m.skip.insert(m.skip.end(), {mul, wr, y, hm, silu, gsl, usl, both, div, sr, ss, topk, sm});
+        MoePlan& p = m.plan;
+        p.x = x;
+        p.logits = logits;
+        p.gate_up = gate_up;
+        p.down = down;
+        p.experts = experts;
+        p.inter = inter;
+        p.hidden = hidden;
+        p.top_k = std::get<graph::TopKAttrs>(nodes[static_cast<size_t>(topk)].attrs).k;
+        if (shared) {
+            // Mul(MatMul(Mul(Silu(MatMul(x, sg)), MatMul(x, su)), sd), Sigmoid(MatMul(x, w)))
+            const auto [sdm, sig] = operands(shared_mul, OpKind::MatMul, OpKind::Sigmoid);
+            if (sdm < 0) return false;
+            const int64_t glm = sole(in(sig, 0), OpKind::MatMul);
+            const int64_t shm = sole(in(sdm, 0), OpKind::Mul);
+            if (glm < 0 || shm < 0) return false;
+            const auto [ssilu, sum] = operands(shm, OpKind::Silu, OpKind::MatMul);
+            const int64_t sgm = ssilu < 0 ? -1 : sole(in(ssilu, 0), OpKind::MatMul);
+            if (sgm < 0 || in(sgm, 0) != x || in(sum, 0) != x || in(glm, 0) != x) return false;
+            p.shared_gate = in(sgm, 1);
+            p.shared_up = in(sum, 1);
+            p.shared_down = in(sdm, 1);
+            p.shared_logit = in(glm, 1);
+            const DType lt = dt(p.shared_logit);
+            if (graph_.node(p.shared_logit).kind != OpKind::Weight || (lt != DType::F16 && lt != DType::F32) ||
+                graph_.type(p.shared_logit).shape != Dims{1, hidden} ||
+                graph_.type(p.shared_gate).shape != Dims{inter, hidden} ||
+                graph_.type(p.shared_up).shape != Dims{inter, hidden} ||
+                graph_.type(p.shared_down).shape != Dims{hidden, inter})
+                return false;
+            m.skip.insert(m.skip.end(), {shared_mul, sig, sdm, glm, shm, ssilu, sum, sgm});
+        }
+        // every weight a pack's q8 / q4 of the banks' format and group, without AWQ input scales
+        const auto pack = [&](const Value& w) -> const TensorView* {
+            const Node& wn = graph_.node(w);
+            if (wn.kind != OpKind::Weight || !device_quantized(dt(w))) return nullptr;
+            const TensorView& v = weights.get(std::get<graph::WeightAttrs>(wn.attrs).name);
+            return is_quantized(v.dtype) && v.quant.input_scales == nullptr ? &v : nullptr;
+        };
+        const TensorView* first = pack(gate_up);
+        if (first == nullptr) return false;
+        for (const Value& w : {down, p.shared_gate, p.shared_up, p.shared_down}) {
+            if (!w.valid()) continue;
+            const TensorView* v = pack(w);
+            if (v == nullptr || v->dtype != first->dtype || v->quant.group != first->quant.group ||
+                (v->quant.biases == nullptr) != (first->quant.biases == nullptr))
+                return false;
+        }
+        return shape_fits(p);
+    }
+    // The shapes sycl_be::moe_block takes (moe_block_fits without the pointers).
+    static bool shape_fits(const MoePlan& m) {
+        return m.hidden % 256 == 0 && m.inter % 256 == 0 && m.hidden * 2 < (int64_t{1} << 24) && m.experts >= 1 &&
+               m.experts <= sycl_be::kMoeBlockMaxExperts && m.top_k >= 1 && m.top_k <= sycl_be::kMoeBlockMaxTopK &&
+               m.top_k <= m.experts;
+    }
+    // The weights of a MoE block on the device.
+    sycl_be::MoeBlockWeights moe_weights(const MoePlan& m) const {
+        sycl_be::MoeBlockWeights w;
+        const auto quant = [&](const Value& v) { return leaf_quant_[static_cast<size_t>(v.node)]; };
+        w.gate_up = quant(m.gate_up);
+        w.down = quant(m.down);
+        if (m.shared_gate.valid()) {
+            w.shared_gate = quant(m.shared_gate);
+            w.shared_up = quant(m.shared_up);
+            w.shared_down = quant(m.shared_down);
+            w.shared_logit = leaf_ptr_[static_cast<size_t>(m.shared_logit.node)];
+            w.shared_logit_f16 = dt(m.shared_logit) == DType::F16;
+        }
+        w.experts = m.experts;
+        w.inter = m.inter;
+        w.hidden = m.hidden;
+        w.top_k = m.top_k;
+        return w;
+    }
+
     // The launch a gated residual's down MatMul `lead` (gated_down_) runs past the GEMV's rows: itself and its
     // quantized siblings (mm_parts_) as the parts, the f16 matmul of the same x beside them (gated_dense_: the inject,
     // which a pack keeps in f16), their weights and (with `pointers`, a run's) outputs; count 0 where gated_down does
@@ -2213,7 +2410,7 @@ private:
         for (size_t i = 0; i < nodes.size(); ++i) {
             const Node& a = nodes[i];
             if (a.kind != OpKind::Add || fused_[i] != Fused::No || mm_add_[i] >= 0 || norm_bias_[i] >= 0 ||
-                act_mul_[i] >= 0)
+                act_mul_[i] >= 0 || moe_[i] >= 0)
                 continue;
             for (size_t side = 0; side < 2; ++side) {
                 const Value h = a.inputs[side];
@@ -2468,7 +2665,7 @@ private:
         rules.max_ops = sycl_be::kEwSteps;
         rules.free = [&](size_t i) {
             return fused_[i] == Fused::No && act_mul_[i] < 0 && norm_bias_[i] < 0 && mm_add_[i] < 0 &&
-                   attn_split_[i] < 0 && pk_of_[i] < 0;
+                   attn_split_[i] < 0 && pk_of_[i] < 0 && moe_[i] < 0;
         };
         rules.readable = [&](Value v) { return dt(v) == DType::F32; };
         ew_group_.assign(nodes.size(), -1);
@@ -2788,7 +2985,8 @@ private:
                                   (k == OpKind::MatMul && (gemm_matmul(i) || quant_matmul(i))) || fused_attention(i);
             const bool f32_out =  // a gated residual's kernel writes f32
                 pk_of_[i] >= 0 && pk_groups_[static_cast<size_t>(pk_of_[i])].kind == PackedKind::FewResidual;
-            half[i] = producer && !f32_out && fused_[i] == Fused::No && mm_add_[i] < 0 && dtype_[i][0] == DType::F32 &&
+            half[i] = producer && !f32_out && fused_[i] == Fused::No && mm_add_[i] < 0 && moe_[i] < 0 &&
+                      dtype_[i][0] == DType::F32 &&
                       output[i] == 0 &&
                       nodes[i].outputs.size() == 1 && long_rows(nodes[i].outputs[0].shape) && !readers[i].empty();
         }
@@ -3556,6 +3754,7 @@ private:
     void launch(size_t i, const Plan& p, const Step& step) {
         if (ew_group_[i] >= 0) return run_elementwise(i, p);
         if (pk_of_[i] >= 0) return run_packed(i, p);
+        if (moe_[i] >= 0) return run_moe(i, p);
         const Node& n = graph_.nodes()[i];
         const auto at = [&](const Value& v) { return rows_ != nullptr ? at_rows(p, v) : ptr(p, v); };
         const auto in_ptr = [&](size_t k) { return at(n.inputs[k]); };
@@ -4691,6 +4890,17 @@ private:
         sycl_be::packed_gemm(q_, x, g.weights, parts, m, g.k, f16 ? sycl_be::PackedEpi::F16 : sycl_be::PackedEpi::F32);
     }
 
+    // A MoE block's launches (plan_moe), at its output node.
+    void run_moe(size_t i, const Plan& p) {
+        const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
+        const sycl_be::MoeBlockWeights w = moe_weights(m);
+        const int64_t rows = numel(p.shapes[static_cast<size_t>(m.x.node)][static_cast<size_t>(m.x.index)]) / m.hidden;
+        void* scratch = get(sycl_be::moe_block_scratch(w, rows));
+        sycl_be::moe_block(q_, reinterpret_cast<const float*>(ptr(p, m.x)),
+                           reinterpret_cast<const float*>(ptr(p, m.logits)), w,
+                           reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(i), 0})), rows, scratch);
+    }
+
     // What a profile groups node i under: its op, with what sets its cost.
     std::string profile_key(size_t i, const Plan& p, const Step& step) const {
         const Node& n = graph_.nodes()[i];
@@ -4704,6 +4914,11 @@ private:
             for (const PackedMember& pm : g.parts) key += str_cat(pm.out == g.parts[0].out ? " " : "+", pm.n);
             const char* epi[] = {"", "", " acc", " gelu"};
             return str_cat(key, "x", g.k, epi[static_cast<int>(g.epi)]);
+        }
+        if (moe_[i] >= 0) {  // a MoE block's launches (plan_moe)
+            const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
+            return str_cat("MoeBlock ", m.experts, "x", m.inter, "x", m.hidden, m.shared_gate.valid() ? "+shared" : "",
+                           " ", dtype_name(dt(m.gate_up)), " T=", p.shapes[i][0][0]);
         }
         if (geglu_[i] != 0) {  // a GEMM pair with its product (plan_geglu)
             const Dims& ws = p.shapes[static_cast<size_t>(reads_[i][1].node)][0];
@@ -4912,6 +5127,8 @@ private:
         int32_t norm, flat, down;
     };
     std::vector<HalfNormed> half_normed_;
+    std::vector<MoePlan> moes_;
+    std::vector<int32_t> moe_;  // the output node of a block run as moe_block: its MoePlan, or -1
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)
     std::vector<char*> leaf_ptr_;  // by node index, weights and constants
     std::vector<sycl_be::QuantWeight> leaf_quant_;  // by node index, quantized weights
@@ -5206,6 +5423,7 @@ public:
                  " is not supported: both take one format, or the keys i8 and the values a turbo format");
         sycl_be::AttentionPlan attention;
         std::string gemv = "auto";
+        std::string moe = "auto";
         int64_t few_rows = -1;
         int64_t tiled_rows = -1;
         bool block_float = false;
@@ -5220,6 +5438,12 @@ public:
                 if (value != "auto" && value != "vector" && value != "xmx")
                     fail("sycl backend option gemv=", value, " is not one of auto, vector, xmx");
                 gemv = value;
+                continue;
+            }
+            if (key == "moe") {
+                if (value != "auto" && value != "block" && value != "ops")
+                    fail("sycl backend option moe=", value, " is not one of auto, block, ops");
+                moe = value;
                 continue;
             }
             if (key == "few_rows") {
@@ -5251,7 +5475,7 @@ public:
             }
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
-                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, tiled_rows)");
+                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, moe, tiled_rows)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;
@@ -5296,7 +5520,7 @@ public:
         auto session = std::make_unique<SyclSession>(
             std::make_unique<SyclShared>(it->second, workspace, options.max_context, options.rewind_tokens));
         const sycl_be::QuantMatmulPlan quant =
-            quant_plan(devices_[index], attention, options.precision, gemv, few_rows, tiled_rows, block_float);
+            quant_plan(devices_[index], attention, options.precision, gemv, few_rows, tiled_rows, block_float, moe);
         for (const graph::Graph* graph : programs) {
             session->add(std::make_unique<SyclProgram>(*graph, weights, options, session->shared(), attention, quant));
         }

@@ -48,4 +48,10 @@ TEST_SUITE("cpu-ref moe ops") {
     TEST_CASE("moe block: banks stored without a factor of each expert's, gate rows then up rows") {
         xs::test::moe::moe_selection_bias(cpu_env(), true);
     }
+    TEST_CASE("moe block of q4 / q8 banks and a shared expert, decode rows and past them") {
+        using xs::DType;
+        using xs::test::moe::FusedCase;
+        xs::test::moe::moe_block_fused(cpu_env(), FusedCase{DType::Q4, 32, 64, 8, 512, 256, true, {1, 3, 9}});
+        xs::test::moe::moe_block_fused(cpu_env(), FusedCase{DType::Q8, 64, 32, 2, 256, 256, false, {1, 6}});
+    }
 }
