@@ -78,12 +78,21 @@ void gated_up_mix(sycl::queue& q, Scratch& scratch, const float* down, float a, 
 // and inject: N 256 and 4 over K 8192): y_p [m, N_p] = x @ dequant(w_p)^T, x f32 or f16 read once, on the matrix
 // engines (needs xmx_device), K split between work-groups whose partial sums add up in a fixed order in a second
 // launch (gated_down_scratch bytes). fits: up to kQuantGemvParts parts that match (quant_gemv_parts_match) with
-// groups of 32, 64 or 128, no AWQ input scales, at most kGatedDownMaxN outputs in all, K a multiple of 128.
+// groups of 32, 64 or 128, no AWQ input scales, at most kGatedDownMaxN outputs in all (a part rounded up to 16), K a
+// multiple of 128.
+// Beside the quantized parts, `dense` (or null) is one f16 weight of at most 16 rows read as it is: the inject matmul
+// of a pack, which keeps so small a weight in f16. x 64-byte aligned.
 inline constexpr int64_t kGatedDownMaxN = 512;
-bool gated_down_fits(const QuantGemvPart* parts, int count, int64_t k);
-size_t gated_down_scratch(const QuantGemvPart* parts, int count, int64_t m, int64_t k, int64_t compute_units);
+struct GatedDense {
+    const half* w = nullptr;  // [n, k] f16, 32-byte aligned
+    float* y = nullptr;       // [m, n]
+    int64_t n = 0;
+};
+bool gated_down_fits(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t k);
+size_t gated_down_scratch(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t m, int64_t k,
+                          int64_t compute_units);
 template <typename X>
-void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPart* parts, int count, int64_t m,
-                int64_t k, int64_t compute_units);
+void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPart* parts, int count,
+                const GatedDense* dense, int64_t m, int64_t k, int64_t compute_units);
 
 }  // namespace xs::sycl_be

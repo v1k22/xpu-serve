@@ -140,29 +140,31 @@ branch where theirs has three:
   past 8 rows silu's output goes to f16 by a small launch first and a work-group takes 64 rows (a sub-group per
   stream and 32 rows), as theirs;
 - `gated_down` past 8 rows (their `hc_mixer_rows`' down GEMM split over K and `hc_sum_silu`'s in-order sum): the down
-  and inject matmuls in one launch, a work-group per 64 rows and part of K, the rows of the normed streams staged once
-  in local memory as f16 for all 17 tiles of outputs, the parts of K added in order by a second launch. Up to 8 rows
-  the down and inject stay on our GEMV (one launch of both, as fast as theirs).
+  matmul (and siblings in its format), a work-group per 64 rows and part of K, the rows of the normed streams staged
+  once in local memory as f16 for all 16 tiles of outputs, the parts of K added in order by a second launch; the
+  inject, which Qwen4's q4 pack keeps in f16 ([4, 8192] is too small for convert to quantize), by a small launch of
+  its own over the same x (in the quantized launch its sub-group's code cost every sub-group a fifth more time).
+  Up to 8 rows the down and the inject stay on our GEMVs.
 
 **How it runs: a planning pass, not new graph ops.** `plan_gated_residual` (sycl_backend.cpp, beside plan_geglu and
 plan_packed) finds the ops in a program: RmsNorm(GatedStreamWrite(...), w) with a constant weight a stream runs at the
 write (the norm's memory live from there); GatedStreamRead(Reshape(MatMul(Silu(Scale(d)), up)), normed), its
-intermediates read by nothing else, runs at the read with the three ops before it skipped; d's MatMul and its sibling
-(inject) run as one gated_down launch past 8 rows. The graph stays as Qwen4's model code builds it: `convert` and
-GPTQ's calibration find the up and down weights as matmul weights, cpu-ref (the oracle) runs every op as before, and
-no other model has these patterns. New graph ops would have had to carry the matmuls' weights inside them, which
-`convert`'s formats and GPTQ's taps do not see.
+intermediates read by nothing else, runs at the read with the three ops before it skipped; d's MatMul, its quantized
+siblings and an f16 matmul of the same x of at most 16 outputs (the inject) run in gated_down past 8 rows. The graph
+stays as Qwen4's model code builds it: `convert` and GPTQ's calibration find the up and down weights as matmul weights,
+cpu-ref (the oracle) runs every op as before, and no other model has these patterns. New graph ops would have had to
+carry the matmuls' weights inside them, which `convert`'s formats and GPTQ's taps do not see.
 
-**The normed streams in f16 past 8 rows** (`plan_half_normed`): when the fused kernels alone read them (the down
-launch and the read), the norm writes them in f16 at a step of more than 8 rows, as the GEMMs would round them for
-their matrix engines anyway; the decode GEMVs keep reading f32. Half the bytes of three passes over [T, 8192]: 2,048
-rows 1,423 to 1,265 us a branch on the B60.
+**The normed streams in f16 past 8 rows** (`plan_half_normed`): when the fused kernels alone read them (the down and
+inject launches and the read), the norm writes them in f16 at a step of more than 8 rows, as the GEMMs would round
+them for their matrix engines anyway; the decode GEMVs keep reading f32. Half the bytes of three passes over
+[T, 8192]: 2,048 rows 1,576 to 1,314 us a branch on the B60.
 
-What it serves: f16 sessions on a device with the matrix engines, the up weight a pack's q4 (affine or symmetric) or
-q8 with groups of 32, 64 or 128 and no AWQ input scales, or a GGUF format the session reads as one (Q4_0, Q4_1,
-Q8_0), rank a multiple of 128 up to 512, 4 streams; the down and inject the same past 8 rows. The write and the norm
-run as one kernel at f32 precision too (f32 arithmetic, the two kernels' bits but for the sum's order). Anything else
-runs the graph's ops as before.
+What it serves: f16 sessions on a device with the matrix engines, the up weight a pack's q4 (affine or symmetric) or q8
+with groups of 32, 64 or 128 and no AWQ input scales, or a GGUF format the session reads as one (Q4_0, Q4_1, Q8_0), rank
+a multiple of 128 up to 512, 4 streams; past 8 rows the down the same, the inject so too or in f16. The write and the
+norm run as one kernel at f32 precision too (f32 arithmetic, the two kernels' bits but for the sum's order). Anything
+else runs the graph's ops as before.
 
 Changes from theirs: f32 residual streams and outputs (theirs bf16), the normed streams f32 at decode and f16 past it;
 our pack's q4 / q8 weights in their stored layout, each lane dequantizing its row's codes (scale and bias per group)
@@ -287,38 +289,60 @@ Qwen4's q4 pack matches as before with an f16 cache, and with an int8 one one pr
 against the fp32 release (0.824 to 0.771, the same greedy tokens) while the KL over wiki stayed (0.09974 to 0.09946 at
 512, 0.08056 to 0.08063 at 4,096).
 
-
-Qwen4's gated residual, one branch on one Arc Pro B60 (4 streams of 2048, rank 256, the q4 pack's g32 weights; bench
-outside the repo: our `sycl_be` calls as the session makes them, before and after; theirs from the comparison, their
-int8 weights, path `three` / `hc_mixer_rows`), us. Decode: the device span of the branch behind a backlog, median of
-40; prefill: back to back.
+Qwen4's gated residual, one branch on one Arc Pro B60 (4 streams of 2048, rank 256, the down and up weights at the
+q4 pack's g32 and the inject in f16 as the pack has them; bench outside the repo: our `sycl_be` calls as the session
+makes them, before and after; theirs: Xenithium's own `hc_mixer` path `three` and `hc_mixer_rows` on their int8
+weights, the same session), us, the median of three alternated rounds (rounds within 19 %). Decode: the device span
+of the branch behind a backlog, median of 40; prefill: back to back.
 
 | rows | before | after | theirs | q8 before / after |
 |---|---|---|---|---|
-| 1 | 28.9 | 13.9 | 17.5 | 30.7 / 15.0 |
-| 2 | 33.4 | 16.0 | | 33.2 / 16.6 |
-| 3 | 37.6 | 21.2 | 18.2 | 41.5 / 22.2 |
-| 8 | 41.7 | 29.7 | 23.1 | 44.5 / 28.7 |
-| 16 | 118 | 60 | | 109 / 65 |
-| 64 | 118 | 62 | | 121 / 73 |
-| 512 | 726 | 380 | 167 | 731 / 416 |
-| 2,048 | 2,809 | 1,265 | 1,082 | 2,813 / 1,353 |
+| 1 | 33.2 | 16.7 | 17.4 | 35.4 / 17.8 |
+| 2 | 38.8 | 20.1 | | 38.1 / 20.9 |
+| 3 | 42.4 | 24.6 | 18.2 | 45.9 / 25.7 |
+| 8 | 49.4 | 36.4 | 23.1 | 51.9 / 35.3 |
+| 16 | 95 | 73 | | 90 / 72 |
+| 64 | 116 | 71 | | 118 / 77 |
+| 512 | 723 | 347 | 168 | 728 / 439 |
+| 2,048 | 2,805 | 1,314 | 935 | 2,809 / 1,507 |
 
-By kernel at 1 row: write + norm 2.2 us (the write and the norm 2.8 + 2.2 before), down + inject 6.9 (unchanged),
-silu + up + read 8.7 (2.0 + 11.3 + 5.3). At 2,048 rows: write + norm 472 us (561 + 511), down + inject 402 (991:
-dequantize and oneMKL each), silu + up + read 400 (17 + 288 + 425). Ours is faster than theirs at 1 row and within
-1.3 times at 3 to 8 rows, where the down and inject stay on our GEMV (11 to 13.5 us at 3 to 8 rows against their 7.9 to
-9.1: section 1's `xmx_prep`). Past 8 rows theirs stays ahead at 512 rows (2.3 times) and 1.2 times at 2,048: the f32
-streams are twice the bytes of theirs, and each lane dequantizing its codes costs more than their int8 widening.
-Every branch gives the same bits run to run. Against the before path the read's output differs by 0.9 to 1.2e-4 at 1
-to 8 rows (max |diff| / max |value|; silu's output and the up weight in f16), 3.4 to 4.1e-4 past them (the normed
-streams too), the inject logits by 4 to 5e-4.
+By kernel at 1 row: write + norm 2.2 us (the write and the norm 2.8 + 2.2 before), down + inject 11.8 (their two
+GEMVs, unchanged), silu + up + read 8.8 (2.0 + 11.3 + 5.3). At 2,048 rows: write + norm 472 us (561 + 511),
+down + inject 452 (988: dequantize and oneMKL for the down, x to f16 and oneMKL for the inject), silu + up + read 400
+(17 + 288 + 425); theirs 251, about 280 and 377. Ours is faster than theirs at 1 row and 1.35 / 1.57 times it at 3 /
+8 rows, where the down and the inject stay on our GEMVs (17 / 22 us against their 7.8 / 9.1: two launches, and
+section 1's `xmx_prep`); 2.1 times at 512 rows and 1.4 times at 2,048: the f32 streams are twice the bytes of theirs,
+and each lane dequantizing its codes costs more than their int8 widening. Every branch gives the same bits run to
+run. Against the before path the read's output differs by 0.7 to 1.2e-4 at 1 to 8 rows (max |diff| / max |value|;
+silu's output and the up weight in f16), 3.4 to 4.1e-4 past them (the normed streams too); the inject logits by
+1e-5 past 8 rows (x in f16), by 1e-7 up to 8 (the same GEMVs over the norm's other rounding).
+
+End to end on one B60 (`xpu-serve bench`, the Qwen4 q4 pack, the median of the warm runs; main at aca022c against
+this branch, two runs of the whole table: they agree within the box's spread but for decode, below):
+
+| case | main prefill / decode | after (run 1) | after (run 2) |
+|---|---|---|---|
+| prompt 512 | 2,265 / 70.7 | 2,474 / 78.0 | 2,618 / 73.6 |
+| prompt 2,048 | 2,472 / 64.6 | 2,709 / 72.3 | 2,862 / 70.2 |
+| prompt 16K | 2,325 / 67.5 | 2,564 / 70.0 | 2,681 / 71.0 |
+| six chat prompts | 919 / 72.3 | 949 / 75.8 | 972 / 74.7 |
+| the same, MTP k = 2 | 816 / 89.2 (2.19 a verify) | 868 / 97.5 (2.21) | 877 / 96.9 (2.20) |
+| three 16K prompts, MTP k = 2 | 1,896 / 83.8 (2.16) | 2,064 / 92.4 (2.20) | 2,125 / 86.2 (2.12) |
+
+Run 1 was before the inject joined the down launch (and with it the normed streams in f16), run 2 after: prefill 1.15 to
+1.16 times main (1.09 to 1.10 in run 1; short chat prompts 1.06), decode 1.03 to 1.12 times in either. A decode step's
+device time (`XS_SYCL_PROFILE`, 2,048-token prompt) is 12.12 ms on main and 11.01 ms with either (its gated residual
+2.79 to 1.81 ms), so decode's spread between the runs is the box's, and with MTP the acceptance's (the prompts' numerics
+changed). A 1,024-token prefill step, op by op: 433 to 357 ms. Qwen3.5-4B and Qwen3.8-27B (two B60s) as on main within
+1.5 %, decode and prefill.
 
 Numerics of the model: KL of the Qwen4 q4 pack from the fp32 base over wiki at 512 (`/xs/q4/base/wiki512.base`)
-0.09893 +- 0.00477 before, 0.09788 +- 0.00467 after; the same top token 86.76 % before, 86.52 % after. Greedy text
-over four chat prompts (128 tokens) departs at near-tied words ("Filter to only" / "Filter out non-", "speed = 80" /
-"speed 80") after 70 to 420 characters, the replies alike in content. The tiny Qwen4 against transformers: at f32
-as before (passes); at f16 the same case fails as on main (chat_short's greedy 4 of 8 tokens).
+0.09893 +- 0.00477 on main, 0.09992 +- 0.00489 after (0.09788 before the normed streams went f16); the same top token
+86.76 % and 86.57 %. Greedy text over four chat prompts (128 tokens) departs at near-tied words ("## Implementation"
+/ "## The Function", "the moment" / "when") after 30 to 150 characters, the replies alike in content and form. The
+tiny Qwen4 against transformers on the GPU: at f32 as on main (passes); at f16 the same case fails as on main
+(chat_short's greedy 4 of 8 tokens); the sparse one runs on cpu-ref alone (the GPU's sparse attention is built for
+Qwen4-35B-A3B's shapes), as on main. The device suites pass at f16 and f32.
 
 ## Consequences
 

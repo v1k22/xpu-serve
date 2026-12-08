@@ -1017,6 +1017,8 @@ public:
             for (const Value& in : nodes[i].inputs) need(static_cast<size_t>(in.node));
             const auto leader = static_cast<size_t>(mm_leader_[i] >= 0 ? mm_leader_[i] : static_cast<int32_t>(i));
             for (const int32_t part : mm_parts_[leader]) need(static_cast<size_t>(part));
+            if (gated_lead_[i] >= 0) need(static_cast<size_t>(gated_lead_[i]));    // a gated residual's down launch
+            if (gated_dense_[i] >= 0) need(static_cast<size_t>(gated_dense_[i]));  // writes both
             if (pk_of_[i] >= 0) {  // a packed GEMM writes all its outputs at once
                 for (const PackedMember& part : pk_groups_[static_cast<size_t>(pk_of_[i])].parts)
                     need(static_cast<size_t>(part.out));
@@ -1089,12 +1091,14 @@ public:
                 most = std::max(most, a.scratch);
                 kv_most = std::max(kv_most, a.kv_scratch);
             } else if (n.kind == OpKind::MatMul) {
-                const size_t lead = mm_leader_[i] >= 0 ? static_cast<size_t>(mm_leader_[i]) : i;
-                sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
-                if (const int count = gated_down_parts(lead, p, gated, false); count > 0) {  // a gated residual's down
+                const size_t lead = mm_leader_[i] >= 0   ? static_cast<size_t>(mm_leader_[i])
+                                    : gated_lead_[i] >= 0 ? static_cast<size_t>(gated_lead_[i])
+                                                          : i;
+                if (const GatedDown g = gated_down_group(lead, p, false); g.count > 0) {  // a gated residual's down
                     if (lead == i) {
                         const int64_t k = shape(n.inputs[1])[1], m = numel(shape(n.inputs[0])) / k;
-                        most = std::max(most, sycl_be::gated_down_scratch(gated, count, m, k, quant_.compute_units));
+                        most = std::max(most, sycl_be::gated_down_scratch(g.parts, g.count, g.dense_ptr(), m, k,
+                                                                          quant_.compute_units));
                     }
                 } else {
                     most = std::max(most, matmul(n.inputs[0], n.inputs[1]));
@@ -2004,6 +2008,25 @@ private:
         for (size_t i = 0; i < nodes.size(); ++i) {  // a gated residual's down matmul leads its siblings' launch
             if (gated_down_[i] != 0 && mm_leader_[i] >= 0) gated_down_[static_cast<size_t>(mm_leader_[i])] = 1;
         }
+        // and an f16 matmul of the same x of at most 16 outputs (the inject) joins that launch
+        gated_dense_.assign(nodes.size(), -1);
+        gated_lead_.assign(nodes.size(), -1);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& m = nodes[i];
+            if (m.kind != OpKind::MatMul || fused_[i] != Fused::No || mm_leader_[i] >= 0 || !mm_parts_[i].empty() ||
+                graph_.node(m.inputs[1]).kind != OpKind::Weight || dt(m.inputs[1]) != DType::F16)
+                continue;
+            const Dims& ws = graph_.type(m.inputs[1]).shape;
+            if (ws.size() != 2 || ws[0] > 16) continue;
+            for (size_t d = 0; d < nodes.size(); ++d) {
+                if (gated_down_[d] == 0 || mm_leader_[d] >= 0 || gated_dense_[d] >= 0 ||
+                    nodes[d].inputs[0] != m.inputs[0])
+                    continue;
+                gated_dense_[d] = static_cast<int32_t>(i);
+                gated_lead_[i] = static_cast<int32_t>(d);
+                break;
+            }
+        }
         plan_half_normed(readers);
     }
 
@@ -2024,8 +2047,9 @@ private:
                 continue;
             const auto flat = static_cast<size_t>(nodes[d].inputs[0].node);  // the down's x: Reshape(normed)
             if (nodes[flat].kind != OpKind::Reshape || nodes[flat].inputs[0] != normed) continue;
-            const std::vector<int32_t> one{static_cast<int32_t>(d)};
-            const std::vector<int32_t>& members = mm_parts_[d].empty() ? one : mm_parts_[d];
+            std::vector<int32_t> members = mm_parts_[d].empty() ? std::vector<int32_t>{static_cast<int32_t>(d)}
+                                                                : mm_parts_[d];
+            if (gated_dense_[d] >= 0) members.push_back(gated_dense_[d]);
             const bool all = static_cast<size_t>(readers[flat]) == members.size() &&
                              std::all_of(members.begin(), members.end(), [&](int32_t m) {
                                  return nodes[static_cast<size_t>(m)].inputs[0] == Value{static_cast<int32_t>(flat), 0};
@@ -2126,29 +2150,45 @@ private:
         }
     }
 
-    // The parts of a gated residual's down launch led by MatMul `lead` (gated_down_): itself and its siblings
-    // (mm_parts_), their weights and (with `pointers`, a run's) outputs; 0 where gated_down does not take the plan's
-    // step (x of at most the GEMV's rows or not in f32 in the graph, an output not in f32, weights it does not read).
-    // The same answer for a plan whatever the run (build_plan's Plan::half_normed rests on it): x is a value of the
-    // arena, whose blocks align as gated_down needs.
-    int gated_down_parts(size_t lead, const Plan& p, sycl_be::QuantGemvPart (&parts)[sycl_be::kQuantGemvParts],
-                         bool pointers = true) const {
-        if (gated_down_[lead] == 0 || mm_leader_[lead] >= 0) return 0;
+    // The launch a gated residual's down MatMul `lead` (gated_down_) runs past the GEMV's rows: itself and its
+    // quantized siblings (mm_parts_) as the parts, the f16 matmul of the same x beside them (gated_dense_: the inject,
+    // which a pack keeps in f16), their weights and (with `pointers`, a run's) outputs; count 0 where gated_down does
+    // not take the plan's step (x of at most the GEMV's rows or not in f32 in the graph, an output not in f32, weights
+    // it does not read). The same answer for a plan whatever the run (build_plan's Plan::half_normed rests on it): x
+    // is a value of the arena, whose blocks align as gated_down needs.
+    struct GatedDown {
+        int count = 0;
+        sycl_be::QuantGemvPart parts[sycl_be::kQuantGemvParts];
+        sycl_be::GatedDense dense;
+        const sycl_be::GatedDense* dense_ptr() const { return dense.n > 0 ? &dense : nullptr; }
+    };
+    GatedDown gated_down_group(size_t lead, const Plan& p, bool pointers = true) const {
+        GatedDown g;
+        if (gated_down_[lead] == 0 || mm_leader_[lead] >= 0) return g;
         const Node& n = graph_.nodes()[lead];
         const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
         const int64_t k = graph_.type(n.inputs[1]).shape[1];
-        if (numel(x) / k <= sycl_be::kGemvMaxRows || dt(n.inputs[0]) != DType::F32) return 0;
+        if (numel(x) / k <= sycl_be::kGemvMaxRows || dt(n.inputs[0]) != DType::F32) return g;
+        const auto out = [&](size_t node) {
+            return pointers ? reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(node), 0})) : nullptr;
+        };
         const std::vector<int32_t> one{static_cast<int32_t>(lead)};
         const std::vector<int32_t>& members = mm_parts_[lead].empty() ? one : mm_parts_[lead];
         const auto count = static_cast<int>(members.size());
         for (int j = 0; j < count; ++j) {
             const auto mj = static_cast<size_t>(members[static_cast<size_t>(j)]);
-            if (dt(Value{static_cast<int32_t>(mj), 0}) != DType::F32) return 0;
+            if (dt(Value{static_cast<int32_t>(mj), 0}) != DType::F32) return g;
             const Value wj = graph_.nodes()[mj].inputs[1];
-            float* y = pointers ? reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(mj), 0})) : nullptr;
-            parts[j] = {leaf_quant_[static_cast<size_t>(wj.node)], y, graph_.type(wj).shape[0]};
+            g.parts[j] = {leaf_quant_[static_cast<size_t>(wj.node)], out(mj), graph_.type(wj).shape[0]};
         }
-        return sycl_be::gated_down_fits(parts, count, k) ? count : 0;
+        if (const int32_t dm = gated_dense_[lead]; dm >= 0) {
+            if (dt(Value{dm, 0}) != DType::F32) return g;
+            const Value w = graph_.nodes()[static_cast<size_t>(dm)].inputs[1];
+            g.dense = {reinterpret_cast<const half*>(leaf_ptr_[static_cast<size_t>(w.node)]),
+                       out(static_cast<size_t>(dm)), graph_.type(w).shape[0]};
+        }
+        if (sycl_be::gated_down_fits(g.parts, count, g.dense_ptr(), k)) g.count = count;
+        return g;
     }
 
     // Matmuls on f16 weights over a static number of rows that sycl_be::packed_gemm takes without splitting K (it
@@ -2640,8 +2680,7 @@ private:
         if (mm_parts_[lead].empty()) return false;
         const Node& n = graph_.nodes()[lead];
         const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
-        sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
-        if (gated_down_parts(lead, p, gated) > 0) return true;  // one gated_down launch
+        if (gated_down_group(lead, p, false).count > 0) return true;  // one gated_down launch
         if (numel(x) / graph_.type(n.inputs[1]).shape[1] > sycl_be::kGemvMaxRows) return mm_parts_few(lead, p);
         return dt(n.inputs[0]) == DType::F32 && std::all_of(mm_parts_[lead].begin(), mm_parts_[lead].end(), [&](int32_t m) {
             return dt(Value{m, 0}) == DType::F32;
@@ -3357,6 +3396,7 @@ private:
                 const int32_t pk_lead = pk_of_[i] >= 0 ? pk_groups_[static_cast<size_t>(pk_of_[i])].lead : -1;
                 block_def.push_back(n.kind == OpKind::Input ? 0
                                     : mm_leader_[i] >= 0 ? static_cast<size_t>(mm_leader_[i])
+                                    : gated_lead_[i] >= 0 ? static_cast<size_t>(gated_lead_[i])
                                     : norm_at_[i] >= 0   ? static_cast<size_t>(norm_at_[i])
                                     : pk_lead >= 0       ? static_cast<size_t>(pk_lead)
                                                          : i);
@@ -3451,8 +3491,7 @@ private:
         if (keep_values) std::fill(block_last.begin(), block_last.end(), count);
         p.half_normed.assign(count, 0);  // plan_half_normed: where the down launch takes this step's rows
         for (const HalfNormed& h : half_normed_) {
-            sycl_be::QuantGemvPart parts[sycl_be::kQuantGemvParts];
-            if (gated_down_parts(static_cast<size_t>(h.down), p, parts, false) == 0) continue;
+            if (gated_down_group(static_cast<size_t>(h.down), p, false).count == 0) continue;
             p.half_normed[static_cast<size_t>(h.norm)] = 1;
             p.half_normed[static_cast<size_t>(h.flat)] = 1;
         }
@@ -3603,14 +3642,17 @@ private:
                 const int64_t k = in_shape(1)[1];
                 const int64_t m = numel(in_shape(0)) / k;
                 if (mm_leader_[i] >= 0 && mm_parts_run(static_cast<size_t>(mm_leader_[i]), p)) return;  // ran there
-                sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
-                if (const int count = gated_down_parts(i, p, gated); count > 0) {  // a gated residual's down and inject
+                if (gated_lead_[i] >= 0 && gated_down_group(static_cast<size_t>(gated_lead_[i]), p, false).count > 0) {
+                    return;  // ran in its gated residual's down launch
+                }
+                if (const GatedDown g = gated_down_group(i, p); g.count > 0) {  // a gated residual's down and inject
                     if (p.half_normed[static_cast<size_t>(n.inputs[0].node)] != 0) {  // plan_half_normed
-                        sycl_be::gated_down(q_, *this, reinterpret_cast<const half*>(in_ptr(0)), gated, count, m, k,
-                                            quant_.compute_units);
+                        sycl_be::gated_down(q_, *this, reinterpret_cast<const half*>(in_ptr(0)), g.parts, g.count,
+                                            g.dense_ptr(), m, k, quant_.compute_units);
                         return;
                     }
-                    sycl_be::gated_down(q_, *this, in_f32(0), gated, count, m, k, quant_.compute_units);
+                    sycl_be::gated_down(q_, *this, in_f32(0), g.parts, g.count, g.dense_ptr(), m, k,
+                                        quant_.compute_units);
                     return;
                 }
                 if (mm_parts_run(i, p) && m > sycl_be::kGemvMaxRows) {  // the siblings in one quant_gemm launch
@@ -4671,11 +4713,11 @@ private:
             const Dims& ws = p.shapes[static_cast<size_t>(w.node)][static_cast<size_t>(w.index)];
             key = str_cat("MatMul+Add ", ws[0], "x", ws[1], " ", dtype_name(dt(w)));
         } else if (n.kind == OpKind::MatMul) {
-            sycl_be::QuantGemvPart gated[sycl_be::kQuantGemvParts];
-            const int count = gated_down_parts(i, p, gated, false);
-            key = count > 0 ? "GatedDown" : key;  // plan_gated_residual: the parts in one split-K launch
+            const GatedDown g = gated_down_group(i, p, false);
+            key = g.count > 0 ? "GatedDown" : key;  // plan_gated_residual: the parts in one split-K launch
             key += str_cat(" ", shape(1)[0]);
-            for (int j = 1; j < count; ++j) key += str_cat("+", gated[j].n);
+            for (int j = 1; j < g.count; ++j) key += str_cat("+", g.parts[j].n);
+            if (g.count > 0 && g.dense.n > 0) key += str_cat("+", g.dense.n, " f16");
             key += str_cat("x", shape(1)[1], " ", dtype_name(dt(n.inputs[1])));
         } else if (n.kind == OpKind::GatedStreamRead && up_mix_[i] >= 0) {  // the up matmul in it (plan_gated_residual)
             const Value up = gated_reads_[static_cast<size_t>(up_mix_[i])].up;
@@ -4863,7 +4905,9 @@ private:
     };
     std::vector<GatedRead> gated_reads_;
     std::vector<int32_t> up_mix_;      // GatedStreamRead run as gated_up_mix: its GatedRead, or -1
-    std::vector<uint8_t> gated_down_;  // MatMul leading a gated_down launch past the GEMV's rows (gated_down_parts)
+    std::vector<uint8_t> gated_down_;  // MatMul leading a gated_down launch past the GEMV's rows (gated_down_group)
+    std::vector<int32_t> gated_dense_;  // such a MatMul's f16 matmul of the same x in its launch (the inject), or -1
+    std::vector<int32_t> gated_lead_;   // that f16 MatMul's lead, or -1
     struct HalfNormed {                // normed streams in f16 past the GEMV's rows (plan_half_normed)
         int32_t norm, flat, down;
     };

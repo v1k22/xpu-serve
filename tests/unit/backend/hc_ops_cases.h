@@ -169,8 +169,8 @@ inline void gated_streams(const Env& env, int64_t tokens) {
 }
 
 // The weights of a gated residual branch: a pack's q4 (affine, by `group`) or q8, or GGUF's Q4_0 (a symmetric q4
-// read through the pack's kernels).
-enum class BranchFormat { Q4, Q8, Q4_0 };
+// read through the pack's kernels); F16 only for the inject (a pack keeps so small a weight in f16).
+enum class BranchFormat { Q4, Q8, Q4_0, F16 };
 
 inline void add_branch_weight(MemoryWeights& w, const std::string& name, int64_t n, int64_t k, BranchFormat f,
                               int64_t group, uint32_t seed, float range) {
@@ -179,6 +179,10 @@ inline void add_branch_weight(MemoryWeights& w, const std::string& name, int64_t
         return;
     }
     TensorRng rng(seed);
+    if (f == BranchFormat::F16) {
+        w.add(name, rng.uniform(DType::F16, {n, k}, range));
+        return;
+    }
     const HostTensor dense = rng.uniform(DType::F32, {n, k}, range);
     w.add_quantized(name, quant::quantize(dense.view(), f == BranchFormat::Q4 ? DType::Q4 : DType::Q8, group));
 }
@@ -194,21 +198,24 @@ inline double rel_error(const HostTensor& actual, const Tensor64& expected) {
 // written into 4 streams of d by their gates, the streams' norm, the down and inject matmuls, silu(down / 4), the up
 // matmul and the read by sigmoid gates) and a read alone (the final mix: the norm of streams no write made, no
 // inject), each at decode rows, a verify's and prefill chunks of one session; what a backend may fuse (the SYCL
-// session's plan_gated_residual) against fp64 over the weights' values. With env.fused also the same bits twice, and
-// other bits than a graph the backend cannot fuse (silu's output an output too). Planted: the gates of the next stream.
+// session's plan_gated_residual) against fp64 over the weights' values; the inject in `format` too, or in f16 (a
+// pack's). With env.fused also the same bits twice, and other bits than a graph the backend cannot fuse (silu's output
+// an output too). Planted: the gates of the next stream.
 inline void gated_branch(const Env& env, int64_t d, int64_t rank, BranchFormat format, int64_t group,
-                         const std::vector<int64_t>& tokens) {
+                         const std::vector<int64_t>& tokens, bool f16_inject = false) {
     constexpr int64_t s = 4;
     const int64_t width = s * d;
     CAPTURE(d);
     CAPTURE(rank);
     CAPTURE(static_cast<int>(format));
     CAPTURE(group);
+    CAPTURE(f16_inject);
     MemoryWeights w;
     const auto seed = static_cast<uint32_t>(d + rank + 7 * static_cast<int>(format) + group);
     // ranges of a trained model's: the down rows over 4 d inputs, the up rows' gates of a few units
     add_branch_weight(w, "down", rank, width, format, group, seed, 3.0f / std::sqrt(static_cast<float>(width)));
-    add_branch_weight(w, "inject", s, width, format, group, seed + 1, 3.0f / std::sqrt(static_cast<float>(width)));
+    add_branch_weight(w, "inject", s, width, f16_inject ? BranchFormat::F16 : format, group, seed + 1,
+                      3.0f / std::sqrt(static_cast<float>(width)));
     add_branch_weight(w, "up", width, rank, format, group, seed + 2, 6.0f / std::sqrt(static_cast<float>(rank)));
     add_branch_weight(w, "down0", rank, width, format, group, seed + 3, 3.0f / std::sqrt(static_cast<float>(width)));
     add_branch_weight(w, "up0", width, rank, format, group, seed + 4, 6.0f / std::sqrt(static_cast<float>(rank)));

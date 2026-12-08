@@ -32,5 +32,6 @@ TEST_SUITE("cpu-ref hyper-connection ops") {
         xs::test::hc::gated_branch(cpu_env(), 256, 128, BranchFormat::Q4, 64, {1, 9});
         xs::test::hc::gated_branch(cpu_env(), 128, 384, BranchFormat::Q8, 32, {3});
         xs::test::hc::gated_branch(cpu_env(), 128, 384, BranchFormat::Q4_0, 32, {2});
+        xs::test::hc::gated_branch(cpu_env(), 128, 256, BranchFormat::Q4, 32, {3}, true);
     }
 }

@@ -41,9 +41,11 @@ TEST_SUITE("device hyper-connection ops" * doctest::skip(!dev::enabled())) {
         xs::test::hc::gated_streams(device_env(), 1);
         xs::test::hc::gated_streams(device_env(), 6);
     }
-    TEST_CASE("gated residual: a branch and a read alone over q4, q8 and Q4_0 weights, decode to prefill rows") {
+    TEST_CASE("gated residual: a branch and a read alone over q4, q8 and Q4_0 weights (an f16 inject), decode to "
+              "prefill rows") {
         using xs::test::hc::BranchFormat;
         xs::test::hc::gated_branch(branch_env(), 2048, 256, BranchFormat::Q4, 32, {1, 2, 3, 8, 9, 64, 200});
+        xs::test::hc::gated_branch(branch_env(), 2048, 256, BranchFormat::Q4, 32, {1, 3, 9, 130}, true);
         xs::test::hc::gated_branch(branch_env(), 2048, 256, BranchFormat::Q8, 32, {1, 3, 8, 64, 200});
         xs::test::hc::gated_branch(branch_env(), 256, 128, BranchFormat::Q4, 64, {1, 5, 9, 33});
         xs::test::hc::gated_branch(branch_env(), 128, 384, BranchFormat::Q4_0, 32, {1, 4, 8, 70});

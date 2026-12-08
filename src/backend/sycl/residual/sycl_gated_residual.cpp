@@ -369,13 +369,13 @@ void up_mix_many(sycl::queue& q, const half* s, const QuantWeight& w, const N* n
 }
 
 // ---- gated_down ----
-// A work-group per (64 rows, part of K): a sub-group per 16 output features of every part (lanes past a part's N
-// read its last row and store nothing). Per step of 128 columns of K the work-group stages its rows of x in local
-// memory once, in f16 as DPAS A tiles (rows past m zero), and every sub-group multiplies them by its features' codes:
-// x is read from memory once for all the outputs (each sub-group loading its own tiles, the work-group's 17 read x 17
-// times through the caches and took longer), and a code is dequantized once for 64 rows (once for 32 took 1.25 times
-// as long). With one part of K the sums go to the outputs, else to the scratch's partial rows, added in part order by
-// a second launch.
+// A work-group per (64 rows, part of K): a sub-group per 16 output features of every quantized part (lanes past a
+// part's N read its last row and store nothing). Per step of 128 columns of K the work-group stages its rows of x in
+// local memory once, in f16 as DPAS A tiles (rows past m zero), and every sub-group multiplies them by its features'
+// codes: x is read from memory once for all the outputs (each sub-group loading its own tiles, the work-group's 17
+// read x 17 times through the caches and took longer), and a code is dequantized once for 64 rows (once for 32 took
+// 1.25 times as long). With one part of K the sums go to the outputs, else to the scratch's partial rows, added in
+// part order by a second launch.
 constexpr int kDownRows = 64;
 constexpr int kDownSlices = kStep / kSlice;  // A tiles of a step: [slice][64 rows][16 columns]
 
@@ -512,6 +512,93 @@ void down_t(sycl::queue& q, const X* x, const DownParts& parts, float* partials,
     });
 }
 
+// ---- gated_down's f16 part: y [m, n] = x @ w^T, n <= 16 ----
+// A work-group per 32 rows: 16 sub-groups, each a sixteenth of K; per 16 columns 32 rows of x by 2D block loads
+// (rows past m zero; f32 rounded to f16) as four DPAS A operands, the weight's 16 columns of each row as the B operand
+// (lanes past n its last row); the sixteen parts summed in local memory in sub-group order. Its own launch: in the
+// quantized parts' launch its sub-group's code cost every sub-group a fifth more time.
+constexpr int kDenseRows = 32;
+constexpr int kDenseParts = 16;
+
+template <typename X>
+struct DenseKernel {
+    const X* x;
+    GatedDense dense;
+    int64_t m, k;
+    sycl::local_accessor<float, 1> slm;  // the parts' sums: [part][32 rows][16 lanes]
+
+    auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<kLanes>}; }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int part = static_cast<int>(sg.get_group_linear_id());
+        const auto m0 = static_cast<int64_t>(it.get_group(0)) * kDenseRows;
+        const int64_t n = dense.n;
+        const half* w = dense.w + std::min<int64_t>(lane, n - 1) * k;
+        const int64_t k_len = k / kDenseParts, k_lo = part * k_len;
+        const auto base = reinterpret_cast<long>(x);
+        const int height = static_cast<int>(m) - 1;
+        float8_v acc[kDenseRows / kTm];
+        #pragma unroll
+        for (int j = 0; j < kDenseRows / kTm; ++j) acc[j] = 0.0f;
+        for (int64_t k0 = k_lo; k0 < k_lo + k_len; k0 += kSlice) {
+            const int8_v bv = *reinterpret_cast<const int8_v*>(w + k0);
+            const int col = static_cast<int>(k0), row = static_cast<int>(m0);
+            if constexpr (std::is_same_v<X, half>) {
+                const int width = static_cast<int>(k * 2) - 1;
+                const ushort32_v a4 =
+                    __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(base, width, height, width, int2_v{col, row});
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    short8_v av;
+                    #pragma unroll
+                    for (int r = 0; r < kTm; ++r) av[r] = static_cast<short>(a4[kTm * j + r]);
+                    acc[j] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(acc[j], av, bv);
+                }
+            } else {
+                const int width = static_cast<int>(k * 4) - 1;
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const uint16_v t = __builtin_IB_subgroup_block_read_flat_u32_m16k16v1(base, width, height, width,
+                                                                                         int2_v{col, row + 16 * h});
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        short8_v av;
+                        #pragma unroll
+                        for (int r = 0; r < kTm; ++r) av[r] = Elem::half_bits(sycl::bit_cast<float>(t[kTm * j + r]));
+                        acc[2 * h + j] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(acc[2 * h + j], av, bv);
+                    }
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < kDenseRows / kTm; ++j) {
+            #pragma unroll
+            for (int r = 0; r < kTm; ++r) slm[(part * kDenseRows + j * kTm + r) * kLanes + lane] = acc[j][r];
+        }
+        sycl::group_barrier(it.get_group());
+        #pragma unroll
+        for (int i = 0; i < kDenseRows / kDenseParts; ++i) {  // sub-group `part` finishes rows part, part + 16
+            const int r = part + i * kDenseParts;
+            if (m0 + r >= m || lane >= n) continue;
+            float sum = 0.0f;
+            for (int p = 0; p < kDenseParts; ++p) sum += slm[(p * kDenseRows + r) * kLanes + lane];
+            dense.y[(m0 + r) * n + lane] = sum;
+        }
+    }
+};
+
+template <typename X>
+void dense_t(sycl::queue& q, const X* x, const GatedDense& dense, int64_t m, int64_t k) {
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(kDenseParts * kDenseRows * kLanes), h);
+        constexpr size_t local = kDenseParts * kLanes;
+        syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(ceil_div(m, kDenseRows)) * local, local),
+                          DenseKernel<X>{x, dense, m, k, slm});
+    });
+}
+
 }  // namespace
 
 bool gated_write_norm_fits(int64_t d, const void* r, const void* y, const void* w, const void* r_out,
@@ -593,8 +680,12 @@ template void gated_up_mix<float>(sycl::queue&, Scratch&, const float*, float, c
 template void gated_up_mix<half>(sycl::queue&, Scratch&, const float*, float, const QuantWeight&, const half*, float*,
                                  int64_t, int64_t, int64_t, float);
 
-bool gated_down_fits(const QuantGemvPart* parts, int count, int64_t k) {
+bool gated_down_fits(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t k) {
     if (count < 1 || count > kQuantGemvParts || k % kStep != 0) return false;
+    if (dense != nullptr && (dense->w == nullptr || dense->n < 1 || dense->n > kLanes || !aligned(dense->w, 32) ||
+                             k % (kDenseParts * kSlice) != 0)) {
+        return false;
+    }
     int64_t n = 0;
     for (int j = 0; j < count; ++j) {
         const QuantWeight& w = parts[j].w;
@@ -607,7 +698,9 @@ bool gated_down_fits(const QuantGemvPart* parts, int count, int64_t k) {
     return n <= kGatedDownMaxN;
 }
 
-size_t gated_down_scratch(const QuantGemvPart* parts, int count, int64_t m, int64_t k, int64_t compute_units) {
+size_t gated_down_scratch(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t m, int64_t k,
+                          int64_t compute_units) {
+    (void)dense;  // its own launch sums in local memory
     const int64_t k_parts = down_k_parts(m, k, compute_units);
     if (k_parts == 1) return 0;
     int64_t n = 0;
@@ -616,9 +709,10 @@ size_t gated_down_scratch(const QuantGemvPart* parts, int count, int64_t m, int6
 }
 
 template <typename X>
-void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPart* parts, int count, int64_t m,
-                int64_t k, int64_t compute_units) {
-    XS_CHECK(gated_down_fits(parts, count, k) && aligned(x, 16), "gated_down: weights or a shape it does not take");
+void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPart* parts, int count,
+                const GatedDense* dense, int64_t m, int64_t k, int64_t compute_units) {
+    XS_CHECK(gated_down_fits(parts, count, dense, k) && aligned(x, 64),
+             "gated_down: weights or a shape it does not take");
     DownParts dp;
     dp.count = count;
     dp.tile_begin[0] = 0;
@@ -635,9 +729,11 @@ void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPar
     }
     const int64_t k_parts = down_k_parts(m, k, compute_units);
     float* partials =
-        k_parts > 1 ? static_cast<float*>(scratch.get(gated_down_scratch(parts, count, m, k, compute_units))) : nullptr;
+        k_parts > 1 ? static_cast<float*>(scratch.get(gated_down_scratch(parts, count, dense, m, k, compute_units)))
+                    : nullptr;
     quant_dispatch(parts[0].w,
                    [&]<QuantCode QC, bool AWQ>() { down_t<QC>(q, x, dp, partials, m, k, k_parts, n_total); });
+    if (dense != nullptr) dense_t(q, x, *dense, m, k);
     if (partials == nullptr) return;
     // y_p[r][c] = the parts of K in order (theirs: hc_sum_silu's sum, without the silu)
     for (int j = 0; j < count; ++j) {
@@ -653,9 +749,9 @@ void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPar
     }
 }
 
-template void gated_down<float>(sycl::queue&, Scratch&, const float*, const QuantGemvPart*, int, int64_t, int64_t,
-                                int64_t);
-template void gated_down<half>(sycl::queue&, Scratch&, const half*, const QuantGemvPart*, int, int64_t, int64_t,
-                               int64_t);
+template void gated_down<float>(sycl::queue&, Scratch&, const float*, const QuantGemvPart*, int, const GatedDense*,
+                                int64_t, int64_t, int64_t);
+template void gated_down<half>(sycl::queue&, Scratch&, const half*, const QuantGemvPart*, int, const GatedDense*,
+                               int64_t, int64_t, int64_t);
 
 }  // namespace xs::sycl_be
