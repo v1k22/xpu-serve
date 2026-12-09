@@ -751,7 +751,11 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   included), Qwen3.5-4B's prefill 19 to 38 % and decode 9 to 21 %, and Qwen3.8-27B Q8_0's prefill on two cards 10 to
   21 % (docs/decisions/0047). Two ideas of its host side followed, with no code taken: a step's table rows read on
   one thread (its PLE table reader) and a step's inputs and outputs through pinned host memory: Qwen4-35B-A3B's
-  decode up another 16 to 22 % (27 % with MTP), Qwen3.5-4B's 5 to 6 % (docs/decisions/0047, round 2).
+  decode up another 16 to 22 % (27 % with MTP), Qwen3.5-4B's 5 to 6 % (docs/decisions/0047, round 2). Then two
+  ideas of its native sparse attention, again with no code taken: every group scored for a few queries, then a
+  work-group a row selecting over the groups above a floor (its `qsa.cpp` score and `topk_wg.hpp` select), here over
+  our exact selection's intervals, and short runs of a query's keys a work-group: Qwen4-35B-A3B's decode past 2,051
+  tokens up 4 to 8 % (10 % with MTP).
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

@@ -1001,6 +1001,81 @@ plain and with MTP and for Qwen3.5-4B; KL of the Qwen4 q4 pack from fp32 0.10008
 runs' spread (2,642 to 2,713 tok/s at a 512-token prompt): a token there is 79 ms of the device's and the host time
 removed tens of microseconds; the greedy text over four chat prompts is main's.
 
+### Round 2: Qwen4's sparse attention at decode and verify (2026-12-09)
+
+Kernels, one Arc Pro B60, f16 cache: device time of the selection's and the attention's launches a call at Qwen4's
+shapes (16 query heads, 2 KV heads of 256, an indexer of 4 heads of 128, groups of 4, 512 of them), median of 40
+calls behind a busy queue with L2 flushed by reads before each (`qsa_test bench`, outside the repo), us, main
+6683497 / now; theirs: their native QSA decode (`qsa_decode` at 24 query heads, the only grouping it takes: its
+selection costs the same, its attention more) through the comparison's bench, their prep left out:
+
+| context, queries | score | resolve | attention + combine | span | theirs: score, select, attention + merge, span |
+|---|---|---|---|---|---|
+| 4K, 1 | 50.9 / 11.1 | 49.8 / 28.7 | 47.8 / 28.0 | 150.8 / 70.2 | 6.2, 15.0, 23.9, 45.3 |
+| 4K, 3 | 75.4 / 13.0 | 50.5 / 31.1 | 56.0 / 45.1 | 184.3 / 91.7 | 6.5, 16.4, 45.2, 68.3 |
+| 4K, 8 | 80.2 / 13.3 | 50.8 / 30.5 | 68.2 / 66.5 | 201.3 / 112.8 | 7.0, 14.7, 85.5, 107.5 |
+| 16K, 1 | 51.1 / 12.3 | 56.7 / 26.3 | 49.4 / 27.9 | 159.5 / 68.9 | 7.2, 25.2, 24.9, 57.6 |
+| 16K, 3 | 75.5 / 13.9 | 56.2 / 26.3 | 62.0 / 55.7 | 196.1 / 98.5 | 7.5, 24.6, 54.2, 86.7 |
+| 16K, 8 | 79.7 / 16.0 | 57.3 / 26.6 | 87.9 / 85.8 | 227.4 / 131.1 | 8.5, 25.1, 116.5, 150.4 |
+| 64K, 1 | 52.6 / 19.9 | 89.0 / 29.0 | 49.8 / 28.1 | 193.6 / 79.3 | 14.6, 21.6, 25.6, 62.2 |
+| 64K, 3 | 76.4 / 30.2 | 88.9 / 30.2 | 65.3 / 61.2 | 233.0 / 124.3 | 15.6, 22.6, 58.8, 97.3 |
+| 64K, 8 | 88.2 / 51.0 | 88.9 / 30.3 | 109.8 / 107.8 | 289.5 / 191.6 | 18.3, 22.7, 139.7, 181.0 |
+
+The resolve column counts the fallback launch (0.7 to 1.2 us). Over an int8 cache the spans are 148.9 / 66.2,
+157.4 / 65.8 and 191.9 / 76.8 at one query and 4K / 16K / 64K (theirs 46.2, 58.6, 63.6), 187.4 / 88.4 at three and
+16K. Their kernels are as fast with L2 warm; ours are faster then (16K, one query: 53.4 against their 57.6; 64K
+59.4 against 62.2). Three queries (an MTP verify of two drafts): the decode attention kernel and the per-unit one tie
+on the B60 (the decode kernel 45.5 / 54.9 / 60.9 at 4K / 16K / 64K, the per-unit one with the new combine 49.2 /
+55.6 / 59.6); from four the per-unit one is faster (8 queries at 16K: 86 against 118).
+
+The same on the Arc B390 (ptl-86, 16 query heads), the per-unit attention kernel with the new combine
+(`qsa_decode_rows` 0), us, main / now:
+
+| context, queries | score | resolve | attention + combine | span |
+|---|---|---|---|---|
+| 4K, 1 | 34.4 / 10.2 | 42.5 / 25.7 | 57.9 / 50.9 | 135.4 / 88.2 |
+| 16K, 1 | 36.2 / 17.1 | 48.6 / 24.0 | 58.3 / 50.9 | 143.8 / 93.2 |
+| 64K, 1 | 60.8 / 52.5 | 76.5 / 25.0 | 58.2 / 50.4 | 196.6 / 129.2 |
+| 16K, 3 | 49.0 / 18.9 | 48.6 / 23.9 | 123.0 / 116.7 | 221.1 / 160.8 |
+| 64K, 3 | 73.3 / 64.3 | 77.0 / 25.5 | 132.0 / 125.4 | 283.5 / 216.3 |
+| 16K, 8 | 55.2 / 30.3 | 49.3 / 23.6 | 234.2 / 231.3 | 339.6 / 286.1 |
+| 64K, 8 | 80.4 / 91.2 | 77.6 / 25.2 | 308.4 / 304.5 | 466.9 / 422.6 |
+
+(The score at 64K and 8 queries is slower there, four pairs of tokens each reading the group keys, the selection
+faster.) The decode attention kernel's launch on the B390: 56 to 57 us at one query against the per-unit kernel's
+48 to 49, 132 against 114 at three.
+
+In Qwen4's decode step (q4 pack, 16K prompt, `XS_SYCL_PROFILE`): SparseAttention 1.61 to 0.72 ms of the step's
+device time (10 layers), the step 10.66 to 9.76 ms.
+
+End to end on one B60, `bench` through the round's script with two cases more (decode past the budget at 32K, plain
+and MTP k = 2), main 6683497 and this branch in one session as main, this, main, this; each cell the mean of the two
+runs' warm runs 1 and 2 (of 3). prefill tok/s / decode tok/s:
+
+| case | main | now | prefill | decode |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 (ctx 4096, 128 generated) | 3,272 / 99.5 | 3,271 / 99.4 | -0 % | -0 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 3,755 / 89.5 | 3,748 / 93.4 | -0 % | +4 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 3,405 / 86.3 | 3,412 / 92.9 | +0 % | +8 % |
+| Qwen4-35B-A3B q4, prompt 32,768 (ctx 34,816) | 3,327 / 85.5 | 3,325 / 92.5 | -0 % | +8 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 1,090 / 99.9 | 1,092 / 99.8 | +0 % | -0 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 998 / 139.8 | 993 / 139.4 | -1 % | -0 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 2,597 / 118.0 | 2,631 / 129.4 | +1 % | +10 % |
+| Qwen4-35B-A3B q4, prompt 32,768, MTP k = 2 | 2,717 / 151.2 | 2,706 / 161.2 | -0 % | +7 % |
+
+A decode token at 16K went from 11.6 to 10.8 ms. Below the budget (the 512-token prompt and the chat prompts) nothing
+changed: those steps attend densely, on the paged and flash kernels.
+
+Gates: the device suites 147 / 147 at f16 and at f32 on the B60 (main's 145 and the two new cases); the CPU suite 828
+/ 828; KL of the Qwen4 q4 pack from fp32 0.10008, as main (its 512-token chunks stay below the budget); greedy text
+as main's over six chat prompts of 128 tokens, plain and with MTP k = 2 (below the budget: the same kernels). Over
+three 16K prompts of 128 tokens, plain: two as main's, the third a near synonym after 430 characters; with MTP k = 2
+one as main's, two after 78 and 101 characters. The attention's sums are reordered by the decode kernel's split (f32
+accurate either way: under 3e-6 of a row from fp64), and the 101-character fork is one main takes itself between its
+plain and MTP runs (main's plain run writes the word this branch's MTP run writes). The selection equals the fp64
+reference in every case of the bench (1, 3, 8, 600 and 2,048 queries over 100 to 65,536 tokens, keys of exactly 0,
+duplicated keys, and the fallbacks forced by small caps) on the B60 and the B390, bit for bit run to run.
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device

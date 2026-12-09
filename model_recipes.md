@@ -942,6 +942,10 @@ Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decision
 Since the host side of a step (decision 0047, round 2: the n-gram rows on one thread, pinned staging): decode 99 /
 90 / 86 tok/s after those prompts (82 / 77 / 75 the same day before it), 100 over chat prompts (82), 140 with MTP
 k = 2 over chat prompts (110) and 118 over 16K prompts (97); prefill within 1 % (chat prompts 5 to 7 % faster).
+Since its sparse attention at decode (decision 0047, round 2: the selection of a few queries in a dense layout, a
+decode attention kernel): past 2,051 tokens decode 93 / 93 / 92 tok/s after prompts of 2,048 / 16,384 / 32,768
+tokens (89 / 86 / 85 before), 129 with MTP k = 2 over 16K prompts (118) and 161 after a 32K prompt (151); the sparse
+attention 0.72 ms of the step's 9.8 ms on the device at 16K (1.6 of 10.7); below the budget and prefill unchanged.
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
