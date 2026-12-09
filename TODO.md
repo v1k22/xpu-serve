@@ -535,6 +535,11 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       Qwen4's gated residual, the MoE block, the decode GEMV for 1 to 32 rows with a fused gate | up, the Gated
       DeltaNet prefill and its replay at the next step. One B60: Qwen4 prefill +43 to +56 %, decode +12 to +21 %;
       Qwen3.5-4B prefill +19 to +38 %, decode +9 to +21 %; Qwen3.8-27B Q8_0 (two cards) prefill +10 to +21 %
+- [ ] Qwen4 q4 on one B60 at `--ctx 67584 --kv-dtype i8 --spec mtp --spec-k 2 --no-vision --prefill-chunk 512`: a
+      generation past ~63,000 tokens fails with "out of device memory: 33 MiB more than the 23,074 MiB it holds" (500;
+      seen on 3 of 300 hard-100 answers, 2026-12-06/07, binary before the Xenithium kernels): something a long decode
+      or verify step allocates is not in the load-time bill. Reproduce with one long generation, find the allocation
+      (the step's scratch at that length: QSA, the MTP head's, a verify's kept inputs), bill it
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)
