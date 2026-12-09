@@ -28,6 +28,7 @@ struct Spec {
     int64_t hk = 2, hv = 4, d = 32;  // key heads, value heads, their width (Dk = Dv)
     bool sigmoid_gate = false;       // Qwen4's output gate; else Qwen3.5's SiLU
     bool tiled = false;              // a GGUF checkpoint's value head order, swapped around the recurrence
+    int64_t hidden = 0;  // a and b projected from rows h [T, hidden] by f16 weights, as the decoder does; 0: inputs
     int64_t channels() const { return 2 * hk * d + hv * d; }
 };
 
@@ -61,6 +62,29 @@ inline void add_weights(MemoryWeights& w, const Spec& s, const std::string& pref
     for (int64_t i = 0; i < s.d; ++i)
         nw.data<float>()[i] += 1.0f;
     w.add(prefix + "norm", std::move(nw));
+    if (s.hidden > 0) {
+        w.add(prefix + "wa", rng.uniform(DType::F16, {s.hv, s.hidden}, 0.3f));
+        w.add(prefix + "wb", rng.uniform(DType::F16, {s.hv, s.hidden}, 0.3f));
+    }
+}
+
+// The layer's graph inputs: x, z, and a and b, or (Spec::hidden) h with a and b its projections.
+struct Inputs {
+    Value x, a, b, z;
+};
+inline Inputs graph_inputs(Graph& g, const MemoryWeights& w, const Spec& s, const std::string& prefix) {
+    Inputs in;
+    in.x = g.input("x", DType::F32, {kT, s.channels()});
+    if (s.hidden > 0) {
+        const Value h = g.input("h", DType::F32, {kT, s.hidden});
+        in.a = g.matmul(h, g.weight(w, prefix + "wa"));
+        in.b = g.matmul(h, g.weight(w, prefix + "wb"));
+    } else {
+        in.a = g.input("a", DType::F32, {kT, s.hv});
+        in.b = g.input("b", DType::F32, {kT, s.hv});
+    }
+    in.z = g.input("z", DType::F32, {kT, s.hv, s.d});
+    return in;
 }
 
 // The layer over x [T, C], a and b [T, Hv], z [T, Hv, D], as the decoder builds it. `plain`: the q slice and the
@@ -95,8 +119,12 @@ inline Value layer(Graph& g, const MemoryWeights& w, const Spec& s, const std::s
 inline TensorMap inputs(TensorRng& rng, const Spec& s, int64_t tokens) {
     TensorMap in;
     in["x"] = rng.uniform(DType::F32, {tokens, s.channels()}, 1.5f);
-    in["a"] = rng.uniform(DType::F32, {tokens, s.hv}, 2.0f);
-    in["b"] = rng.uniform(DType::F32, {tokens, s.hv}, 3.0f);
+    if (s.hidden > 0) {
+        in["h"] = rng.uniform(DType::F32, {tokens, s.hidden}, 1.0f);
+    } else {
+        in["a"] = rng.uniform(DType::F32, {tokens, s.hv}, 2.0f);
+        in["b"] = rng.uniform(DType::F32, {tokens, s.hv}, 3.0f);
+    }
     in["z"] = rng.uniform(DType::F32, {tokens, s.hv, s.d}, 2.0f);
     return in;
 }
@@ -168,10 +196,8 @@ inline void steps_match_fp64(const Env& env, const Spec& s, const std::vector<in
     add_weights(w, s, "l.", static_cast<uint32_t>(11 + s.d + s.sigmoid_gate));
     const auto build = [&](bool plain) {
         Graph g;
-        const Value out =
-            layer(g, w, s, "l.", g.input("x", DType::F32, {kT, s.channels()}), g.input("a", DType::F32, {kT, s.hv}),
-                  g.input("b", DType::F32, {kT, s.hv}), g.input("z", DType::F32, {kT, s.hv, s.d}), "gdn", plain);
-        g.output("out", out);
+        const Inputs in = graph_inputs(g, w, s, "l.");
+        g.output("out", layer(g, w, s, "l.", in.x, in.a, in.b, in.z, "gdn", plain));
         return g;
     };
     const auto fused = env.compile(build(false), w);
@@ -185,14 +211,19 @@ inline void steps_match_fp64(const Env& env, const Spec& s, const std::vector<in
         fused->run(in, out);
         plain->run(in, alt);
         xs.push_back(in.at("x"));
-        as.push_back(in.at("a"));
-        bs.push_back(in.at("b"));
+        as.push_back(in.at(s.hidden > 0 ? "h" : "a"));
+        bs.push_back(in.at(s.hidden > 0 ? "h" : "b"));
         zs.push_back(in.at("z"));
         outs.push_back(out.at("out").clone());
         plains.push_back(alt.at("out").clone());
         CHECK(all_close(out.at("out"), alt.at("out"), env.atol, env.rtol));
     }
-    const Tensor64 want = reference(w, s, "l.", concat(xs), concat(as), concat(bs), concat(zs));
+    Tensor64 a_all = concat(as), b_all = concat(bs);
+    if (s.hidden > 0) {  // the projections of h
+        a_all = ref::matmul(a_all, to_f64(w.tensor("l.wa")));
+        b_all = ref::matmul(b_all, to_f64(w.tensor("l.wb")));
+    }
+    const Tensor64 want = reference(w, s, "l.", concat(xs), a_all, b_all, concat(zs));
     const Tensor64 got = concat(outs), got_plain = concat(plains);
     const auto close = [&](const Tensor64& t) {
         const HostTensor h =
@@ -206,7 +237,7 @@ inline void steps_match_fp64(const Env& env, const Spec& s, const std::vector<in
 // session_cases.h's layer of each kind of state with this layer in place of the conv and the gated delta rule alone:
 // "gdn" the layer's output over x, a, b, z, and "attn" attention over a KV cache (in a sliding window, when given).
 // Tiled: a GGUF checkpoint's value head order.
-template <bool Tiled>
+template <bool Tiled, int64_t Hidden = 0>
 struct GdnLayerOf {
     static constexpr int64_t kHkv = session::HybridLayer::kHkv;
     static constexpr const char* kOutputs[] = {"gdn", "attn"};
@@ -218,9 +249,8 @@ struct GdnLayerOf {
         const Spec s = spec(dk);
         if (segments) graph.allow_segments();
         add_weights(weights, s, "l.", 41);
-        graph.output("gdn", layer(graph, weights, s, "l.", graph.input("x", DType::F32, {kT, s.channels()}),
-                                  graph.input("a", DType::F32, {kT, s.hv}), graph.input("b", DType::F32, {kT, s.hv}),
-                                  graph.input("z", DType::F32, {kT, s.hv, s.d}), "gdn", false));
+        const Inputs in = graph_inputs(graph, weights, s, "l.");
+        graph.output("gdn", layer(graph, weights, s, "l.", in.x, in.a, in.b, in.z, "gdn", false));
         const int kv = graph.add_kv_slot(kHkv, d, window, "attn");
         const auto [k_all, v_all] = graph.kv_cache(kv, graph.input("ak", DType::F32, {kT, kHkv, d}),
                                                    graph.input("av", DType::F32, {kT, kHkv, d}));
@@ -230,7 +260,7 @@ struct GdnLayerOf {
         graph.validate();
     }
 
-    static Spec spec(int64_t dk) { return Spec{2, 4, dk, false, Tiled}; }
+    static Spec spec(int64_t dk) { return Spec{2, 4, dk, false, Tiled, Hidden}; }
 
     static TensorMap inputs(TensorRng& rng, int64_t tokens, int64_t dk = session::HybridLayer::kDk,
                             int64_t d = session::HybridLayer::kD) {
@@ -245,6 +275,7 @@ struct GdnLayerOf {
 };
 using GdnLayer = GdnLayerOf<false>;
 using TiledGdnLayer = GdnLayerOf<true>;
+using ProjectedGdnLayer = GdnLayerOf<false, 96>;  // a and b from f16 projections, as the decoder builds them
 
 // Speculative rounds over GdnLayer: a session that may cut a step of up to 4 tokens back inside (rewind_tokens 4),
 // three sequences, against sessions of one sequence that never run the dropped tokens (the last step undone whole,
@@ -344,6 +375,43 @@ inline void spec_rounds(const session::Env& env, int64_t dk) {
     CHECK(plain[1]->num_cached() == at);
     alone(1, in_of(3), 3);
     alone(1, in_of(130), 130);
+}
+
+// The same steps on two sessions of one layer that differ only in how a backend runs them (the SYCL session's short
+// steps in one launch or in three, backend option gdn_core): speculative rounds of 1, 2 and 3 rows cut back at every
+// count, a prefill chunk after a cut, decode steps after it; every output of one within the tolerance of the other's.
+template <class Layer = GdnLayer>
+inline void same_steps(const session::Env& env, const session::Env& other, int64_t dk) {
+    CAPTURE(dk);
+    const Layer layer(0, true, dk, 32);
+    const Graph* programs[] = {&layer.graph};
+    const auto a = env.compile(programs, layer.weights, 4, 1);
+    const auto b = other.compile(programs, layer.weights, 4, 1);
+    TensorRng rng(static_cast<uint32_t>(91 + dk));
+    const auto both = [&](int64_t rows, int64_t keep) {
+        CAPTURE(rows);
+        CAPTURE(keep);
+        const TensorMap in = Layer::inputs(rng, rows, dk, 32);
+        TensorMap got, want;
+        const int64_t base = a->num_cached();
+        a->run(in, got);
+        b->run(in, want);
+        CHECK(session::outputs_close(got, want, env));
+        if (keep < rows) {
+            a->truncate(base + keep);
+            b->truncate(base + keep);
+        }
+        CHECK(a->num_cached() == b->num_cached());
+    };
+    both(37, 37);
+    for (const int64_t rows : {1, 2, 3}) {
+        for (int64_t keep = 0; keep <= rows; ++keep) both(rows, keep);
+    }
+    both(3, 1);
+    both(70, 70);  // the cut's row first, then the chunk
+    both(1, 1);
+    both(2, 0);
+    both(1, 1);
 }
 
 }  // namespace xs::test::gdn

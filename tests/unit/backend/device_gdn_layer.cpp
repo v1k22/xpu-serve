@@ -3,7 +3,8 @@
 // its rows, the gated norm in one pass): steps of prefill chunks and short ones against fp64 and against the same
 // graph left unfused, at Dk 32, 64 and 128 and both output gates; and the session's checks of its state with that
 // layer (session_cases.h: truncate inside a step at every count, the last step undone, segments of several
-// sequences cut back inside, snapshots, copies).
+// sequences cut back inside, snapshots, copies); and its short steps in one launch (plan_gdn_core) against its three
+// launches (backend option gdn_core=off).
 #include "device_test_support.h"
 #include "gdn_layer_cases.h"
 
@@ -48,6 +49,7 @@ TEST_SUITE("device gdn layer" * doctest::skip(!dev::enabled())) {
         g::steps_match_fp64(device_env(), {2, 6, 128, false}, {2048, 2, 64, 130, 1});
         g::steps_match_fp64(device_env(), {2, 6, 32, true, true}, {7, 1, 40, 2});  // a GGUF checkpoint's head order
         g::steps_match_fp64(device_env(), {2, 6, 128, false, true}, {300, 3, 1});
+        g::steps_match_fp64(device_env(), {2, 4, 128, true, false, 96}, {5, 1, 2, 70, 3, 1});  // a, b projected
     }
     TEST_CASE("a Gated DeltaNet layer's state: truncate inside a step, undo, segments, snapshots, copies") {
         namespace s = xs::test::session;
@@ -63,6 +65,22 @@ TEST_SUITE("device gdn layer" * doctest::skip(!dev::enabled())) {
         s::copy_prefix<Layer>(env, 6);
         s::segments<Layer>(env, 128);
         s::segments_truncate<Layer>(env, 128);
+    }
+    TEST_CASE("a Gated DeltaNet layer's short steps in one launch match its three launches") {
+        // the SYCL session's core (gdn_core) against its three launches; another backend compares a session with itself
+        xs::test::session::Env launches = device_session_env();
+        launches.compile = [](std::span<const xs::graph::Graph* const> programs, const xs::WeightStore& w,
+                              int64_t rewind, int64_t sequences) {
+            xs::SessionOptions o = dev::options();
+            o.rewind_tokens = rewind;
+            o.sequences = sequences;
+            if (dev::backend().name() == "sycl") o.extra["gdn_core"] = "off";
+            return dev::backend().compile(programs, w, o);
+        };
+        for (const int64_t dk : {32, 64, 128})
+            xs::test::gdn::same_steps(device_session_env(), launches, dk);
+        xs::test::gdn::same_steps<xs::test::gdn::TiledGdnLayer>(device_session_env(), launches, 128);
+        xs::test::gdn::same_steps<xs::test::gdn::ProjectedGdnLayer>(device_session_env(), launches, 128);
     }
     TEST_CASE(
         "a Gated DeltaNet layer's speculative rounds: every cut, several sequences, a chunk and a snapshot after") {

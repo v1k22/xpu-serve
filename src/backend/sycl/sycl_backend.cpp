@@ -16,6 +16,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -190,6 +191,7 @@ struct Rows {
 struct Step {
     int64_t tokens = 0;  // kT
     int64_t kv_len = 0;  // kL
+    bool segmented = false;  // a step of several sequences' segments (run_segments): a plan of its own
 };
 
 // Where a value lives on the device: an offset in the step's arena, inside a weight or constant (Leaf, by node), or
@@ -209,6 +211,9 @@ struct Plan {
     std::vector<uint8_t> in_place;  // a fused residual GEMM (mm_add_) writing into its residual's memory
     // a gated residual's normed streams and their flat view, kept in f16 at this step (SyclProgram::half_normed_)
     std::vector<uint8_t> half_normed;
+    // ops another op's launch does at this step (a Gated DeltaNet layer's conv and recurrence in its core at the gated
+    // norm: SyclProgram::plan_gdn_core)
+    std::vector<uint8_t> skip;
     size_t arena_bytes = 0;
     DeviceBuffer ew_programs;  // the elementwise programs (sycl_be::EwProgram) at this plan's shapes, by group
 };
@@ -681,6 +686,7 @@ public:
                                   integrated_gpu(shared.q.get_device())
                               ? kGdnScanHeadsIgpu
                               : INT64_MAX),
+          gdn_core_(options.extra.count("gdn_core") == 0 || options.extra.at("gdn_core") != "off"),
           profiling_(env_flag("XS_SYCL_PROFILE")),
           timeline_(timeline_path()),
           sync_(env_flag("XS_SYCL_SYNC")),
@@ -836,6 +842,7 @@ public:
                 steps.push_back(Step{s.tokens, cached() + s.tokens});
                 const int64_t len = steps.back().kv_len;
                 XS_CHECK(len <= max_context_, "sycl: ", len, " tokens exceed max_context ", max_context_);
+                steps.back().segmented = true;
                 rows += s.tokens;
                 longest = std::max(longest, steps.back().kv_len);
             }
@@ -847,6 +854,7 @@ public:
         Step step = check_inputs(inputs);
         XS_CHECK(step.tokens == rows, "sycl: the inputs have ", step.tokens, " rows; the segments have ", rows);
         step.kv_len = longest;  // what the plan bills: no step of a segment reads more
+        step.segmented = true;
         const std::vector<char>* live = only.empty() ? nullptr : &live_for(only);
         std::vector<HostTensor> keep_alive;
         try {
@@ -2183,6 +2191,8 @@ private:
         }
         plan_gdn(readers);
         plan_norm_gate(readers);
+        core_.assign(nodes.size(), -1);
+        plan_gdn_core(readers);
         plan_geglu(readers);
         plan_gated_residual(readers, weights);
         // Add(RmsNorm(x, w), c) with c a row vector: one norm with a bias (adaptive norms' shift).
@@ -2284,6 +2294,10 @@ private:
             reads_[i].push_back(nodes[vc].inputs[1]);
         }
         plan_packed(readers);
+        for (GdnPlan& g : gdns_) {  // a and b in a packed launch stay there (plan_gdn_core)
+            if (g.ab_x.node >= 0 && (pk_of_[static_cast<size_t>(g.a.node)] >= 0 || pk_of_[static_cast<size_t>(g.b.node)] >= 0))
+                g.ab_x = Value{-1, 0};
+        }
         plan_elementwise(readers);
         // MatMuls with quantized weights of one format that read the same x (an MLP's gate and up, attention's q, k
         // and v): at decode sizes the first runs them all in one GEMV launch, which fills the device where a small
@@ -2562,6 +2576,16 @@ private:
         int32_t conv = -1;  // the CausalConv node: gdn_conv_prep writes its rows into that node's memory
         Value a, b, dt_bias, neg_a;  // the raw gates the recurrence forms decay and beta from
         float eps = 0.0f;
+        int32_t delta = -1;  // the GatedDelta node
+        // The gated norm's Mul (plan_norm_gate) where a short step runs the layer in one launch (plan_gdn_core), or -1;
+        // its z, norm weight, eps and act
+        int32_t mul = -1;
+        Value z, norm_w;
+        float norm_eps = 0.0f;
+        sycl_be::UnaryOp act = sycl_be::UnaryOp::Silu;
+        // a and b's MatMuls over f16 weights, which the core then makes itself (their launches skipped): x, the two
+        // nodes and weights, or ab_x invalid
+        Value ab_x{-1, 0}, wa, wb;
     };
     // Reshape(Transpose(Reshape(x, [T, r, hk(, d)]), [0, 2, 1(, 3)]), [T, r hk(, d)]), the decoder's swap_head_order
     // of x from a tiled checkpoint's head order into the recurrence's, each node read by the next alone (`rows`: x has
@@ -2728,7 +2752,7 @@ private:
             }
             const auto idx = static_cast<int32_t>(gdns_.size());
             gdns_.push_back(GdnPlan{sh, static_cast<int32_t>(c), a, b, dt_bias, neg_a,
-                                    std::get<graph::StateAttrs>(gd.attrs).qk_l2norm_eps});
+                                    std::get<graph::StateAttrs>(gd.attrs).qk_l2norm_eps, static_cast<int32_t>(i)});
             gdn_conv_[c] = idx;
             gdn_[i] = idx;
             reads_[i] = {Value{static_cast<int32_t>(c), 0}, a, b, dt_bias, neg_a};
@@ -2782,6 +2806,64 @@ private:
             reads_[nm].clear();
         }
     }
+
+    // A Gated DeltaNet layer on the fused path whose output only its gated norm reads (plan_gdn, plan_norm_gate; through
+    // the swap back of a tiled checkpoint's heads): a step of up to kGdnCoreRows rows of one sequence runs the layer in
+    // one launch at the norm's Mul (sycl_gdn_core.cpp; core_runs): the conv and the recurrence do not launch (Plan::skip)
+    // and the conv's input rows and the raw gates live until the Mul. Other steps keep the three launches. Backend
+    // option gdn_core=off: never.
+    void plan_gdn_core(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        if (!gdn_core_) return;
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (norm_gate_[i] < 0) continue;
+            const Value x = reads_[i][0];
+            if (x.index != 0 || gdn_[static_cast<size_t>(x.node)] < 0) continue;
+            GdnPlan& g = gdns_[static_cast<size_t>(gdn_[static_cast<size_t>(x.node)])];
+            if (readers[static_cast<size_t>(g.delta)] != 1) continue;  // the recurrence's output: the norm's alone
+            const auto [swap_a, swap_b] = norm_swap_[i];
+            const int64_t r = g.shape.v_heads / g.shape.k_heads;
+            const bool swapped = swap_a != 0;
+            if (swapped != g.shape.tiled || (swapped && (swap_a != g.shape.k_heads || swap_b != r))) continue;
+            const Dims& out = nodes[i].outputs[0].shape;
+            if (out != Dims{kT, g.shape.v_heads, g.shape.dv} || dtype_[i][0] == DType::BF16) continue;
+            const Node& norm = nodes[static_cast<size_t>(norm_gate_[i])];
+            g.mul = static_cast<int32_t>(i);
+            g.norm_w = reads_[i][1];
+            g.z = reads_[i][2];
+            g.norm_eps = std::get<graph::NormAttrs>(norm.attrs).eps;
+            g.act = static_cast<sycl_be::UnaryOp>(act_mul_[i]);
+            core_[i] = gdn_[static_cast<size_t>(x.node)];
+            // a = x @ wa^T and b = x @ wb^T over one x, f16 weights [Hv, hidden], read by the gates alone: in the core
+            const auto projection = [&](const Value& v) -> const Node* {
+                const auto mm = static_cast<size_t>(v.node);
+                const Node& n = nodes[mm];
+                if (v.index != 0 || n.kind != OpKind::MatMul || readers[mm] != 1 || fused_[mm] != Fused::No ||
+                    graph_.node(n.inputs[1]).kind != OpKind::Weight ||
+                    dt(n.inputs[1]) != DType::F16 || dt(n.inputs[0]) != DType::F32 ||
+                    graph_.type(n.inputs[1]).shape.size() != 2 || graph_.type(n.inputs[1]).shape[0] != g.shape.v_heads ||
+                    graph_.type(n.inputs[0]).shape != (Dims{kT, graph_.type(n.inputs[1]).shape[1]}))
+                    return nullptr;
+                return &n;
+            };
+            const Node* pa = projection(g.a);
+            const Node* pb = projection(g.b);
+            if (pa != nullptr && pb != nullptr && pa->inputs[0] == pb->inputs[0]) {
+                g.ab_x = pa->inputs[0];
+                g.wa = pa->inputs[1];
+                g.wb = pb->inputs[1];
+            }
+        }
+    }
+    // Whether a step runs GDN layer g in one launch (plan_gdn_core): one sequence's step of up to kGdnCoreRows rows,
+    // in a session whose logs hold at most kGdnCorePending rows.
+    bool core_runs(const GdnPlan& g, const Step& step) const {
+        return g.mul >= 0 && !step.segmented && step.tokens >= 1 &&
+               step.tokens <= sycl_be::gdn_core_rows(g.shape, core_threads()) &&
+               shared_.rewind_tokens <= sycl_be::kGdnCorePending;
+    }
+    // The threads the device runs at once at 128 registers: 8 an XVE (a compute unit).
+    int64_t core_threads() const { return attention_.compute_units * 8; }
 
     struct MoePlan {  // a MoE block run as sycl_be::moe_block (plan_moe)
         Value x, logits, gate_up, down;
@@ -4169,7 +4251,7 @@ private:
     }
 
     const Plan& plan_for(const Step& step) {
-        const std::pair<int64_t, int64_t> key{step.tokens, l_dependent_ ? step.kv_len : 0};
+        const std::tuple<int64_t, int64_t, bool> key{step.tokens, l_dependent_ ? step.kv_len : 0, step.segmented};
         if (const auto it = plans_.find(key); it != plans_.end()) return it->second;
         if (plans_.size() >= 64) plans_.clear();
         return plans_.emplace(key, build_plan(step)).first->second;
@@ -4177,7 +4259,7 @@ private:
 
     // Whether the step launches node i: not a name for other memory, and wanted by the outputs asked for.
     bool launches(size_t i, const Plan& p, const std::vector<char>* live) const {
-        if (p.alias[i] != 0 || graph_.nodes()[i].kind == OpKind::Input) return false;
+        if (p.alias[i] != 0 || p.skip[i] != 0 || graph_.nodes()[i].kind == OpKind::Input) return false;
         if (norm_at_[i] >= 0) return false;  // written with the gated write it reads (plan_gated_residual)
         // a GLU's other matmul and its Mul, where its lead matmul writes the product (plan_glu)
         const int32_t mul = glu_of_.empty()     ? -1
@@ -4198,6 +4280,22 @@ private:
         p.locs.resize(count);
         p.alias.assign(count, 0);
         p.in_place.assign(count, 0);
+        // A Gated DeltaNet layer's short step in one launch at its gated norm's Mul (plan_gdn_core): its conv and
+        // recurrence do not launch, and the conv's input rows and the raw gates are read there.
+        p.skip.assign(count, 0);
+        std::vector<std::vector<Value>> core_reads(count);
+        for (const GdnPlan& g : gdns_) {
+            if (!core_runs(g, step)) continue;
+            p.skip[static_cast<size_t>(g.conv)] = 1;
+            p.skip[static_cast<size_t>(g.delta)] = 1;
+            if (g.ab_x.node >= 0) {  // a and b made in the core
+                p.skip[static_cast<size_t>(g.a.node)] = 1;
+                p.skip[static_cast<size_t>(g.b.node)] = 1;
+                core_reads[static_cast<size_t>(g.mul)] = {nodes[static_cast<size_t>(g.conv)].inputs[0], g.ab_x};
+            } else {
+                core_reads[static_cast<size_t>(g.mul)] = {nodes[static_cast<size_t>(g.conv)].inputs[0], g.a, g.b};
+            }
+        }
         // A profiled step of a few tokens runs its ops again once it is done (profile_kinds): no value's memory is
         // given to another, and nothing is computed in place.
         const bool keep_values = profiling_ && step.tokens <= kFewTokens;
@@ -4330,9 +4428,11 @@ private:
                         new_block(j);
                     break;
             }
-            for (const Value& in : reads_[i]) {
-                const int b = block_of[static_cast<size_t>(in.node)][static_cast<size_t>(in.index)];
-                if (b >= 0) block_last[static_cast<size_t>(b)] = std::max(block_last[static_cast<size_t>(b)], i);
+            for (const std::vector<Value>* list : {&reads_[i], static_cast<const std::vector<Value>*>(&core_reads[i])}) {
+                for (const Value& in : *list) {
+                    const int b = block_of[static_cast<size_t>(in.node)][static_cast<size_t>(in.index)];
+                    if (b >= 0) block_last[static_cast<size_t>(b)] = std::max(block_last[static_cast<size_t>(b)], i);
+                }
             }
         }
         for (const auto& out : graph_.outputs()) {
@@ -4649,6 +4749,9 @@ private:
                     }
                     with_out([&](auto* y) { sycl_be::geglu_gemm(q_, x, geglu_w_[i], y, m, ws[0], ws[1]); });
                     return;
+                }
+                if (core_[i] >= 0 && p.skip[static_cast<size_t>(gdns_[static_cast<size_t>(core_[i])].delta)] != 0) {
+                    return run_gdn_core(i, p);  // the GDN layer in one launch (plan_gdn_core)
                 }
                 if (norm_gate_[i] >= 0) {  // rms_norm(x, w) * act(z) in one pass (plan_norm_gate)
                     const int64_t width = out_shape.back();
@@ -5394,6 +5497,61 @@ private:
         }
     }
 
+    // The gated norm's Mul node i of a GDN layer whose step runs in one launch (plan_gdn_core): gdn_decode_core over the
+    // conv's input rows, the raw gates and z, into the Mul's memory, both slots' state and logs as run_gdn_conv and
+    // run_gdn_delta would leave them.
+    void run_gdn_core(size_t i, const Plan& p) {
+        const GdnPlan& g = gdns_[static_cast<size_t>(core_[i])];
+        const auto& nodes = graph_.nodes();
+        const Node& conv = nodes[static_cast<size_t>(g.conv)];
+        const Node& delta = nodes[static_cast<size_t>(g.delta)];
+        const auto f32 = [&](const Value& v) { return reinterpret_cast<float*>(ptr(p, v)); };
+        SharedFixed& fc =
+            shared_.fixed[fixed_slot_[static_cast<size_t>(std::get<graph::StateAttrs>(conv.attrs).slot)]];
+        SharedFixed& fr = shared_.fixed[fixed_slot_[conv_states_ + static_cast<size_t>(
+                                            std::get<graph::StateAttrs>(delta.attrs).slot)]];
+        const sycl_be::GdnGates gates{g.ab_x.node >= 0 ? nullptr : f32(g.a), g.ab_x.node >= 0 ? nullptr : f32(g.b),
+                                      g.shape.v_heads, leaf_f32(g.dt_bias), leaf_f32(g.neg_a)};
+        fused_conv_keep(fc, g);
+        fused_keep(fr, g, gates);
+        sycl_be::GdnCoreArgs args;
+        args.x = f32(conv.inputs[0]);
+        args.w = f32(conv.inputs[1]);
+        args.window_in = reinterpret_cast<const float*>(fc.state.buf[fc.state.cur].get());
+        args.window_out = reinterpret_cast<float*>(fc.state.buf[1 - fc.state.cur].get());
+        args.conv_log = gdn_log(fc, rewinding_);
+        args.state_in = reinterpret_cast<const float*>(fr.state.buf[fr.state.cur].get());
+        args.state_out = reinterpret_cast<float*>(fr.state.buf[1 - fr.state.cur].get());
+        args.log = gdn_log(fr, rewinding_);
+        args.gates = gates;
+        if (g.ab_x.node >= 0) {  // a and b made in the core (plan_gdn_core)
+            args.gates.a = args.gates.b = nullptr;
+            args.ab_x = f32(g.ab_x);
+            args.wa = reinterpret_cast<const half*>(ptr(p, g.wa));
+            args.wb = reinterpret_cast<const half*>(ptr(p, g.wb));
+            args.hidden = graph_.type(g.wa).shape[1];
+        }
+        args.z = f32(g.z);
+        args.norm_w = f32(g.norm_w);
+        args.norm_eps = g.norm_eps;
+        args.q_scale = 1.0f / std::sqrt(static_cast<float>(g.shape.dk));
+        args.eps = g.eps;
+        args.tokens = p.shapes[i][0][0];
+        args.device_threads = core_threads();
+        XS_CHECK(dt(conv.inputs[0]) == DType::F32 && dt(g.z) == DType::F32 &&
+                     (g.ab_x.node >= 0 ? dt(g.ab_x) == DType::F32 : dt(g.a) == DType::F32 && dt(g.b) == DType::F32),
+                 where(i), ": a Gated DeltaNet step's rows in f16");
+        XS_CHECK(sycl_be::gdn_core_fits(g.shape, args.tokens, args.log.pending, args.device_threads) &&
+                     args.conv_log.pending <= sycl_be::kGdnCorePending,
+                 where(i), ": a Gated DeltaNet step the core does not take");
+        char* out = ptr(p, Value{static_cast<int32_t>(i), 0});
+        if (dtype_[i][0] == DType::F16) {
+            sycl_be::gdn_decode_core(q_, g.shape, args, g.act, reinterpret_cast<half*>(out));
+        } else {
+            sycl_be::gdn_decode_core(q_, g.shape, args, g.act, reinterpret_cast<float*>(out));
+        }
+    }
+
     // Whether a step of `tokens` rows of GDN plan g takes the chunked scan for its whole chunks: an f16 session on the
     // matrix engines (gdn_scan_), the scan's heads (on an integrated GPU at most gdn_scan_heads_ of them), one
     // sequence's step (not a segment), not kept for a truncate, past gdn_scan_rows_.
@@ -5747,6 +5905,9 @@ private:
             key = str_cat("GatedRead+Up ", ws[0], "x", ws[1], " ", dtype_name(dt(up)), " T=", p.shapes[i][0][0]);
         } else if (n.kind == OpKind::GatedStreamWrite && write_norm_[i] >= 0) {  // and the norm (plan_gated_residual)
             key = str_cat("GatedWrite+RmsNorm T=", p.shapes[i][0][0]);
+        } else if (core_[i] >= 0 && p.skip[static_cast<size_t>(gdns_[static_cast<size_t>(core_[i])].delta)] != 0) {
+            const Dims& o = p.shapes[i][0];  // a GDN layer in one launch (plan_gdn_core)
+            key = str_cat("GdnCore [", o[0], ",", o[1], ",", o[2], "]");
         } else if (n.kind == OpKind::Attention) {  // a cache's length only where steps are few (a kind per step else)
             key += str_cat(" T=", shape(0)[0] == kT ? step.tokens : shape(0)[0]);
             if (shape(1)[0] != kL || step.tokens > kFewTokens) {
@@ -5863,6 +6024,7 @@ private:
     const bool gdn_scan_;          // the fused GDN path's whole chunks may take the chunked scan (gdn_scan_runs)
     const int64_t gdn_scan_rows_;  // from this many rows a step (backend option gdn)
     const int64_t gdn_scan_heads_;  // for layers of at most this many value heads
+    const bool gdn_core_;           // a GDN layer's short steps in one launch (backend option gdn_core; plan_gdn_core)
     const bool profiling_;
     const std::string timeline_;  // XS_SYCL_TIMELINE
     int runs_ = 0;                // of this program (its first is not on the timeline)
@@ -5947,6 +6109,7 @@ private:
     std::vector<int32_t> gdn_conv_;   // a CausalConv run as gdn_conv_prep (plan_gdn): its GdnPlan, or -1
     std::vector<int32_t> gdn_;        // a GatedDelta run as gated_delta_rows over that conv's rows: its GdnPlan, or -1
     std::vector<int32_t> norm_gate_;  // a Mul run as rms_norm_gated: the RmsNorm folded in, or -1
+    std::vector<int32_t> core_;  // that Mul: its GDN layer's GdnPlan where a short step runs it in one launch, or -1
     std::vector<std::pair<int64_t, int64_t>> norm_swap_;  // and the head swap its x is read through, or {0, 0}
     std::vector<uint8_t> fixed_fused_;  // by fixed_slot_ index: the slot of a fused launch (SharedFixed::logs)
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)
@@ -5978,7 +6141,7 @@ private:
     std::vector<sycl_be::KvSegment> seg_kv_host_;
     std::vector<sycl_be::AttentionSegment> seg_attn_host_;
     std::vector<int64_t> seg_state_at_, seg_kv_at_, seg_attn_at_;
-    std::map<std::pair<int64_t, int64_t>, Plan> plans_;
+    std::map<std::tuple<int64_t, int64_t, bool>, Plan> plans_;
     Profile decode_profile_, prefill_profile_;  // XS_SYCL_PROFILE=1: steps of a few tokens, longer ones
     std::set<int64_t> profiled_shapes_;         // step token counts seen (their first run is not profiled)
 };
@@ -6272,6 +6435,10 @@ public:
             if (key == "gdn") {  // the fused Gated DeltaNet path's recurrence (SyclProgram reads it)
                 if (value != "auto" && value != "scan" && value != "rows")
                     fail("sycl backend option gdn=", value, " is not one of auto, scan, rows");
+                continue;
+            }
+            if (key == "gdn_core") {  // its short steps in one launch (SyclProgram reads it)
+                if (value != "auto" && value != "off") fail("sycl backend option gdn_core=", value, " is not one of auto, off");
                 continue;
             }
             if (key == "moe") {

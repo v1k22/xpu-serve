@@ -7,6 +7,7 @@
 
 #include <sycl/sycl.hpp>
 
+#include "backend/sycl/core/sycl_core.h"
 #include "backend/sycl/core/sycl_scratch.h"
 
 namespace xs::sycl_be {
@@ -118,6 +119,40 @@ void gated_delta_rows(sycl::queue& q, const GdnShape& s, const float* y, const G
                       float* state_out, float* out, int64_t tokens, const GdnLog& log);
 void gated_delta_rows_segments(sycl::queue& q, const GdnShape& s, const float* y, const GdnGates& gates,
                                const StateSegment* segs, int64_t count, int64_t max_tokens, float* out);
+
+// The fused path's short steps in one launch (sycl_gdn_core.cpp, from Xenithium's GDN decode core): the conv with its
+// SiLU, q's and k's l2 norms and q's scale, the gates, the gated delta rule and the gated RMSNorm, out = act(z) *
+// rms_norm(o, norm_w), as gdn_conv_prep, gated_delta_rows and rms_norm_gated compute them, for a step of up to
+// kGdnCoreRows rows after up to kGdnCorePending pending ones. One sequence; the logs as those launches read and write
+// them, so a step may take either path after a step of the other.
+constexpr int64_t kGdnCoreRows = 8;
+constexpr int64_t kGdnCorePending = 16;
+struct GdnCoreArgs {
+    const float* x = nullptr;  // the conv's input rows [T, C]
+    const float* w = nullptr;  // the conv's taps [C, kernel]
+    const float* window_in = nullptr;
+    float* window_out = nullptr;  // [kernel - 1, C]
+    GdnLog conv_log;              // log[0] / keep[0]: the conv's input rows
+    const float* state_in = nullptr;
+    float* state_out = nullptr;  // [Hv, Dk, Dv]
+    GdnLog log;                  // log[0..2] / keep[0..2]: the conv's output rows (q, k normed), the raw a and b
+    GdnGates gates;  // a and b: the raw gates' rows, or null with wa and wb: their projections made here
+    const float* ab_x = nullptr;  // [T, hidden]: the rows a and b project, a . wa and b . wb (f16 [Hv, hidden])
+    const half* wa = nullptr;
+    const half* wb = nullptr;
+    int64_t hidden = 0;
+    const float* z = nullptr;       // [T, Hv, Dv], at a tiled checkpoint's head order where the shape is tiled
+    const float* norm_w = nullptr;  // [Dv]
+    float norm_eps = 0.0f, q_scale = 1.0f, eps = 0.0f;  // the gated norm's, q's scale, the l2 norms'
+    int64_t tokens = 0;
+    int64_t device_threads = 0;  // the threads the device runs at once at 128 registers (0: as many as it takes)
+};
+// The most rows of a step the core takes for a shape on a device, and whether it takes a step.
+int64_t gdn_core_rows(const GdnShape& s, int64_t device_threads);
+bool gdn_core_fits(const GdnShape& s, int64_t tokens, int64_t pending, int64_t device_threads);
+// out [T, Hv, Dv] (the output's head order as z's); act Silu or Sigmoid.
+template <typename Y>
+void gdn_decode_core(sycl::queue& q, const GdnShape& s, const GdnCoreArgs& args, UnaryOp act, Y* out);
 
 // The chunked form of the gated delta rule over whole 64-row chunks (sycl_gdn_scan.cpp, from Xenithium's gdn_scan):
 // f16 sessions on the matrix engines, Dk = Dv = 128. gdn_scan_split: of a step of `tokens` rows whose first sits at

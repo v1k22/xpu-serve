@@ -6,8 +6,8 @@ MLP's gate | up in one launch (2026-12-08), and the Gated DeltaNet layer: its co
 the chunked scan at prefill and a speculative step's cut replayed at the next step (2026-12-09), and in a second round
 the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs and outputs through pinned host
 memory (2026-12-09), and Qwen4's sparse attention at decode and verify: the selection in their layout and select over
-our exact intervals, a decode attention kernel (2026-12-09); the other families to follow, each with its own
-measurement
+our exact intervals, a decode attention kernel (2026-12-09), and a Gated DeltaNet layer's short steps in one launch,
+their decode core (2026-12-09); the other families to follow, each with its own measurement
 
 ## Context
 
@@ -497,6 +497,41 @@ of its own: compiled beside the decode kernel's template, the shared version cos
 the combine folded into the attention's last work-group (it needs a counter the work-groups of a unit share, zeroed
 before each call: state the scratch does not keep), the score's q prepared once a call (a launch), and the
 fallback's flag read by the attention (it must run before).
+
+### Gated DeltaNet's short steps in one launch (round 2): their decode core, adopted
+
+At decode a Gated DeltaNet layer ran four launches between its projections and its output matmul: the prep
+(`gdn_conv_prep`), the recurrence (`gated_delta_rows`, 256 registers: a lane holds a value column over every key row),
+the gated norm (`rms_norm_gated`), and before them a and b, two GEMVs over f16 weights [Hv, hidden] (the pack keeps
+them in f16). In a Qwen4 decode step on the B60 the three GDN launches took 23 us a layer (the bench) where their
+core takes 16.9, and the recurrence was the step's only 256-register kernel between 128-register ones besides
+attention: about 5 us of device time each time the register file changes (Consequences).
+
+`sycl_gdn_core.cpp` (`gdn_decode_core`, from their `gdn_core.hpp`) runs the layer's step of up to 8 rows in one
+launch at 128 registers, their structure in SIMT: a work-group per value head; the head's state loaded first, a
+16-lane sub-group per (16 value columns, a quarter of the key rows), a lane's column of 32 rows in registers; the conv
+of the head's q, k and v channels, an item a channel, the norms of q and k by sub-group sums met in local memory, the
+gates; then each row's recurrence, the four quarters' k . S met in local memory (one barrier a row, two buffers so a
+row's writes wait for no second barrier), o's parts likewise; then each row's gated RMSNorm over its 128 values, 4 rows
+at a time. Where a work-group of quarters per value head does not fit the device's threads at once (Qwen3.8-27B's 48
+heads: 1,536 threads where the B60 runs 1,280 at 128 registers) a sub-group holds a half of the key rows (64 a lane):
+48 heads in one wave, the rows twice as long each, so there the core takes steps of up to 4 rows (`gdn_core_rows`).
+
+How it runs (`plan_gdn_core`, after `plan_gdn` and `plan_norm_gate`): the GDN layer whose recurrence's output only
+its gated norm reads runs at the norm's Mul at a step of one sequence of up to 8 rows (4) after up to 16 pending
+rows: the conv and the GatedDelta nodes do not launch (`Plan::skip`), the conv's input rows and the raw gates live
+until the Mul (the plan's extra reads at that step), and the core writes the Mul's memory. Where a and b are MatMuls of
+one x over f16 weights read by the gates alone (Qwen4's and Qwen3.5's packs), the core makes them too, a work-group
+its head's two dot products, and their launches go as well. A step of several sequences (`run_segments`) has a plan
+of its own (`Step::segmented`) and keeps the three launches; so do longer steps. The logs are the ones the three
+launches read and write (the conv's input rows, its output rows with q and k normed, the raw a and b), so a step on
+either path follows a held step of the other; the replay at the next step is unchanged. `--backend-opt gdn_core=off`
+keeps the three launches.
+
+Changes from theirs: see the file's header and third_party/xenithium/README.md (SIMT, the parts of k . S in local
+memory, f32 throughout where they round to bf16, our layout, slots and logs, f16 projection weights; no trees,
+segments or streaming state stores). Numerics: the bits of the three launches but for the order of f32 sums (the
+conv's norms, k . S and o by quarters, the gated norm's sum, a and b's dot products).
 
 ## Measured
 
