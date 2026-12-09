@@ -8,6 +8,7 @@
 #include <doctest/doctest.h>
 
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -715,6 +716,100 @@ inline void segments(const Env& env, int64_t d = HybridLayer::kD) {
     const auto refused = env.compile(plain_programs, plain.weights, 0, 2);
     const Segment two[] = {{0, 1}, {1, 1}};
     CHECK_THROWS_AS(refused->run_segments(0, two, in, got, {}), xs::Error);
+}
+
+// A run's inputs and outputs on their way between the host and a device, whatever their size (the SYCL backend stages
+// small ones through pinned host memory it reuses run after run, and copies large ones directly): runs of a stateful
+// program over two sequences in turns and as one step of both, and of a wide stateless one, of sizes on both sides of
+// that, between runs of a program whose step fails at an op after its inputs went up. Every run gives what a session
+// of its own gives over the same steps, and each run's outputs are its own, unchanged by the runs after it.
+inline void staging(const Env& env) {
+    const HybridLayer layer(0, true, 64);
+    Graph wide;  // y = 2x over 4096 columns: 16 KiB a row, a few rows small and hundreds of them large
+    wide.output("y", wide.scale(wide.input("x", DType::F32, {kT, 4096}), 2.0f));
+    Graph writer, failing;  // a buffer, and a program that reads it at another shape: it fails at that op
+    writer.output("written", writer.buffer_write("map", {2, 10, 6}, 1, writer.input("x", DType::F32, {2, 4, 6}),
+                                                 writer.input("place", DType::I32, {3})));
+    failing.output("rows", failing.buffer_read("map", {2, 12, 6}, 1, 5, failing.input("at", DType::I32, {1})));
+    const Graph* programs[] = {&layer.graph, &wide, &writer, &failing};
+    const auto shared = env.compile(programs, layer.weights, 0, 2);
+    const Graph* one[] = {&layer.graph};
+    std::vector<std::unique_ptr<Session>> alone;
+    for (int s = 0; s < 2; ++s)
+        alone.push_back(env.compile(one, layer.weights, 0, 1));
+    TensorRng rng(17);
+    const auto ints = [](std::vector<int32_t> v) {
+        const auto n = static_cast<int64_t>(v.size());
+        return HostTensor::from_vector(DType::I32, {n}, std::move(v));
+    };
+    // One sequence's step, or several as one (run_segments), against the sessions of their own.
+    const auto step = [&](std::vector<Segment> segs) {
+        CAPTURE(segs.size());
+        CAPTURE(segs[0].tokens);
+        std::vector<TensorMap> parts;
+        TensorMap want_all;
+        for (const Segment& s : segs) {
+            parts.push_back(HybridLayer::inputs(rng, s.tokens, 64));
+            TensorMap want;
+            alone[static_cast<size_t>(s.sequence)]->run(parts.back(), want);
+            for (const char* name : HybridLayer::kOutputs) {
+                want_all[name] = want_all.count(name) == 0 ? want.at(name)
+                                                           : concat_rows(std::vector{want_all.at(name), want.at(name)});
+            }
+        }
+        TensorMap in, got;
+        for (const auto& [name, t] : parts[0]) {
+            std::vector<HostTensor> rows;
+            for (const TensorMap& p : parts)
+                rows.push_back(p.at(name));
+            in[name] = concat_rows(rows);
+        }
+        if (segs.size() == 1) {
+            shared->use(segs[0].sequence);
+            shared->run(0, in, got, {});
+        } else {
+            shared->run_segments(0, segs, in, got, {});
+        }
+        CHECK(outputs_close(got, want_all, env));
+        return got;
+    };
+    const auto twice = [&](int64_t rows) {
+        CAPTURE(rows);
+        const HostTensor x = rng.uniform(DType::F32, {rows, 4096});
+        TensorMap out;
+        shared->run(1, {{"x", x}}, out, {});
+        Tensor64 want = to_f64(x);
+        for (double& v : want.data)
+            v *= 2;
+        CHECK(all_close(out.at("y"), want, 0, 0));
+    };
+    const auto fails = [&] {  // the buffer written, then read at another shape
+        TensorMap out;
+        shared->run(2, {{"x", rng.uniform(DType::F32, {2, 4, 6})}, {"place", ints({0, 4, 3})}}, out, {});
+        CHECK_THROWS_AS(shared->run(3, {{"at", ints({0})}}, out, {}), xs::Error);
+    };
+
+    const TensorMap first = step({{0, 5}});
+    TensorMap kept;
+    for (const auto& [name, t] : first)
+        kept[name] = t.clone();
+    twice(300);
+    step({{1, 1}});
+    fails();
+    step({{1, 3}});
+    twice(1);
+    twice(3);
+    step({{0, 700}});
+    step({{0, 2}, {1, 1}});
+    fails();
+    twice(2);
+    step({{0, 1}});
+    step({{1, 1}, {0, 1}});
+    step({{1, 1}});
+    for (const auto& [name, t] : kept) {
+        CAPTURE(name);
+        CHECK(std::memcmp(first.at(name).raw(), t.raw(), t.nbytes()) == 0);
+    }
 }
 
 // A snapshot of a sequence's state (Session::save_state) taken past the sliding window, and restored after steps that

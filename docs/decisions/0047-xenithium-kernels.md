@@ -3,8 +3,9 @@
 Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-07), Qwen4's gated residual
 (2026-12-08), the mixture-of-experts block (2026-12-08), the quantized decode GEMV of 2 to 32 rows with a gated
 MLP's gate | up in one launch (2026-12-08), and the Gated DeltaNet layer: its conv with the q / k norms in one launch,
-the chunked scan at prefill and a speculative step's cut replayed at the next step (2026-12-09); the other families
-to follow, each with its own measurement
+the chunked scan at prefill and a speculative step's cut replayed at the next step (2026-12-09), and in a second round
+the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs and outputs through pinned host
+memory (2026-12-09); the other families to follow, each with its own measurement
 
 ## Context
 
@@ -385,6 +386,64 @@ Changes from theirs: see the files' headers and third_party/xenithium/README.md.
 operands they keep in one part, Wk, Qg, M and S0, with an error eight times smaller: 3.5e-4 against fp64 on random
 heads where bf16 gave 2.8e-3, by a numpy model of the chunk form before the port, and 3.2 to 5.5e-4 measured on the
 B60); our state layout and slots; no folded norm in the scan, accept word, snapshots inside a call or trees.
+
+### The host side of a step (round 2): their table reader on one thread, their pinned host buffers: adopted (ideas)
+
+Their engine reads a step's PLE rows on one thread, each row widened by a plain loop, and every copy between the host
+and a card goes through pinned host memory (`Fabric::alloc_host`). No code was taken; the changes are ours. Ours, at
+main aa741c7, measured inside the engine on the B60 (round 2's table below):
+
+- Qwen4's 16 n-gram rows a token were read through `parallel_ranges`, whose fan-out wakes every worker of the pool:
+  1.7 ms a decode token on a host of 192 threads, where reading the rows takes 4 us; and submitting the step's
+  launches took 4.9 ms, 2.7 once the workers stayed asleep.
+- Every input and output of a run went through pageable host memory, and a copy from the device into pageable memory
+  costs the B60 a fixed fraction of a millisecond however small it is: a decode step's 4-byte argmax took 0.9 ms
+  after the device was done, an MTP verify's argmax and hidden rows 1.4 ms, each draft's outputs 1.2 ms.
+- The n-gram table is mapped from the pack (21.8 GB at q8), and a step's rows fall on its pages at random: each page
+  read for the first time was a page fault (a verify's 48 rows took 95 us on average over chat text, 287 at the 90th
+  percentile; a 1,024-token chunk's 3.2 ms).
+
+What changed:
+
+- **The n-gram rows** (`NgramTable::rows`) are read on the calling thread up to 1,024 rows (a decode step's 16, a
+  3-row verify's 48), past them on up to 32 threads of the pool, 64 rows each at least (a prefill chunk's). Reading
+  random rows of the mapped table costs about 0.3 us a row on one thread, the pool's fan-out 0.35 to 0.5 ms, so the
+  pool pays from about 1,200 rows. `quant::dequantize_rows`, which every `read_rows` of a pack's q8 or q4 weight goes
+  through, widens a group at a time with its scale (and bias) converted once, so its loop vectorizes; each value is
+  the one expression it was, bit for bit (a unit test checks every value of q8 and q4 at groups of 32, 64 and 128,
+  with and without AWQ's column scales).
+- **The table's pages are mapped at load** (`populate`: `madvise(MADV_POPULATE_READ)` over the table's codes and
+  scales). Qwen4's table took 0.4 s when the page cache held it; otherwise load reads it from disk once, in order,
+  where decoding would have read it a page at a time.
+- **Pinned staging** (`HostStaging`, the SYCL session's): a run's inputs of up to 64 KiB and outputs of up to 4 MiB
+  are copied through pinned host memory the session owns, at its offsets in a step's layout (inputs, then outputs);
+  larger ones go from and to their host tensors as before. On the B60 a large transfer gains nothing from pinned
+  memory once the copy into or out of it on the host is counted (16 MiB up: 4.9 ms pageable, 4.7 pinned plus 2.1 to
+  fill it; 1 MiB down: 0.81 ms pageable, 0.37 pinned plus 0.15). On an integrated GPU pinned memory wins at every size
+  (Arc B390: 16 MiB up 1.09 ms pageable, 0.18 pinned plus 0.54; down 0.96 against 0.22 plus 0.54), so there every
+  transfer up to 64 MiB is staged. The staging is sized at load with the reservation (the most any step of up to each
+  program's reserved tokens takes) and named in the reservation's log line (pinned host memory, not the device's: a
+  few MiB for a language model); a session that reserves nothing grows it before a larger run, as the arena. A run
+  writes it only once the run before has waited for its copies, which every run does before it returns (for its
+  outputs, or for the queue when it fails): a host buffer reused while an asynchronous copy still read it is how
+  weights were once corrupted on another engine. A float input narrower than the device's f32 is widened straight
+  into the staging. No input is f16 on the device today (the n-gram rows feed matmuls that read them in f32), so
+  nothing goes up in f16.
+
+The rest the measurement showed, each above 50 us a step or a chunk, and why it stays:
+
+- An MTP prefill sends every row's hidden streams to the host for the drafter's pairs and back up into the draft
+  program: 32 MiB each way a 1,024-token Qwen4 chunk, 18.5 ms down and 3.9 ms up of the 360 ms it takes. A hand-off that
+  stays on the device (a buffer the drafter reads) is a change to the graphs and the engine, not to the host side.
+- The pool's fan-out wakes every worker for any parallel call (0.35 to 0.5 ms on 192 threads); no decode step calls it
+  now, a prefill chunk's n-gram rows once (about 0.1 % of the chunk).
+- A step of several sequences copies its segment tables up from pageable vectors (three small copies, part of 56 us
+  of checks and tables before a two-sequence step's uploads): about 0.2 % of the step.
+- On two cards each stage's uploads take about 150 us a decode step, staged or not (three small inputs; one card's
+  take 11): not found; 0.4 % of a Qwen3.8-27B step.
+- A sampled step reads its whole logits row (1 MiB of a 248,320-token vocabulary): staged now, its download took 0.43
+  ms against 0.95, most of it the link's bandwidth. A shortlist drawn on the device (the comparison's item B11) would
+  leave the row there.
 
 ## Measured
 

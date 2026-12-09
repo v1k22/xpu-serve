@@ -89,6 +89,13 @@ std::string gib(int64_t bytes) {
 }
 std::atomic<size_t> g_device_buffers{0};
 
+// Bytes as MiB with one decimal, for messages.
+std::string mib(int64_t bytes) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.1f", static_cast<double>(bytes) / static_cast<double>(int64_t{1} << 20));
+    return buf;
+}
+
 // This process's live allocations on one device, against what the device holds. Level Zero hands out more device
 // memory than there is and then loses the device (UR_RESULT_ERROR_DEVICE_LOST, every session on it gone) at the
 // first kernel that touches memory it cannot place: an allocation past the limit is refused here instead.
@@ -480,14 +487,74 @@ private:
     std::mutex mutex_;
 };
 
+// A run's inputs and outputs of up to these many bytes go through the session's pinned staging (HostStaging); larger
+// ones are copied from and to the host tensors themselves: on a discrete card the driver moves a large one between
+// the device and pageable memory as fast as through pinned memory and one more copy on the host; on an integrated GPU
+// pinned memory wins at every size (docs/decisions/0047, round 2).
+constexpr size_t kStagedInputBytes = size_t{64} << 10;
+constexpr size_t kStagedOutputBytes = size_t{4} << 20;
+constexpr size_t kStagedIgpuBytes = size_t{64} << 20;  // either way, on an integrated GPU
+
+// What a transfer of `bytes` takes of the staging, by the most a staged one has: 0 when it goes direct.
+size_t staged_bytes(size_t bytes, size_t most) {
+    return bytes > 0 && bytes <= most ? align_up(bytes) : 0;
+}
+
+// Pinned host memory (USM host) that a session's runs stage their inputs and outputs through: a copy between a
+// discrete card and pageable memory costs a fixed fraction of a millisecond however few its bytes, one with pinned
+// memory a few microseconds. Sized at load for the largest step (SyclSession::reserve), or grown before a run that
+// needs more, as the arena is. A run's copies read and write it until the run waits for them, which every run does
+// before it returns (for its outputs, or for the queue when it fails), so a run never writes it while a copy of the
+// run before still reads it.
+class HostStaging {
+public:
+    explicit HostStaging(sycl::queue queue)
+        : q_(std::move(queue)),
+          most_in_(integrated_gpu(q_.get_device()) ? kStagedIgpuBytes : kStagedInputBytes),
+          most_out_(integrated_gpu(q_.get_device()) ? kStagedIgpuBytes : kStagedOutputBytes) {}
+    ~HostStaging() { release(); }
+    HostStaging(const HostStaging&) = delete;
+    HostStaging& operator=(const HostStaging&) = delete;
+
+    void ensure(size_t bytes) {
+        if (bytes <= bytes_) return;
+        release();
+        ptr_ = static_cast<char*>(sycl::malloc_host(bytes, q_));
+        XS_CHECK(ptr_ != nullptr, "sycl: out of pinned host memory allocating ", bytes, " bytes to stage a step's ",
+                 "inputs and outputs");
+        bytes_ = bytes;
+    }
+    char* get() const { return ptr_; }
+    size_t bytes() const { return bytes_; }
+    // The most bytes of a staged input and of a staged output (kStaged*Bytes by the device).
+    size_t most_in() const { return most_in_; }
+    size_t most_out() const { return most_out_; }
+
+private:
+    void release() {
+        if (ptr_ == nullptr) return;
+        try {
+            q_.wait();
+        } catch (...) {
+        }
+        sycl::free(ptr_, q_);
+        ptr_ = nullptr;
+        bytes_ = 0;
+    }
+    sycl::queue q_;
+    size_t most_in_, most_out_;
+    char* ptr_ = nullptr;
+    size_t bytes_ = 0;
+};
+
 class SyclShared final : public sycl_be::Scratch {
 public:
-    SyclShared(sycl::queue queue, std::shared_ptr<SyclWorkspace> workspace, int64_t max_context,
-               int64_t rewind_tokens)
+    SyclShared(sycl::queue queue, std::shared_ptr<SyclWorkspace> workspace, int64_t max_context, int64_t rewind_tokens)
         : q(std::move(queue)),
           workspace(std::move(workspace)),
           max_context(max_context),
-          rewind_tokens(rewind_tokens) {}
+          rewind_tokens(rewind_tokens),
+          staging(q) {}
     ~SyclShared() override {
         try {
             q.wait();
@@ -584,6 +651,7 @@ public:
     std::map<BlockFormat, const uint32_t*> block_grids;                // codebook tables, uploaded once each
     GrowingScratch kv_scratch{q};  // a quantized KV cache decoded for the matrix attention paths
     std::map<std::string, SharedBuffer> buffers;  // graph.h's buffers, by label (release_scratch frees them)
+    HostStaging staging;  // a run's inputs and outputs on their way (the session's programs run one at a time)
 
 private:
     void* host_ = nullptr;
@@ -698,7 +766,8 @@ public:
             if (!reads_kv_) ensure_kv_capacity(step.kv_len);
             const Plan& plan = plan_for(step);
             shared_.ensure_arena(plan.arena_bytes);
-            upload_inputs(plan, inputs, keep_alive);
+            shared_.staging.ensure(staging_bytes(plan, step));
+            const size_t outputs_at = upload_inputs(plan, inputs, keep_alive);
             const auto& nodes = graph_.nodes();
             const auto submit_start = std::chrono::steady_clock::now();
             // The first run of a step shape compiles kernels (JIT, oneMKL): not part of the profile. A step of a few
@@ -741,7 +810,7 @@ public:
                 ++(few ? decode_profile_ : prefill_profile_).steps;
             }
             if (log::level() <= log::Level::Debug) log_submitted(step, submit_start, 1);
-            download_outputs(plan, step, only, outputs);
+            download_outputs(plan, step, only, outputs_at, outputs);
         } catch (...) {
             try {
                 q_.wait();
@@ -789,7 +858,8 @@ public:
             segment_tables(segments, steps, current);
             const Plan& plan = plan_for(step);
             shared_.ensure_arena(plan.arena_bytes);
-            upload_inputs(plan, inputs, keep_alive);
+            shared_.staging.ensure(staging_bytes(plan, step));
+            const size_t outputs_at = upload_inputs(plan, inputs, keep_alive);
             const auto& nodes = graph_.nodes();
             const auto submit_start = std::chrono::steady_clock::now();
             for (size_t i = 0; i < nodes.size(); ++i) {
@@ -825,7 +895,7 @@ public:
                 shared_.use(current);
             }
             if (log::level() <= log::Level::Debug) log_submitted(step, submit_start, segments.size());
-            download_outputs(plan, step, only, outputs);
+            download_outputs(plan, step, only, outputs_at, outputs);
         } catch (...) {
             rows_ = nullptr;
             seg_state_ = nullptr;
@@ -855,37 +925,102 @@ public:
                    " ops submitted in ", ms(submitted), " ms, done after ", ms(std::chrono::steady_clock::now()), " ms");
     }
 
-    // The graph's inputs into the plan's memory (`keep_alive`: their host copies, until the copies are done).
-    void upload_inputs(const Plan& plan, const TensorMap& inputs, std::vector<HostTensor>& keep_alive) {
+    // The bytes of value v at a step: its elements in its device dtype.
+    size_t value_bytes(const Plan& p, const Value& v, const Step& step) const {
+        const Dims& d = p.shapes[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
+        return static_cast<size_t>(numel(resolve(d, step))) * dtype_size(dt(v));
+    }
+
+    // The session's staging a step takes: its staged inputs, then its staged outputs (all of them: a run may ask for
+    // every one). `any_smaller`: the most any step of up to these tokens and keys takes, where a value too large to
+    // stage at this step may be staged at a smaller one.
+    size_t staging_bytes(const Plan& p, const Step& step, bool any_smaller = false) const {
+        const auto part = [&](const Value& v, size_t most) {
+            const size_t bytes = value_bytes(p, v, step);
+            return any_smaller ? staged_bytes(std::min(bytes, most), most) : staged_bytes(bytes, most);
+        };
+        size_t n = 0;
+        for (const Value& v : graph_.inputs())
+            n += part(v, shared_.staging.most_in());
+        for (const auto& out : graph_.outputs())
+            n += part(out.value, shared_.staging.most_out());
+        return n;
+    }
+
+    // The graph's inputs into the plan's memory, each as the device stores it (a float input narrower than that
+    // widened): a small one through the session's staging, a large one from its host tensor (`keep_alive`: those, or
+    // their widened copies, until the copies are done). Returns where in the staging the outputs' part starts.
+    size_t upload_inputs(const Plan& plan, const TensorMap& inputs, std::vector<HostTensor>& keep_alive) {
+        size_t at = 0;
         for (const Value& v : graph_.inputs()) {
             const HostTensor& t = inputs.at(input_name(v));
-            const bool narrow = is_float(t.dtype()) && t.dtype() != DType::F32;
-            const HostTensor& src =
-                keep_alive.emplace_back(narrow ? HostTensor::from_vector(DType::F32, t.shape(), t.to_f32()) : t);
-            q_.memcpy(ptr(plan, v), src.raw(), src.nbytes());
+            const DType device = dt(v);
+            const size_t bytes = static_cast<size_t>(t.numel()) * dtype_size(device);
+            XS_CHECK(t.dtype() == device || (is_float(t.dtype()) && device == DType::F32), "sycl: input ",
+                     input_name(v), " is ", dtype_name(t.dtype()), "; the device stores it as ", dtype_name(device));
+            const void* src = nullptr;
+            const size_t room = staged_bytes(bytes, shared_.staging.most_in());
+            if (room > 0) {
+                char* staged = shared_.staging.get() + at;
+                if (t.dtype() == device) {
+                    std::memcpy(staged, t.raw(), bytes);
+                } else if (t.dtype() == DType::F16) {
+                    convert_f16_to_f32(t.data<uint16_t>(), reinterpret_cast<float*>(staged),
+                                       static_cast<size_t>(t.numel()));
+                } else {
+                    convert_bf16_to_f32(t.data<uint16_t>(), reinterpret_cast<float*>(staged),
+                                        static_cast<size_t>(t.numel()));
+                }
+                src = staged;
+                at += room;
+            } else {
+                const bool narrow = t.dtype() != device;
+                src = keep_alive.emplace_back(narrow ? HostTensor::from_vector(DType::F32, t.shape(), t.to_f32()) : t)
+                          .raw();
+            }
+            q_.memcpy(ptr(plan, v), src, bytes);
             if (trace_) {
                 const Loc& l = plan.locs[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
-                std::fprintf(stderr, "sycl: input %s %zu bytes at arena offset %lld of %zu (store %d)\n",
-                             input_name(v).c_str(), src.nbytes(), static_cast<long long>(l.offset),
-                             shared_.workspace->arena_bytes(), static_cast<int>(l.store));
+                std::fprintf(stderr, "sycl: input %s %zu bytes at arena offset %lld of %zu (store %d)%s\n",
+                             input_name(v).c_str(), bytes, static_cast<long long>(l.offset),
+                             shared_.workspace->arena_bytes(), static_cast<int>(l.store), room > 0 ? ", staged" : "");
                 q_.wait_and_throw();
             }
         }
+        return at;
     }
 
-    // The outputs a run asked for (all of them when `only` is empty), waiting for the step.
-    void download_outputs(const Plan& plan, const Step& step, std::span<const std::string> only, TensorMap& outputs) {
-        std::vector<std::pair<std::string, HostTensor>> results;
+    // The outputs a run asked for (all of them when `only` is empty), waiting for the step: a small one through the
+    // session's staging from `staged_at` on, a large one into its host tensor.
+    void download_outputs(const Plan& plan, const Step& step, std::span<const std::string> only, size_t staged_at,
+                          TensorMap& outputs) {
+        struct Result {
+            const std::string* name;
+            HostTensor t;
+            const char* staged;  // where its bytes wait in the staging, or null
+        };
+        std::vector<Result> results;
         for (const auto& out : graph_.outputs()) {
             if (!only.empty() && std::find(only.begin(), only.end(), out.name) == only.end()) continue;
             const Value v = out.value;
             const DType dt = dtype_[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
             HostTensor t(dt, resolve(plan.shapes[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)], step));
-            q_.memcpy(t.raw(), ptr(plan, v), t.nbytes());
-            results.emplace_back(out.name, std::move(t));
+            const char* staged = nullptr;
+            if (const size_t room = staged_bytes(t.nbytes(), shared_.staging.most_out()); room > 0) {
+                char* to = shared_.staging.get() + staged_at;
+                q_.memcpy(to, ptr(plan, v), t.nbytes());
+                staged = to;
+                staged_at += room;
+            } else {
+                q_.memcpy(t.raw(), ptr(plan, v), t.nbytes());
+            }
+            results.push_back({&out.name, std::move(t), staged});
         }
         q_.wait_and_throw();
-        for (auto& [name, t] : results) outputs[name] = std::move(t);
+        for (Result& r : results) {
+            if (r.staged != nullptr) std::memcpy(r.t.raw(), r.staged, r.t.nbytes());
+            outputs[*r.name] = std::move(r.t);
+        }
     }
 
     // The current sequence's slots after a step of `step` that succeeded.
@@ -1105,6 +1240,7 @@ public:
         size_t arena = 0;
         size_t scratch = 0;     // the most one launch of the step takes of the session's scratch (scratch_need)
         size_t kv_scratch = 0;  // and of its kv_scratch: a quantized cache decoded for the matrix paths
+        size_t staging = 0;     // of the session's pinned host staging, at any step up to this one (staging_bytes)
     };
     Need need(int64_t step, int64_t context) {
         Need n;
@@ -1122,6 +1258,7 @@ public:
         const sycl_be::AttentionScratch r = scratch_need(plan, tokens, context);
         n.scratch = r.scratch;
         n.kv_scratch = r.kv_scratch;
+        n.staging = staging_bytes(plan, Step{tokens, context}, /*any_smaller=*/true);
         return n;
     }
     // The most one launch of a step of `tokens` over `context` keys takes of the session's scratch, for the ops that
@@ -5869,6 +6006,7 @@ public:
             // for its largest, `kv_request` (a quantized cache decoded)
             int64_t growing = 0, fixed = 0, arena = 0, scratch = 0, request = 0, kv_scratch = 0, kv_request = 0;
             int64_t sequences = 1;
+            int64_t staging = 0;  // pinned host memory, not the device's: a step's inputs and outputs (HostStaging)
             int64_t kv() const { return sequences * (growing + fixed); }
             int64_t step() const {  // as the workspace and the kv_scratch allocate them
                 return static_cast<int64_t>(SyclWorkspace::arena_allocation(static_cast<size_t>(arena))) + scratch +
@@ -5889,6 +6027,7 @@ public:
                 b.arena = std::max(b.arena, static_cast<int64_t>(n.arena));
                 b.request = std::max(b.request, static_cast<int64_t>(n.scratch));
                 b.kv_request = std::max(b.kv_request, static_cast<int64_t>(n.kv_scratch));
+                b.staging = std::max(b.staging, static_cast<int64_t>(n.staging));
             }
             for (const auto& [slot, need] : slots) (need.second ? b.growing : b.fixed) += need.first;
             b.scratch = static_cast<int64_t>(SyclWorkspace::scratch_allocation(static_cast<size_t>(b.request)));
@@ -5941,10 +6080,14 @@ public:
         } catch (const Error& e) {
             refuse(str_cat(" (", e.what(), ")"));
         }
-        log::info("sycl: reserved the KV cache of ", context, " tokens", sequences > 1 ? str_cat(" for each of ",
-                  sequences, " sequences") : "", " (", gib(b.kv()), " GiB) and a step's ", gib(b.step()),
+        shared_->staging.ensure(static_cast<size_t>(b.staging));
+        log::info("sycl: reserved the KV cache of ", context, " tokens",
+                  sequences > 1 ? str_cat(" for each of ", sequences, " sequences") : "", " (", gib(b.kv()),
+                  " GiB) and a step's ", gib(b.step()),
                   " GiB (the device's step memory, shared by its sessions: ", gib(ws.bytes()), " GiB); ",
-                  gib(total - static_cast<int64_t>(t.bytes.load())), " GiB of ", device, " left");
+                  gib(total - static_cast<int64_t>(t.bytes.load())), " GiB of ", device, " left; ",
+                  mib(static_cast<int64_t>(shared_->staging.bytes())), " MiB of pinned host memory for a step's ",
+                  "inputs and outputs");
     }
 
     // Session::reserve_run: the step memory of a stateless program's largest run that fits, in the workspace.
@@ -5975,6 +6118,7 @@ public:
         const SyclProgram::Need n = p.need(lo, lo);
         ws.ensure_arena(n.arena);
         if (n.scratch > 0) ws.scratch(n.scratch);
+        shared_->staging.ensure(n.staging);
         return lo;
     }
 

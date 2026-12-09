@@ -26,3 +26,6 @@ Ideas taken without their code:
 - Their gated RMSNorm in one pass (`gdn_rows.cpp`, step 6): `sycl_norm.cpp` `rms_norm_gated`.
 - Their PLE table reader (`src/arch/qwen38/ple_table.cpp`): a step's rows read on one thread, each widened by a plain
   loop (`qwen4_ngram.cpp` `NgramTable::rows`, `quant.cpp` `dequantize_rows`).
+- Their pinned host memory for the copies between the host and a card (`include/xenithium/rt/fabric.hpp`
+  `Fabric::alloc_host`): a run's inputs and outputs staged through pinned memory the session owns (`sycl_backend.cpp`
+  `HostStaging`).

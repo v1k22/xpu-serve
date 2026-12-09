@@ -52,6 +52,9 @@ TEST_SUITE("cpu-ref programs") {
     TEST_CASE("sequences: three in one session run in turns, each as a session of its own; reset touches one") {
         xs::test::session::sequences(cpu_env());
     }
+    TEST_CASE("a run's inputs and outputs of every size, over sequences and segments, around a step that fails") {
+        xs::test::session::staging(cpu_env());
+    }
     TEST_CASE("segments: steps of several sequences at once give what each sequence's own steps give") {
         xs::test::session::segments(cpu_env());
     }
