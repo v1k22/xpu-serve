@@ -755,8 +755,9 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   ideas of its native sparse attention, again with no code taken: every group scored for a few queries, then a
   work-group a row selecting over the groups above a floor (its `qsa.cpp` score and `topk_wg.hpp` select), here over
   our exact selection's intervals, and short runs of a query's keys a work-group: Qwen4-35B-A3B's decode past 2,051
-  tokens up 4 to 8 % (10 % with MTP). In a third round its GDN decode core: a Gated DeltaNet layer's short step in
-  one launch (`src/backend/sycl/linear_attention/sycl_gdn_core.cpp`, from `gdn_core.hpp`).
+  tokens up 4 to 8 % (10 % with MTP). Then its GDN decode core: a Gated DeltaNet layer's short step in one launch
+  (`src/backend/sycl/linear_attention/sycl_gdn_core.cpp`, from `gdn_core.hpp`), with the idea of its residual add and
+  RMSNorm in one launch: decode up 4 to 5 % for Qwen4-35B-A3B and Qwen3.5-4B, 1 % for Qwen3.8-27B on two cards.
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

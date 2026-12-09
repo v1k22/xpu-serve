@@ -628,7 +628,9 @@ leaves it off); its MTP head is the drafter, inside the checkpoint and its packs
 Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decisions/0047, main 39f88fe, its q4 GPTQ
 pack, `bench`): prefill 5,003 / 5,644 / 4,976 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before 4,221 / 4,524 /
 3,610), decode 103 / 103 / 93 tok/s after them (before 94 / 95 / 77); since a step's outputs go through pinned host
-memory (round 2) 110 / 108 / 97 tok/s, 110 over chat prompts (104).
+memory (round 2) 110 / 108 / 97 tok/s, 110 over chat prompts (104); since a Gated DeltaNet layer's short step runs in
+one launch and a residual's add with its norm in another (round 2) 115 / 114 / 101 tok/s, 116 over chat prompts and
+118 with n-gram drafts (112), prefill 1 to 2 % faster.
 
 Reference:
 
@@ -946,6 +948,10 @@ Since its sparse attention at decode (decision 0047, round 2: the selection of a
 decode attention kernel): past 2,051 tokens decode 93 / 93 / 92 tok/s after prompts of 2,048 / 16,384 / 32,768
 tokens (89 / 86 / 85 before), 129 with MTP k = 2 over 16K prompts (118) and 161 after a 32K prompt (151); the sparse
 attention 0.72 ms of the step's 9.8 ms on the device at 16K (1.6 of 10.7); below the budget and prefill unchanged.
+Since a Gated DeltaNet layer's short step runs in one launch (decision 0047, round 2: its decode core, a and b's
+projections in it): decode 104 / 98 / 97 tok/s after prompts of 512 / 2,048 / 16,384 tokens (99 / 94 / 93 before),
+104 over chat prompts (100); an MTP round 3 % shorter (the acceptance moved with the numerics, 136 / 130 tok/s with
+MTP k = 2 over chat and 16K prompts against 139 / 130); prefill within 1 %.
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its

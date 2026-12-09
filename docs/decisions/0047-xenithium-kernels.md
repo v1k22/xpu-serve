@@ -1136,6 +1136,112 @@ plain and MTP runs (main's plain run writes the word this branch's MTP run write
 reference in every case of the bench (1, 3, 8, 600 and 2,048 queries over 100 to 65,536 tokens, keys of exactly 0,
 duplicated keys, and the fallbacks forced by small caps) on the B60 and the B390, bit for bit run to run.
 
+### Round 2: the decode step's launches (2026-12-09)
+
+A decode step by kinds of op on one Arc Pro B60 (`XS_SYCL_PROFILE`: each kind's launches replayed back to back, so
+their sum leaves out the gaps between kinds and the register-file changes), main 04661ad / now, ms a step (launches;
+a sibling matmul run in its leader's launch counted). The untimed step is `bench`'s decode rate; the gap is the
+untimed step less the kinds' sum. Register files: every kind runs at 128 registers but the attention (the paged
+kernel, ESIMD at 256; Qwen4's sparse attention past 2,051 keys, 256) and, at 2 to 8 rows, the lm_head (the
+matrix-engine GEMV at 256 from 32M elements); before, the GDN recurrence ran at 256 too (a lane held a column over
+every key).
+
+| family | Qwen4 decode | Qwen4 MTP verify (3 rows) | Qwen3.5-4B decode | Qwen3.8-27B card 0 / card 1 |
+|---|---|---|---|---|
+| GDN layer (conv, gates, recurrence, gated norm; a, b) | 0.731 (151) / 0.540 (31) | 0.913 (148) / 0.785 (28) | 0.594 (120) / 0.434 (24) | 0.676 / 0.597, 0.641 / 0.569 |
+| residual add and norm | 0.017 (5) / 0.017 (5) | 0.014 / 0.019 | 0.211 (129) / 0.153 (66) | 0.256 (128) / 0.199 (65), 0.249 / 0.190 |
+| MoE block, gated residual, matmuls, lm_head, attention, other | 8.383 / 8.374 | 12.483 / 12.649 | 7.730 / 7.722 | 32.004 / 31.988, 35.095 / 35.079 |
+| kinds' sum | 9.131 / 8.931 | 13.410 / 13.453 | 8.535 / 8.309 | 32.94 / 32.78, 35.99 / 35.84 |
+| untimed step (bench) | 10.06 / 9.60 | a round 16.1 / 15.6 | 9.12 / 8.67 | 71.4 / 70.9 (both cards) |
+| gap (untimed less kinds) | 0.93 / 0.67 | | 0.58 / 0.36 | |
+
+Qwen4's decode step lost 120 launches (829 to 709 timed ops on `XS_SYCL_TIMELINE`, whose markers add about 3 us an
+op: its span 12.8 to 11.9 ms) and the 30 changes of register file around the recurrence; Qwen3.5-4B 96 GDN launches
+and 63 adds. Qwen3.8-27B's a and b were already in its projection's launch (Q8_0 siblings) and its decode is its
+weights' reads.
+
+The GDN layer's short step (bench outside the repo: gdn_conv_prep, gated_delta_rows and rms_norm_gated against
+gdn_decode_core on the same inputs and logs; the device span between two marker kernels behind a backlog, median of
+60, the state rotated over copies; without a and b's projections, which the core also takes from two launches), us,
+three launches / one; P: pending rows of a held step before the step's rows:
+
+| case | Qwen4's shape (32 value heads), B60 | Qwen3.8-27B's (48, halves), B60 | Qwen4's, Arc B390 | Qwen3.8-27B's, Arc B390 |
+|---|---|---|---|---|
+| 1 row | 19.8 / 11.6 (theirs 16.9) | 23.8 / 15.9 (theirs 29.6) | 32.4 / 30.9 | 43.8 / 41.6 |
+| 2 rows | 21.1 / 12.9 | 24.7 / 18.0 | 34.1 / 33.4 | 45.8 / 44.8 |
+| 3 rows | 22.4 / 14.4 | 25.6 / 20.9 | 35.8 / 36.4 | 47.8 / 48.3 |
+| 3 rows after 2 pending, held | 24.5 / 15.9 | 27.9 / 23.6 | 38.2 / 40.0 | 51.0 / 53.4 |
+| 4 rows | 23.3 / 15.6 | 26.5 / 22.9 | 37.4 / 38.8 | 49.4 / 51.3 |
+| 8 rows | 26.8 / 21.9 | 30.8 / 33.5 (not taken) | 43.8 / 49.9 | 57.4 / 63.8 |
+
+Every output, state, window and kept row of the core within 5e-7 of the three launches' (max |diff| / max |value|;
+the window and the kept a, b exact). On the B60 a work-group of quarters per value head fits Qwen4's 32 heads at once
+(1,024 threads of the 1,280 at 128 registers); halves for 48 heads (in quarters: 1.20 / 1.04 / 0.79 times the three
+launches' speed at 1 / 3 / 8 rows). The Arc B390 (96 compute units) runs both shapes in halves and gains at 1 and 2
+rows only.
+
+A residual's add and norm (bench outside the repo: binary_same and rms_norm against add_rms_norm), B60, us, main's add
++ norm / main's norm alone / the norm alone now / the fused pass:
+
+| width, rows | 1 | 8 | 512 | 2,048 |
+|---|---|---|---|---|
+| 2560 | 3.2 / 2.2 / 2.2 / 1.9 | 3.2 / 2.2 / 2.3 / 2.1 | 51.6 / 18.7 / 18.3 / 43.5 | 324.6 / 161.6 / 110.7 / 214.8 |
+| 4096 | 3.0 / 2.3 / 2.3 / 2.0 | 3.4 / 2.4 / 2.3 / 2.3 | 112.9 / 30.9 / 28.1 / 85.2 | 515.3 / 256.9 / 172.4 / 342.1 |
+| 5120 | 3.4 / 2.5 / 2.4 / 2.1 | 4.2 / 2.8 / 2.7 / 2.6 | 156.0 / 53.4 / 55.8 / 109.0 | 644.6 / 321.6 / 231.8 / 426.2 |
+
+The norm alone at 5120 x 2,048 rows: 261 to 362 GB/s of the card's 440 measured; the fused pass moves four passes in
+426 us (394 GB/s; theirs, bf16, 214 us for half the bytes). The gated norm of a GDN layer at 2,048 rows (32 heads)
+342 to 260 us, 48 heads 516 to 392. On the Arc B390 the fused pass at decode 3.5 to 6.1 us against 4.3 to 7.4 for the
+add and the norm, at prefill at the bandwidth (114 GB/s).
+
+The tiled threshold on the Arc B390 (Qwen3.5-4B q4 pack rounded to nearest, prefill tok/s, three rounds): 1,024-token
+prompts main 2,235, now 2,283, now with `tiled_rows=512` (the old bound) 2,248; 2,048 tokens 2,220 / 2,276 / 2,237:
+the long-K matmuls of a chunk on quant_gemm_tiled 1.5 to 1.7 % of the chunk. Decode as main (35.0 tok/s).
+
+What did not pay, by measurement: Qwen4's sparse-attention decode kernels at 128 registers (the score, resolve,
+fallback and decode attention: the score and the attention spill 44 to 59 registers' worth): decode at 16K 96.5 to
+93.1 tok/s; every matrix-engine GEMV at 128 registers up to 8 rows (`xmx_wide` past every weight: the lm_head of a
+verify, Qwen3.5-4B's gate | up): Qwen4 with MTP 134.0 against 133.6 tok/s, Qwen3.5-4B with n-gram drafts 116.9 both.
+The paged and flash attention are ESIMD: the device link's `-doubleGRF` gives them 256 and their design needs it.
+
+End to end on one B60 (Qwen3.8-27B: both, a pipeline), `bench` through round 1's script (`e2e.sh`), main 04661ad and
+this branch in one session as main, this, main, this; each cell the mean of the two runs' warm runs 1 and 2. prefill
+tok/s / decode tok/s (tokens a verify):
+
+| case | main | now | prefill | decode |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 | 3,271 / 99.4 | 3,285 / 104.2 | +0 % | +4.9 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 3,753 / 93.5 | 3,778 / 97.5 | +1 % | +4.3 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 3,406 / 92.8 | 3,435 / 96.8 | +1 % | +4.3 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 1,089 / 99.7 | 1,091 / 104.4 | +0 % | +4.8 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 985 / 139.4 (2.24) | 990 / 136.0 (2.12) | +0 % | -2.4 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 2,603 / 129.6 (2.20) | 2,629 / 129.6 (2.15) | +1 % | +0.0 % |
+| Qwen3.5-4B q4, prompt 512 | 5,040 / 109.7 | 5,091 / 115.3 | +1 % | +5.2 % |
+| Qwen3.5-4B q4, prompt 2,048 | 5,658 / 108.3 | 5,776 / 113.7 | +2 % | +5.0 % |
+| Qwen3.5-4B q4, prompt 16,384 | 4,993 / 96.8 | 5,076 / 101.1 | +2 % | +4.5 % |
+| Qwen3.5-4B q4, six chat prompts, plain | 1,731 / 110.1 | 1,741 / 115.9 | +1 % | +5.2 % |
+| Qwen3.5-4B q4, six chat prompts, prompt lookup | 1,728 / 112.2 | 1,739 / 118.0 | +1 % | +5.2 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 512 | 836 / 14.0 | 842 / 14.1 | +1 % | +0.9 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 2,048 | 1,006 / 14.0 | 1,020 / 14.1 | +1 % | +0.7 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 16,384 | 932 / 13.6 | 942 / 13.7 | +1 % | +0.9 % |
+
+Each run's decode agreed within 0.2 tok/s. With MTP a round is 3 % shorter (16.1 to 15.6 ms over the chat prompts,
+17.0 to 16.6 over the 16K ones) while the tokens a verify moved with the numerics (2.24 to 2.12 and 2.20 to 2.15): the
+greedy text the drafts are checked against changed. On the Arc B390 (Qwen3.5-4B's checkpoint at f16 and a q4 pack)
+decode and the greedy text are main's.
+
+Numerics. The GDN core and the norms change the order of f32 sums alone. KL from main's own run over wiki (`perplexity
+--save-base` with main, `--kl-base` with each): Qwen3.5-4B q4 0.00000 (the same top token 99.90 %) at prefill;
+Qwen4 q4, where the expert routing turns roundings into other experts, 0.0026 with the core alone and 0.0040 with
+both in steps of one row, 0.0088 at prefill (the norms; 96.5 % the same top token). KL from fp32 (`--kl-base`, the
+pack's quality), main / now: Qwen4 q4 0.10008 / 0.10094 at prefill, 0.10014 / 0.10047 in steps of three rows,
+0.09874 / 0.10037 in steps of one (+- 0.005); Qwen3.5-4B q4 0.03360 / 0.03357, 0.03358 / 0.03361, 0.03356 / 0.03356. Greedy text against main's:
+Qwen3.5-4B q4 (six chat prompts, 128 tokens) and Qwen3.8-27B Q8_0 on two cards (three, 64) the same; Qwen4 q4 two of
+six the same and four take a near synonym after 72 to 522 characters ("Filter out" / "Keep only"), likewise over the
+16K prompts after 176 to 359 characters and with MTP. Device suites 149 / 149 at f16 and f32 on the B60 (147 and two
+new cases), 148 / 148 on the Arc B390 (the case that reserves the most memory the driver reports free left out, as
+before); the CPU suite 828 / 828.
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -1159,10 +1265,19 @@ duplicated keys, and the fallbacks forced by small caps) on the B60 and the B390
   to how a model builds its MLP (blocks' gated MLP: Mul(act(gate), up)) can silently leave it; the device test `a gated
   MLP's gate and up` builds it the same way.
 - The decode GEMV runs at 128 registers a thread up to 8 rows on a discrete card but for weights of 32M elements or
-  more: on the B60 a 256-register kernel between 128-register ones costs about 5 us of device time a launch, which
-  every kernel of a decode step at 256 pays (the paged attention, the gated residual's, quant_gemm and the MoE block's
-  matrix-engine kernels); worth measuring each at 128. An integrated GPU runs every weight at 256 (the B390 measured
-  no gain from 128).
+  more: on the B60 a 256-register kernel between 128-register ones costs about 5 us of device time a launch. In a
+  decode step only the attention (the paged kernel, ESIMD; Qwen4's sparse attention) and a verify's lm_head run at 256
+  now (round 2: the GDN recurrence moved into the 128-register core; the sparse attention's kernels at 128 spill and
+  lost 3.5 % at 16K; the lm_head at 128 gained nothing). An integrated GPU runs every weight at 256 (the B390
+  measured no gain from 128).
+- A GDN layer's short step of one sequence runs as one launch at its gated norm's Mul (`GdnCore` in the profile;
+  `plan_gdn_core`), the conv and recurrence nodes skipped by the step's plan (`Plan::skip`) and a and b's f16
+  projections folded in: a change to how qwen3_5_decoder.cpp builds the layer (the norm reading the recurrence alone,
+  a and b as f16 matmuls of one x) can silently leave it; the device test `short steps in one launch` builds it the
+  same way. A step of several sequences has a plan of its own (`Step::segmented`) and keeps the three launches.
+- RmsNorm(Add(a, b)) over [T, width] runs at the Add (`Add+RmsNorm` in the profile; `plan_add_norm`); rows of a
+  multiple of 128 are read and written as interleaved runs of 4 a lane (`run_at`) by every norm kernel: a new norm
+  kernel takes that layout or streams at two thirds of the rate on the B60.
 - Where a matrix-engine GEMV launch is compiled moves its speed and quant_gemm's (IGC, above: up to a fifth), so a
   change that moves a launch between `sycl_xmx_gemv.cpp` and `sycl_quant_gemm.cpp`, or adds kernels to either, needs
   the decode shapes measured again at every row count, not only the ones it targets.
@@ -1191,11 +1306,13 @@ duplicated keys, and the fallbacks forced by small caps) on the B60 and the B390
   step and the rows wait in the slots' logs (`SharedFixed::pending`); every reader of a slot (the next fused step,
   save_state, an op off the fused path) runs them first. Code that reads a conv or recurrent slot's buffer directly
   must go through `settle_into` / `settle`.
-- Next for Gated DeltaNet (each when measured): the gated norm folded into the scan's output store (as theirs: our
-  separate pass takes 343 us of a 2,048-row layer on the B60, 10 ms of a Qwen4 chunk), a fused decode core at one row
-  on the B60 (theirs 16.9 against 23.4 us a Qwen4 layer: our three launches and the state's stores through L2), and
-  the scan's pre and run in one pass on an integrated GPU (the round trip of its operands is what loses at 48 heads on
-  the B390).
+- Next for Gated DeltaNet (each when measured): the gated norm folded into the scan's output store (as theirs: the
+  separate pass now takes 260 us of a 2,048-row layer on the B60, about 160 of which the fold would save: 5 ms of a
+  Qwen4 2,048-token chunk, 1 %), the core's rows past 4 (its per-row barrier: 0.9 times the three launches at 8 rows
+  on 48 heads), the state's stores past L2 (theirs), segments in the core, and the scan's pre and run in one pass on
+  an integrated GPU (the round trip of its operands is what loses at 48 heads on the B390).
+- Next for a decode step (round 2's profile): Qwen4's MTP draft spends 0.32 of its 0.95 ms in the shortlist's TopK and
+  0.18 in its SignMatMul; the lm_head is 0.73 ms of a Qwen4 token (q4) and 1.5 ms of a Qwen3.5-4B one (q8).
 - A Qwen4 sparse-attention call of up to 8 queries selects in the dense layout: its scratch holds every group's
   interval of each query (8 bytes a group: 1 MiB at 64K tokens and 8 queries), and it launches the score, the resolve
   and a fallback that returns at once unless a row's ties overflowed local memory. Prefill keeps the split layout and
