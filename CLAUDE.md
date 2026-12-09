@@ -976,3 +976,17 @@ Hugging Face safetensors (8.1 first, if it does not).
   snapshot where a chat's messages ended (`Engine::snapshot_prefix_`). With `--sliding-kv full`, and for a DFlash
   drafter's local layers beside a target without sliding layers, every key is kept: the kernels read only the
   window, memory grows with the context. cpu-ref keeps every key always.
+
+## 11. Later (paused work)
+
+Paused on 2026-12-09 to finish the SYCL kernel work first (docs/decisions/0047 and its next steps); pick these up in
+this order once it is done:
+
+- **hard-100, Qwen4-35B-A3B at a 64k-token cap** (greedy, one sequence a server, thinking on; the set and its runner
+  live outside the repo). Done: q8 pack 87 / 100, q4 GPTQ with the q8 n-gram table 87, with a q4 table 79, UD-IQ4_XS
+  85. The Q8_0 GGUF on two B60s stopped at 16 of 100 (14 right): resume it where it stopped, with the same binary.
+- **hard-100 v2:** q8 and q4 both score 87, so harder questions go in: screen the pool's 134 unused hard items at
+  64k, replace up to 68 of the items every variant answers right, and run the new items for each variant (about
+  36 hours of both B60s).
+- **The three hard-100 answers lost to running out of device memory past 65,536 tokens** (TODO.md; the MTP head's KV
+  was not reserved at load): run them again for the two q4 variants once the fix is in.
