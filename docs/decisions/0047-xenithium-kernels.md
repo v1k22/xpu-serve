@@ -1227,15 +1227,19 @@ tok/s / decode tok/s (tokens a verify):
 
 Each run's decode agreed within 0.2 tok/s. With MTP a round is 3 % shorter (16.1 to 15.6 ms over the chat prompts,
 17.0 to 16.6 over the 16K ones) while the tokens a verify moved with the numerics (2.24 to 2.12 and 2.20 to 2.15): the
-greedy text the drafts are checked against changed. On the Arc B390 (Qwen3.5-4B's checkpoint at f16 and a q4 pack)
-decode and the greedy text are main's.
+greedy text the drafts are checked against changed. Over 46 prompts (40 hard-100 questions and the six chat prompts,
+256 tokens each, `--ctx 4096`, main and this alternated twice, the runs alike to 0.1 tok/s) the acceptance is the same,
+2.36 against 2.34 tokens a verify, and MTP k = 2 decodes 146.5 to 149.3 tok/s (+1.9 %; a verify 14.3 to 13.9 ms),
+plain 99.4 to 104.3 (+4.9 %): the six chat prompts' drop was their text. On the Arc B390 (Qwen3.5-4B's checkpoint at
+f16 and a q4 pack) decode and the greedy text are main's.
 
 Numerics. The GDN core and the norms change the order of f32 sums alone. KL from main's own run over wiki (`perplexity
 --save-base` with main, `--kl-base` with each): Qwen3.5-4B q4 0.00000 (the same top token 99.90 %) at prefill;
 Qwen4 q4, where the expert routing turns roundings into other experts, 0.0026 with the core alone and 0.0040 with
 both in steps of one row, 0.0088 at prefill (the norms; 96.5 % the same top token). KL from fp32 (`--kl-base`, the
 pack's quality), main / now: Qwen4 q4 0.10008 / 0.10094 at prefill, 0.10014 / 0.10047 in steps of three rows,
-0.09874 / 0.10037 in steps of one (+- 0.005); Qwen3.5-4B q4 0.03360 / 0.03357, 0.03358 / 0.03361, 0.03356 / 0.03356. Greedy text against main's:
+0.09874 / 0.10037 in steps of one (+- 0.005); Qwen3.5-4B q4 0.03360 / 0.03357, 0.03358 / 0.03361, 0.03356 /
+0.03356. Greedy text against main's:
 Qwen3.5-4B q4 (six chat prompts, 128 tokens) and Qwen3.8-27B Q8_0 on two cards (three, 64) the same; Qwen4 q4 two of
 six the same and four take a near synonym after 72 to 522 characters ("Filter out" / "Keep only"), likewise over the
 16K prompts after 176 to 359 characters and with MTP. Device suites 149 / 149 at f16 and f32 on the B60 (147 and two

@@ -950,8 +950,9 @@ tokens (89 / 86 / 85 before), 129 with MTP k = 2 over 16K prompts (118) and 161 
 attention 0.72 ms of the step's 9.8 ms on the device at 16K (1.6 of 10.7); below the budget and prefill unchanged.
 Since a Gated DeltaNet layer's short step runs in one launch (decision 0047, round 2: its decode core, a and b's
 projections in it): decode 104 / 98 / 97 tok/s after prompts of 512 / 2,048 / 16,384 tokens (99 / 94 / 93 before),
-104 over chat prompts (100); an MTP round 3 % shorter (the acceptance moved with the numerics, 136 / 130 tok/s with
-MTP k = 2 over chat and 16K prompts against 139 / 130); prefill within 1 %.
+104 over chat prompts (100); an MTP round 3 % shorter: over 46 prompts MTP k = 2 decodes 149 tok/s (146.5 before)
+at the same acceptance (2.34 / 2.36 tokens a verify), while the six chat prompts alone moved with their text (136
+against 139); prefill within 1 %.
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
