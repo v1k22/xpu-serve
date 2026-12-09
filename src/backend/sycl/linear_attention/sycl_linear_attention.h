@@ -7,6 +7,8 @@
 
 #include <sycl/sycl.hpp>
 
+#include "backend/sycl/core/sycl_scratch.h"
+
 namespace xs::sycl_be {
 
 // graph.h DynamicConv: x [T, C], w [K, C], taps [T, G, K]; the state as causal_conv's.
@@ -33,6 +35,12 @@ struct StateSegment {
     // A step a truncate may cut back inside: where each per-token input of the op goes in the sequence's slot (its
     // replay, keep_segment_inputs); null otherwise.
     float* keep[4] = {};
+    // The fused Gated DeltaNet path (gdn_conv_prep, gated_delta_rows): the rows of the sequence's previous step that
+    // its state does not hold yet (`pending` of them, kept in `log` as keep[] kept them), run first; with `hold` the
+    // state after them alone goes to `out`, the step's own rows waiting for the next step in turn (GdnLog).
+    const float* log[4] = {};
+    int64_t pending = 0;
+    bool hold = false;
 };
 // The per-token inputs of a stateful op over `count` segments, copied in one launch to each segment's keep[t]: input t
 // is src[t] [T, row[t]].
@@ -54,5 +62,74 @@ void dynamic_conv_segments(sycl::queue& q, const float* x, const float* w, const
 bool gated_delta_segments(sycl::queue& q, const float* qp, const float* kp, const float* vp, const float* g,
                           const float* beta, const StateSegment* segs, int64_t count, int64_t max_tokens, float* out,
                           int64_t k_heads, int64_t v_heads, int64_t dk, int64_t dv, float qk_l2norm_eps);
+
+// ---- The fused Gated DeltaNet path (the session's plan_gdn): the layer's causal conv, its SiLU, the q / k l2 norms
+// and q's scale in one launch over the conv's own output (gdn_conv_prep), the gated delta rule over that output with
+// its gates formed in place from the raw projections (gated_delta_rows), and the gated RMSNorm in one pass
+// (rms_norm_gated, sycl_residual.h).
+
+// A Gated DeltaNet layer's shape: Hk key heads of Dk, Hv value heads of Dv; the conv runs over C = 2 Hk Dk + Hv Dv
+// channels (q | k | v) with `kernel` taps.
+// `tiled`: the conv's v channels and the raw gates in a GGUF checkpoint's tiled head order, the recurrence in the
+// grouped one: its value head h (key head h / r, r = Hv / Hk) reads v, a, b and the gates' leaves at (h % r) Hk + h / r
+// (the decoder's swap_head_order between the slice and the recurrence), and writes its output at h.
+struct GdnShape {
+    int64_t k_heads = 0, v_heads = 0, dk = 0, dv = 0, kernel = 0;
+    bool tiled = false;
+    int64_t channels() const { return 2 * k_heads * dk + v_heads * dv; }
+};
+// Whether the fused path takes a shape: Dk 32, 64 or 128 (the lanes kernel's), Dv = Dk, 4 taps.
+bool gdn_fused_fits(const GdnShape& s);
+
+// Where a step's rows of the conv and of the recurrence come from and go (one sequence; gdn_*_segments take them per
+// segment from StateSegment). `pending` rows of the previous step that the state does not hold yet come first, from
+// `log` (the conv: its input rows [pending, C]; the recurrence: the conv's output rows [pending, C] and the raw
+// gates [pending, Hv] each); then the step's own rows. The state after all of them goes to the out buffer, or with
+// `hold` the state after the pending rows alone: the step's own rows then wait in `keep`, where the launch writes
+// them, for the next step to run first (the pending log of Xenithium's GDN decode core). keep may be null.
+struct GdnLog {
+    const float* log[3] = {};
+    int64_t pending = 0;
+    bool hold = false;
+    float* keep[3] = {};
+};
+
+// The conv of a Gated DeltaNet layer with its SiLU over x [T, C] (the in_proj_qkv rows) and the window state_in
+// [kernel - 1, C], into y [T, C]: q (l2-normed with `eps`, times q_scale), k (l2-normed), v; the window after every
+// row (with log.hold: after the pending ones) to state_out. graph.h CausalConv, Silu, and GatedDelta's norms.
+void gdn_conv_prep(sycl::queue& q, const GdnShape& s, const float* x, const float* w, const float* state_in,
+                   float* state_out, float* y, int64_t tokens, float q_scale, float eps, const GdnLog& log);
+void gdn_conv_prep_segments(sycl::queue& q, const GdnShape& s, const float* x, const float* w,
+                            const StateSegment* segs, int64_t count, int64_t max_tokens, float* y, float q_scale,
+                            float eps);
+
+// The gates of the fused path, formed per row: decay = neg_a * softplus(a + dt_bias) (the log of the state's decay),
+// beta = sigmoid(b); a and b [T, Hv] at row stride ld.
+struct GdnGates {
+    const float* a = nullptr;
+    const float* b = nullptr;
+    int64_t ld = 0;
+    const float* dt_bias = nullptr;  // [Hv]
+    const float* neg_a = nullptr;    // [Hv]
+};
+// The gated delta rule over the rows gdn_conv_prep wrote (y: q | k | v rows of C, q and k normed), from state_in to
+// state_out [Hv, Dk, Dv]; out [T, Hv, Dv]. log.log: y's rows and a, b of the pending rows; keep the same of the step's.
+void gated_delta_rows(sycl::queue& q, const GdnShape& s, const float* y, const GdnGates& gates, const float* state_in,
+                      float* state_out, float* out, int64_t tokens, const GdnLog& log);
+void gated_delta_rows_segments(sycl::queue& q, const GdnShape& s, const float* y, const GdnGates& gates,
+                               const StateSegment* segs, int64_t count, int64_t max_tokens, float* out);
+
+// The chunked form of the gated delta rule over whole 64-row chunks (sycl_gdn_scan.cpp, from Xenithium's gdn_scan):
+// f16 sessions on the matrix engines, Dk = Dv = 128. gdn_scan_split: of a step of `tokens` rows whose first sits at
+// position `position`, the rows before the first multiple of 64 (`lead`, on the lanes kernel) and the whole chunks
+// after them (the rest, fewer than 64, on the lanes kernel too).
+bool gdn_scan_fits(const GdnShape& s);
+void gdn_scan_split(int64_t position, int64_t tokens, int64_t& lead, int64_t& chunks);
+// The scratch gdn_scan takes for `chunks` chunks: per (chunk, value head) its operands, 104 KB.
+size_t gdn_scan_scratch_bytes(const GdnShape& s, int64_t chunks);
+// `chunks` chunks of gdn_conv_prep's rows y from row `first` (and their gates), from state_in to state_out (either may
+// be the other); out [T, Hv, Dv] of the step's rows (its chunks' rows written).
+void gdn_scan(sycl::queue& q, Scratch& scratch, const GdnShape& s, const float* y, const GdnGates& gates,
+              int64_t first, int64_t chunks, const float* state_in, float* state_out, float* out);
 
 }  // namespace xs::sycl_be

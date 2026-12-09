@@ -1,9 +1,12 @@
 #include "backend/sycl/sycl_backend.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -311,6 +314,13 @@ constexpr int64_t kXmxBlockRows = 2;
 // A step of up to this many tokens (a decode step, a speculative verify, a drafter's block) is profiled kind by kind
 // (SyclProgram::profile_kinds): its ops are too small to time one by one.
 constexpr int64_t kFewTokens = 8;
+// From how many rows a step of a Gated DeltaNet layer on the fused path runs its whole 64-row chunks on the chunked
+// scan (sycl_be::gdn_scan) in place of the lanes kernel (--backend-opt gdn=scan: from one chunk; gdn=rows: never).
+constexpr int64_t kGdnScanRows = 128;
+// An integrated GPU runs the scan for layers of at most this many value heads (Arc B390, 2,048 rows: Qwen4's and
+// Qwen3.5-4B's 32 heads 1.23 times as fast as the lanes kernel, Qwen3.8-27B's 48 heads 0.94 times); a discrete card
+// for any (Arc Pro B60: 1.97 and 1.45 times).
+constexpr int64_t kGdnScanHeadsIgpu = 32;
 
 // How quantized matmuls run (the GEMV option: auto, vector = the GEMV only, xmx = its matrix-engine version from one
 // row, where it fits; xmx_rows: the most rows that version takes, xmx_wide: the weight elements from which it runs at
@@ -379,6 +389,21 @@ struct SharedFixed {  // a conv or recurrent slot
     int64_t channels = 0, kernel = 0;                                     // conv
     int64_t k_heads = 0, v_heads = 0, key_dim = 0, value_dim = 0;         // recurrent
     float eps = 0.0f;
+    // The fused Gated DeltaNet path (plan_gdn) replays a cut at the next step instead (Xenithium's pending log): a
+    // step of at most rewind_tokens tokens keeps its rows in `logs` (two sets, `log_cur` the newest; the conv its input
+    // rows, the recurrence gdn_conv_prep's rows and the raw a and b, whose gates are formed again from the program's
+    // leaves below) and writes the state before them (GdnLog::hold); the state buffer then holds the sequence `pending`
+    // rows short, which the next step runs first. A truncate inside such a step (`held`) sets `pending` alone; undoing
+    // a step that did not hold brings back `prev_pending`, the rows its state buffer still lacks.
+    bool fused = false;
+    bool tiled = false;  // GdnShape::tiled
+    const float* dt_bias = nullptr;
+    const float* neg_a = nullptr;
+    std::vector<DeviceBuffer> logs[2];
+    std::vector<int64_t> log_row;  // floats per token of each logged input
+    int log_cur = 0;
+    int64_t pending = 0, prev_pending = 0;
+    bool held = false;
 };
 struct SharedLeaf {
     char* ptr = nullptr;
@@ -524,6 +549,8 @@ public:
             q.memset(f.state.buf[f.state.cur].get(), 0, f.state.bytes);
             f.tokens = 0;
             f.base = -1;
+            f.pending = f.prev_pending = 0;
+            f.held = false;
         }
         q.wait();
     }
@@ -579,6 +606,13 @@ public:
           window_kv_(options.window_kv),
           conv_band_(options.extra.count("conv_band") != 0 ? std::stoll(options.extra.at("conv_band"))
                                                            : sycl_be::kConvBandBytes),
+          gdn_scan_(options.precision == DType::F16 && attention.xmx &&
+                    (options.extra.count("gdn") == 0 || options.extra.at("gdn") != "rows")),
+          gdn_scan_rows_(options.extra.count("gdn") != 0 && options.extra.at("gdn") == "scan" ? 64 : kGdnScanRows),
+          gdn_scan_heads_((options.extra.count("gdn") == 0 || options.extra.at("gdn") == "auto") &&
+                                  integrated_gpu(shared.q.get_device())
+                              ? kGdnScanHeadsIgpu
+                              : INT64_MAX),
           profiling_(env_flag("XS_SYCL_PROFILE")),
           timeline_(timeline_path()),
           sync_(env_flag("XS_SYCL_SYNC")),
@@ -859,12 +893,18 @@ public:
         if (!reads_kv_) {
             for (size_t k : kv_slot_) shared_.kv[k].len = step.kv_len;
         }
-        for (size_t f : fixed_slot_) {
-            SharedFixed& st = shared_.fixed[f];
+        for (size_t k = 0; k < fixed_slot_.size(); ++k) {
+            SharedFixed& st = shared_.fixed[fixed_slot_[k]];
             st.state.cur = 1 - st.state.cur;
             st.base = st.tokens;
-            st.replay = rewinding_;  // the step's inputs went to st.inputs
+            st.replay = rewinding_;  // the step's inputs went to st.inputs (or its logs)
             st.tokens += step.tokens;
+            if (fixed_fused_[k] != 0) {  // the fused path ran the pending rows first; a short step holds its own
+                st.prev_pending = st.pending;
+                st.held = rewinding_;
+                st.pending = rewinding_ ? step.tokens : 0;
+                if (rewinding_) st.log_cur = 1 - st.log_cur;
+            }
         }
     }
 
@@ -893,7 +933,7 @@ public:
             const Node& n = nodes[i];
             const auto dims = [&](size_t k) -> const Dims& { return graph_.type(n.inputs[k]).shape; };
             const bool lanes = n.kind == OpKind::GatedDelta && dims(2).back() % 16 == 0 &&
-                               (dims(0).back() == 64 || dims(0).back() == 128);
+                               (dims(0).back() == 64 || dims(0).back() == 128 || gdn_[i] >= 0);
             if (n.kind == OpKind::CausalConv || n.kind == OpKind::DynamicConv || lanes) {
                 seg_state_at_[i] = states;
                 states += count;
@@ -930,7 +970,20 @@ public:
                     sycl_be::StateSegment& e = seg_states_host_[static_cast<size_t>(seg_state_at_[i] + j)];
                     e = {reinterpret_cast<const float*>(b.buf[b.cur].get()),
                          reinterpret_cast<float*>(b.buf[1 - b.cur].get()), first, st.tokens};
-                    if (st.tokens <= shared_.rewind_tokens) keep_place(n, f, e);
+                    const bool hold = st.tokens <= shared_.rewind_tokens;
+                    if (gdn_conv_[i] >= 0 || gdn_[i] >= 0) {  // the fused path: pending rows, a held step's log
+                        keep_place(i, f, e);
+                        const sycl_be::GdnLog log = gdn_log(f, hold);
+                        for (size_t k = 0; k < 3; ++k) {
+                            e.log[k] = log.log[k];
+                            e.keep[k] = log.keep[k];
+                        }
+                        e.pending = log.pending;
+                        e.hold = hold;
+                    } else {
+                        settle(f);
+                        if (hold) keep_place(i, f, e);
+                    }
                 }
                 if (seg_attn_at_[i] >= 0) {  // its keys and values: the cache of the KvCache its inputs are
                     const Value cache = n.inputs[1];
@@ -1138,6 +1191,10 @@ public:
                 most = std::max(most, sycl_be::attention_scratch_bytes(
                                           s, attention_, dt(k) == DType::F16, dt(n.inputs[0]) == DType::F16,
                                           dt(Value{static_cast<int32_t>(i), 0}) == DType::F16, attn_split_[i] >= 0));
+            } else if (n.kind == OpKind::GatedDelta && gdn_[i] >= 0) {  // the chunked scan's operands
+                const GdnPlan& g = gdns_[static_cast<size_t>(gdn_[i])];
+                if (gdn_scan_ && sycl_be::gdn_scan_fits(g.shape) && tokens >= gdn_scan_rows_)
+                    most = std::max(most, sycl_be::gdn_scan_scratch_bytes(g.shape, tokens / 64));
             } else if (moe_[i] >= 0) {  // a MoE block's launches (plan_moe)
                 const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
                 most = std::max(most, sycl_be::moe_block_scratch(moe_weights(m), numel(shape(m.x)) / m.hidden));
@@ -1222,9 +1279,16 @@ public:
         StateSnapshot s;
         s.tokens = cached();
         for (size_t f : fixed_slot_) {
-            const StateBuffers& st = shared_.fixed[f].state;
+            const SharedFixed& slot = shared_.fixed[f];
+            const StateBuffers& st = slot.state;
             std::vector<uint8_t>& part = s.parts.emplace_back(st.bytes);
-            q_.memcpy(part.data(), st.buf[st.cur].get(), st.bytes);
+            const void* src = st.buf[st.cur].get();
+            if (slot.pending > 0) {  // the state with its pending rows run, the slot as it was
+                auto* tmp = static_cast<float*>(shared_.get(st.bytes));
+                settle_into(slot, tmp);
+                src = tmp;
+            }
+            q_.memcpy(part.data(), src, st.bytes).wait();
         }
         if (!reads_kv_) {
             for (size_t k : kv_slot_) {
@@ -1312,6 +1376,8 @@ public:
             f.tokens = s.tokens;
             f.base = -1;
             f.replay = false;
+            f.pending = f.prev_pending = 0;
+            f.held = false;
         }
         for (size_t j = 0; j < kvs; ++j) {  // a windowed slot holds the snapshot's rows, from its buffers' start
             SharedKv& kv = shared_.kv[kv_slot_[j]];
@@ -1344,14 +1410,22 @@ private:
             q_.memset(st.buf[st.cur].get(), 0, st.bytes);
             f.tokens = 0;
             f.base = -1;
+            f.pending = f.prev_pending = 0;
+            f.held = false;
             return;
         }
         const int64_t m = n - f.base;  // truncate checked base <= n
+        if (f.held) {  // the state buffer holds the state before the step: its first m rows wait in the log
+            f.pending = m;
+            f.tokens = n;
+            return;
+        }
         const auto* before = reinterpret_cast<const float*>(st.buf[1 - st.cur].get());
         auto* now = reinterpret_cast<float*>(st.buf[st.cur].get());
         const auto in = [&](size_t i) { return reinterpret_cast<const float*>(f.inputs[i].get()); };
         if (m == 0) {
             q_.memcpy(now, before, st.bytes);
+            f.pending = f.prev_pending;  // what the undone step ran first, still in the log it read
         } else if (f.conv) {
             // the window is the last kernel - 1 rows of [before; x[0, m)]
             const int64_t past = f.kernel - 1;
@@ -1368,6 +1442,70 @@ private:
                                  f.key_dim, f.value_dim, f.eps);
         }
         f.tokens = n;
+    }
+
+    // A fused slot's state with its pending rows run, into `dst` (the state buffer itself, through scratch, or another
+    // buffer): the conv's window after them, or gated_delta_rows over them (a step of no rows of its own).
+    void settle_into(const SharedFixed& f, float* dst) const {
+        const StateBuffers& st = f.state;
+        const auto* now = reinterpret_cast<const float*>(st.buf[st.cur].get());
+        const auto logged = [&](size_t i) { return reinterpret_cast<const float*>(f.logs[f.log_cur][i].get()); };
+        if (f.conv) {  // the last kernel - 1 rows of [window; pending rows]
+            const int64_t past = f.kernel - 1;
+            sycl_be::CopyPart parts[sycl_be::kCopyParts];
+            int count = 0;
+            for (int64_t j = 0; j < past; ++j) {
+                const int64_t r = f.pending + j;
+                const float* src = r < past ? now + r * f.channels : logged(0) + (r - past) * f.channels;
+                parts[count++] = {src, dst + j * f.channels, f.channels};
+            }
+            sycl_be::copy_parts(q_, parts, count);
+            return;
+        }
+        sycl_be::GdnLog log;
+        for (size_t k = 0; k < 3; ++k) log.log[k] = logged(k);
+        log.pending = f.pending;
+        const sycl_be::GdnShape shape{f.k_heads, f.v_heads, f.key_dim, f.value_dim, f.kernel, f.tiled};
+        const sycl_be::GdnGates gates{nullptr, nullptr, f.v_heads, f.dt_bias, f.neg_a};
+        sycl_be::gated_delta_rows(q_, shape, nullptr, gates, now, dst, nullptr, 0, log);
+    }
+    // A slot an op off the fused path reads, or one about to be saved whole: its pending rows run into its state buffer
+    // (no step to undo into after that).
+    void settle(SharedFixed& f) {
+        if (f.pending == 0) return;
+        StateBuffers& st = f.state;
+        auto* tmp = static_cast<float*>(get(st.bytes));
+        settle_into(f, tmp);
+        q_.memcpy(st.buf[st.cur].get(), tmp, st.bytes);
+        f.pending = f.prev_pending = 0;
+        f.held = false;
+        f.base = -1;
+    }
+
+    // Room in `f` for a short step's rows of the fused path, `rows` values each per token, in both logs.
+    void hold_logs(SharedFixed& f, const std::vector<int64_t>& rows) {
+        if (f.log_row == rows) return;
+        XS_CHECK(f.pending == 0, "sycl: slot '", f.label, "' changes its log with rows pending");
+        for (auto& set : f.logs) {
+            set.clear();
+            for (const int64_t row : rows) {
+                const int64_t tokens = std::max<int64_t>(shared_.rewind_tokens, 1);
+                set.emplace_back(q_, static_cast<size_t>(tokens * row) * sizeof(float));
+            }
+        }
+        f.log_row = rows;
+    }
+    // What a fused launch over the current sequence's slot `f` reads and writes of its logs: the pending rows the
+    // newest log holds, and with `hold` (a step that may be cut back inside) the other log for its own rows.
+    sycl_be::GdnLog gdn_log(SharedFixed& f, bool hold) const {
+        sycl_be::GdnLog log;
+        log.pending = f.pending;
+        log.hold = hold;
+        for (size_t k = 0; k < f.log_row.size() && k < 3; ++k) {
+            if (f.pending > 0) log.log[k] = reinterpret_cast<const float*>(f.logs[f.log_cur][k].get());
+            if (hold) log.keep[k] = reinterpret_cast<float*>(f.logs[1 - f.log_cur][k].get());
+        }
+        return log;
     }
 
     // Keeps a short step's per-token inputs of a conv or recurrent op for rewind (SharedFixed).
@@ -1396,9 +1534,18 @@ private:
 
     // A segment that may be cut back inside: what its sequence's slot `f` needs to replay node `n` (the op's sizes,
     // room for its inputs), and where in it the segment's inputs go (e.keep), as the launch's keep_inputs would.
-    void keep_place(const Node& n, SharedFixed& f, sycl_be::StateSegment& e) {
+    void keep_place(size_t i, SharedFixed& f, sycl_be::StateSegment& e) {
+        const Node& n = graph_.nodes()[i];
         const auto dims = [&](size_t k) -> const Dims& { return graph_.type(n.inputs[k]).shape; };
-        if (n.kind == OpKind::GatedDelta) {
+        if (n.kind == OpKind::GatedDelta && gdn_[i] >= 0) {  // the fused path's rows (run_gdn_delta)
+            const GdnPlan& g = gdns_[static_cast<size_t>(gdn_[i])];
+            fused_keep(f, g, sycl_be::GdnGates{nullptr, nullptr, 0, leaf_f32(g.dt_bias), leaf_f32(g.neg_a)});
+            return;
+        } else if (n.kind == OpKind::CausalConv && gdn_conv_[i] >= 0) {
+            fused_conv_keep(f, gdns_[static_cast<size_t>(gdn_conv_[i])]);
+            return;
+        } else if (n.kind == OpKind::GatedDelta) {
+            f.fused = false;
             f.k_heads = dims(0)[1];
             f.v_heads = dims(2)[1];
             f.key_dim = dims(0)[2];
@@ -1897,6 +2044,8 @@ private:
                 }
             }
         }
+        plan_gdn(readers);
+        plan_norm_gate(readers);
         plan_geglu(readers);
         plan_gated_residual(readers, weights);
         // Add(RmsNorm(x, w), c) with c a row vector: one norm with a bias (adaptive norms' shift).
@@ -2268,6 +2417,232 @@ private:
             if (down.index == 0 && nodes[dm].kind == OpKind::MatMul && device_quantized(dt(nodes[dm].inputs[1]))) {
                 gated_down_[dm] = 1;
             }
+        }
+    }
+
+    struct GdnPlan {  // a Gated DeltaNet layer's conv and recurrence on the fused path (plan_gdn)
+        sycl_be::GdnShape shape;
+        int32_t conv = -1;  // the CausalConv node: gdn_conv_prep writes its rows into that node's memory
+        Value a, b, dt_bias, neg_a;  // the raw gates the recurrence forms decay and beta from
+        float eps = 0.0f;
+    };
+    // Reshape(Transpose(Reshape(x, [T, r, hk(, d)]), [0, 2, 1(, 3)]), [T, r hk(, d)]), the decoder's swap_head_order
+    // of x from a tiled checkpoint's head order into the recurrence's, each node read by the next alone (`rows`: x has
+    // a trailing dim d): x and the three nodes, or x invalid (head_swap_any: any a, b; head_swap: a = r, b = hk).
+    struct HeadSwap {
+        Value x{-1, 0};
+        std::array<int64_t, 3> nodes{};
+        int64_t a = 0, b = 0;  // x read as [T, a, b (, d)]
+    };
+    std::pair<Value, std::array<int64_t, 3>> head_swap(const Value& v, int64_t r, int64_t hk, bool rows,
+                                                      const std::vector<int>& readers) const {
+        const HeadSwap h = head_swap_any(v, rows, readers);
+        if (h.x.node < 0 || h.a != r || h.b != hk) return {Value{-1, 0}, {}};
+        return {h.x, h.nodes};
+    }
+    HeadSwap head_swap_any(const Value& v, bool rows, const std::vector<int>& readers) const {
+        const auto& nodes = graph_.nodes();
+        const auto sole = [&](size_t n) { return readers[n] == 1 && fused_[n] == Fused::No; };
+        const HeadSwap none;
+        const auto outer = static_cast<size_t>(v.node);
+        if (v.index != 0 || nodes[outer].kind != OpKind::Reshape || !sole(outer)) return none;
+        const auto tr = static_cast<size_t>(nodes[outer].inputs[0].node);
+        if (nodes[outer].inputs[0].index != 0 || nodes[tr].kind != OpKind::Transpose || !sole(tr)) return none;
+        const std::vector<int> perm = rows ? std::vector<int>{0, 2, 1, 3} : std::vector<int>{0, 2, 1};
+        if (std::get<graph::TransposeAttrs>(nodes[tr].attrs).perm != perm) return none;
+        const auto inner = static_cast<size_t>(nodes[tr].inputs[0].node);
+        if (nodes[tr].inputs[0].index != 0 || nodes[inner].kind != OpKind::Reshape || !sole(inner)) return none;
+        const Dims& split = nodes[inner].outputs[0].shape;
+        if (split.size() != perm.size() || split[0] != kT || split[1] <= 0 || split[2] <= 0) return none;
+        const Dims& x = graph_.type(nodes[inner].inputs[0]).shape;
+        if (x.size() != (rows ? 3U : 2U) || x[0] != kT || x[1] != split[1] * split[2] ||
+            (rows && x[2] != split[3]) || nodes[outer].outputs[0].shape != x)
+            return none;
+        return {nodes[inner].inputs[0],
+                {static_cast<int64_t>(outer), static_cast<int64_t>(tr), static_cast<int64_t>(inner)}, split[1],
+                split[2]};
+    }
+
+    // A Gated DeltaNet layer as qwen3_5_decoder.cpp builds it (Qwen3.5, Qwen3.6, Qwen3.8, Qwen4, SenseNova Loop and the
+    // decision models on that decoder):
+    //   qkv = Silu(CausalConv(x, w)); q, k, v = Reshape(Slice(qkv, 1, ...)) at 0, Hk Dk and 2 Hk Dk;
+    //   beta = Sigmoid(b); decay = Mul(Softplus(Add(a, dt_bias)), neg_a), dt_bias and neg_a rows of Hv leaves;
+    //   GatedDelta(q, k, v, decay, beta)
+    // with each intermediate read by the next alone. The conv node runs gdn_conv_prep (the conv, its SiLU, q's and k's
+    // l2 norms and q's scale) into its own memory, the slices, Sigmoid and the decay's ops are skipped, and the
+    // GatedDelta runs gated_delta_rows over the conv's rows with the gates formed in place from a and b, a long step's
+    // whole chunks on the chunked scan (gdn_scan_runs) (reads_: the conv, a, b, dt_bias, neg_a). A short step's rows
+    // wait in the slots' logs for the next step (SharedFixed::logs). The graph stays as the model builds it (cpu-ref,
+    // convert's formats, GPTQ's taps).
+    // Shapes gdn_fused_fits takes; any other keeps the graph's ops. A GGUF checkpoint's tiled value heads (v, decay and
+    // beta each swapped into the recurrence's order: head_swap) are read in place by their source heads
+    // (GdnShape::tiled), the swaps skipped; the output's swap back is read through by the gated norm (plan_norm_gate).
+    void plan_gdn(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        gdn_conv_.assign(nodes.size(), -1);
+        gdn_.assign(nodes.size(), -1);
+        const auto sole = [&](size_t n) { return readers[n] == 1 && fused_[n] == Fused::No; };
+        const auto leaf_row = [&](const Value& v, int64_t width) {
+            const OpKind k = graph_.node(v).kind;
+            return (k == OpKind::Constant || k == OpKind::Weight) && dt(v) == DType::F32 &&
+                   graph_.type(v).shape == Dims{width};
+        };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& gd = nodes[i];
+            if (gd.kind != OpKind::GatedDelta || fused_[i] != Fused::No) continue;
+            const Dims& qs = graph_.type(gd.inputs[0]).shape;
+            const Dims& vs = graph_.type(gd.inputs[2]).shape;
+            sycl_be::GdnShape sh{qs[1], vs[1], qs[2], vs[2], 0};
+            if (sh.k_heads <= 0 || sh.v_heads % sh.k_heads != 0) continue;
+            // a GGUF checkpoint's tiled value heads: v, decay and beta each through the decoder's swap into the
+            // recurrence's order (its output swapped back stays a graph op)
+            std::vector<int64_t> swaps;
+            Value inputs[5] = {gd.inputs[0], gd.inputs[1], gd.inputs[2], gd.inputs[3], gd.inputs[4]};
+            {
+                const int64_t r = sh.v_heads / sh.k_heads;
+                const auto unswap = [&](Value& v, bool rows) {
+                    const auto [inner, nodes3] = head_swap(v, r, sh.k_heads, rows, readers);
+                    if (inner.node < 0) return false;
+                    v = inner;
+                    swaps.insert(swaps.end(), nodes3.begin(), nodes3.end());
+                    return true;
+                };
+                const bool v_swapped = unswap(inputs[2], true);
+                const bool g_swapped = unswap(inputs[3], false);
+                const bool b_swapped = unswap(inputs[4], false);
+                if (v_swapped != g_swapped || v_swapped != b_swapped) continue;
+                sh.tiled = v_swapped && sh.k_heads > 1 && r > 1;
+                if (v_swapped && !sh.tiled) continue;
+            }
+            // q, k and v: a Reshape of a Slice of the conv's SiLU each, in order
+            int64_t reshape[3], slice[3];
+            int64_t silu = -1;
+            bool ok = true;
+            for (size_t j = 0; j < 3 && ok; ++j) {
+                const Value in = inputs[j];
+                const auto r = static_cast<size_t>(in.node);
+                ok = in.index == 0 && nodes[r].kind == OpKind::Reshape && sole(r) && nodes[r].inputs[0].index == 0;
+                if (!ok) break;
+                const auto sl = static_cast<size_t>(nodes[r].inputs[0].node);
+                ok = nodes[sl].kind == OpKind::Slice && sole(sl) && nodes[sl].inputs[0].index == 0 &&
+                     (silu < 0 || nodes[sl].inputs[0].node == silu);
+                if (!ok) break;
+                reshape[j] = static_cast<int64_t>(r);
+                slice[j] = static_cast<int64_t>(sl);
+                silu = nodes[sl].inputs[0].node;
+            }
+            if (!ok) continue;
+            const auto su = static_cast<size_t>(silu);
+            const auto c = static_cast<size_t>(nodes[su].inputs[0].node);
+            if (nodes[su].kind != OpKind::Silu || fused_[su] != Fused::Alias || readers[su] != 3 ||
+                nodes[c].kind != OpKind::CausalConv || conv_silu_[c] == 0 || dt(Value{static_cast<int32_t>(c), 0}) !=
+                DType::F32)
+                continue;
+            sh.kernel = graph_.type(nodes[c].inputs[1]).shape[1];
+            const int64_t kw = sh.k_heads * sh.dk, channels = graph_.type(Value{static_cast<int32_t>(c), 0}).shape[1];
+            if (!sycl_be::gdn_fused_fits(sh) || channels != sh.channels() || dt(nodes[c].inputs[0]) != DType::F32 ||
+                dt(nodes[c].inputs[1]) != DType::F32)
+                continue;
+            const int64_t begins[3] = {0, kw, 2 * kw};
+            for (size_t j = 0; j < 3 && ok; ++j) {
+                const auto& a = std::get<graph::SliceAttrs>(nodes[static_cast<size_t>(slice[j])].attrs);
+                const int64_t width = j < 2 ? kw : sh.v_heads * sh.dv;
+                ok = (a.axis == 1 || a.axis == -1) && a.begin == begins[j] && a.end == begins[j] + width;
+            }
+            if (!ok) continue;
+            // beta = Sigmoid(b)
+            const auto sg = static_cast<size_t>(inputs[4].node);
+            if (inputs[4].index != 0 || nodes[sg].kind != OpKind::Sigmoid || !sole(sg) ||
+                dt(nodes[sg].inputs[0]) != DType::F32)
+                continue;
+            // decay = Mul(Softplus(Add(a, dt_bias)), neg_a)
+            const auto mu = static_cast<size_t>(inputs[3].node);
+            if (inputs[3].index != 0 || nodes[mu].kind != OpKind::Mul || !sole(mu)) continue;
+            int64_t sp = -1;
+            Value neg_a;
+            for (size_t k = 0; k < 2; ++k) {
+                const Value o = nodes[mu].inputs[k];
+                if (o.index == 0 && nodes[static_cast<size_t>(o.node)].kind == OpKind::Softplus &&
+                    leaf_row(nodes[mu].inputs[1 - k], sh.v_heads)) {
+                    sp = o.node;
+                    neg_a = nodes[mu].inputs[1 - k];
+                }
+            }
+            if (sp < 0 || !sole(static_cast<size_t>(sp))) continue;
+            const auto ad = static_cast<size_t>(nodes[static_cast<size_t>(sp)].inputs[0].node);
+            if (nodes[static_cast<size_t>(sp)].inputs[0].index != 0 || nodes[ad].kind != OpKind::Add || !sole(ad))
+                continue;
+            Value a, dt_bias;
+            for (size_t k = 0; k < 2; ++k) {
+                if (leaf_row(nodes[ad].inputs[1 - k], sh.v_heads) && graph_.type(nodes[ad].inputs[k]).shape ==
+                    Dims{kT, sh.v_heads} && dt(nodes[ad].inputs[k]) == DType::F32) {
+                    a = nodes[ad].inputs[k];
+                    dt_bias = nodes[ad].inputs[1 - k];
+                }
+            }
+            const Value b = nodes[sg].inputs[0];
+            if (a.node < 0 || graph_.type(b).shape != (Dims{kT, sh.v_heads})) continue;
+            swaps.insert(swaps.end(), {reshape[0], reshape[1], reshape[2], slice[0], slice[1], slice[2]});
+            swaps.insert(swaps.end(), {static_cast<int64_t>(sg), static_cast<int64_t>(mu), sp});
+            swaps.push_back(static_cast<int64_t>(ad));
+            for (const int64_t f : swaps) {
+                fused_[static_cast<size_t>(f)] = Fused::Skip;
+                reads_[static_cast<size_t>(f)].clear();
+            }
+            const auto idx = static_cast<int32_t>(gdns_.size());
+            gdns_.push_back(GdnPlan{sh, static_cast<int32_t>(c), a, b, dt_bias, neg_a,
+                                    std::get<graph::StateAttrs>(gd.attrs).qk_l2norm_eps});
+            gdn_conv_[c] = idx;
+            gdn_[i] = idx;
+            reads_[i] = {Value{static_cast<int32_t>(c), 0}, a, b, dt_bias, neg_a};
+        }
+        fixed_fused_.assign(fixed_slot_.size(), 0);  // the slots those launches carry (commit)
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (gdn_conv_[i] < 0 && gdn_[i] < 0) continue;
+            const auto slot = static_cast<size_t>(std::get<graph::StateAttrs>(nodes[i].attrs).slot);
+            fixed_fused_[gdn_[i] >= 0 ? conv_states_ + slot : slot] = 1;
+        }
+        if (!gdns_.empty()) log::debug("sycl: ", gdns_.size(), " Gated DeltaNet layers run on the fused path");
+    }
+
+    // Mul(RmsNorm(x, w), act(z)) as act_mul_ runs it (act Sigmoid or Silu), the norm over the last axis with one row of
+    // weights and read by the Mul alone, every shape equal: one rms_norm_gated pass at the Mul, the norm skipped
+    // (norm_gate_; reads_: x, w, z). Qwen3.5's and Qwen4's linear attention output; x read through a head swap where it
+    // is one (a GGUF checkpoint's recurrence output swapped back to its tiled order: norm_swap_), the swap skipped.
+    void plan_norm_gate(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        norm_gate_.assign(nodes.size(), -1);
+        norm_swap_.assign(nodes.size(), {0, 0});
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            if (act_mul_[i] != static_cast<int8_t>(sycl_be::UnaryOp::Sigmoid) &&
+                act_mul_[i] != static_cast<int8_t>(sycl_be::UnaryOp::Silu))
+                continue;
+            if (reads_[i].size() != 2 || reads_[i][1].index != 0) continue;
+            const auto nm = static_cast<size_t>(reads_[i][1].node);
+            const Node& n = nodes[nm];
+            const Dims& out = nodes[i].outputs[0].shape;
+            if (n.kind != OpKind::RmsNorm || readers[nm] != 1 || fused_[nm] != Fused::No || n.inputs.size() != 2 ||
+                out.empty() || graph_.type(n.inputs[0]).shape != out || graph_.type(reads_[i][0]).shape != out ||
+                graph_.type(n.inputs[1]).shape != Dims{out.back()} || dt(n.inputs[0]) != DType::F32 ||
+                dt(n.inputs[1]) != DType::F32 || dt(reads_[i][0]) != DType::F32)
+                continue;
+            const int axis = std::get<graph::NormAttrs>(n.attrs).axis;
+            if (axis >= 0 && static_cast<size_t>(axis) + 1 != out.size()) continue;
+            Value x = n.inputs[0];
+            // x a head swap's output (a tiled checkpoint's recurrence output swapped back): read through it
+            const HeadSwap swap = out.size() == 3 ? head_swap_any(x, true, readers) : HeadSwap{};
+            if (swap.x.node >= 0 && dt(swap.x) == DType::F32) {
+                for (const int64_t f : swap.nodes) {
+                    fused_[static_cast<size_t>(f)] = Fused::Skip;
+                    reads_[static_cast<size_t>(f)].clear();
+                }
+                x = swap.x;
+                norm_swap_[i] = {swap.a, swap.b};
+            }
+            fused_[nm] = Fused::Skip;
+            norm_gate_[i] = static_cast<int32_t>(nm);
+            reads_[i] = {x, n.inputs[1], reads_[i][0]};
+            reads_[nm].clear();
         }
     }
 
@@ -3164,7 +3539,7 @@ private:
                         accept = k == 0;
                     } else if (rk == OpKind::Rope) {  // over a long run, x in f16 when y is (a vision tower's q, k)
                         accept = k == 0 && half[r] != 0 && long_run(nodes[r].outputs[0].shape);
-                    } else if (rk == OpKind::Mul && act_mul_[r] >= 0) {  // a fused activation reads both in one type
+                    } else if (rk == OpKind::Mul && act_mul_[r] >= 0 && norm_gate_[r] < 0) {  // both in one type
                         accept = half[static_cast<size_t>(reads_[r][0].node)] != 0 &&
                                  half[static_cast<size_t>(reads_[r][1].node)] != 0;
                     }
@@ -4138,6 +4513,18 @@ private:
                     with_out([&](auto* y) { sycl_be::geglu_gemm(q_, x, geglu_w_[i], y, m, ws[0], ws[1]); });
                     return;
                 }
+                if (norm_gate_[i] >= 0) {  // rms_norm(x, w) * act(z) in one pass (plan_norm_gate)
+                    const int64_t width = out_shape.back();
+                    const auto act = static_cast<UnaryOp>(act_mul_[i]);
+                    const Node& norm = graph_.nodes()[static_cast<size_t>(norm_gate_[i])];
+                    const float eps = std::get<graph::NormAttrs>(norm.attrs).eps;
+                    const auto [swap_a, swap_b] = norm_swap_[i];
+                    with_out([&](auto* y) {
+                        sycl_be::rms_norm_gated(q_, read_f32(0), read_f32(1), read_f32(2), act, y, out_n / width, width,
+                                                eps, swap_a, swap_b);
+                    });
+                    return;
+                }
                 if (act_mul_[i] >= 0) {
                     const auto act = static_cast<UnaryOp>(act_mul_[i]);
                     with_out([&](auto* y) {
@@ -4672,6 +5059,7 @@ private:
                 return;
             }
             case OpKind::CausalConv: {
+                if (gdn_conv_[i] >= 0) return run_gdn_conv(i, p);
                 if (seg_state_ != nullptr) {
                     sycl_be::causal_conv_segments(q_, in_f32(0), in_f32(1), seg_state_, seg_count_, seg_max_tokens_,
                                                   out, in_shape(0)[1], in_shape(1)[1], conv_silu_[i] != 0);
@@ -4680,6 +5068,7 @@ private:
                 }
                 const auto slot = static_cast<size_t>(std::get<graph::StateAttrs>(n.attrs).slot);
                 SharedFixed& f = shared_.fixed[fixed_slot_[slot]];
+                settle(f);
                 StateBuffers& st = f.state;
                 const Dims& x = in_shape(0);
                 sycl_be::causal_conv(q_, in_f32(0), in_f32(1), reinterpret_cast<const float*>(st.buf[st.cur].get()),
@@ -4729,6 +5118,7 @@ private:
                 }
                 const auto slot = static_cast<size_t>(std::get<graph::StateAttrs>(n.attrs).slot);
                 SharedFixed& f = shared_.fixed[fixed_slot_[slot]];
+                settle(f);
                 StateBuffers& st = f.state;
                 const Dims& x = in_shape(0);
                 const Dims& taps = in_shape(2);
@@ -4744,6 +5134,7 @@ private:
                 return;
             }
             case OpKind::GatedDelta: {
+                if (gdn_[i] >= 0) return run_gdn_delta(i, p);
                 const auto& a = std::get<graph::StateAttrs>(n.attrs);
                 if (seg_state_ != nullptr) {
                     const Dims& qs = in_shape(0);
@@ -4757,6 +5148,7 @@ private:
                     return;
                 }
                 SharedFixed& f = shared_.fixed[fixed_slot_[conv_states_ + static_cast<size_t>(a.slot)]];
+                settle(f);
                 StateBuffers& st = f.state;
                 const Dims& qs = in_shape(0);
                 const Dims& vs = in_shape(2);
@@ -4765,6 +5157,7 @@ private:
                                      reinterpret_cast<float*>(st.buf[1 - st.cur].get()), out, qs[0], qs[1], vs[1],
                                      qs[2], vs[2], a.qk_l2norm_eps);
                 if (rewinding_) {
+                    f.fused = false;
                     f.k_heads = qs[1];
                     f.v_heads = vs[1];
                     f.key_dim = qs[2];
@@ -4778,6 +5171,117 @@ private:
             }
         }
         fail(where(i), ": unhandled op");
+    }
+
+    // CausalConv node i on the fused Gated DeltaNet path (plan_gdn): gdn_conv_prep into the node's memory, over the
+    // step's rows, one segment's (rows_) or every segment's (seg_state_); the pending rows first, a short step's input
+    // rows kept in the slot's log for the next step (gdn_log).
+    void run_gdn_conv(size_t i, const Plan& p) {
+        const GdnPlan& g = gdns_[static_cast<size_t>(gdn_conv_[i])];
+        const Node& n = graph_.nodes()[i];
+        const auto at = [&](const Value& v) {
+            return reinterpret_cast<float*>(rows_ != nullptr ? at_rows(p, v) : ptr(p, v));
+        };
+        const float* x = at(n.inputs[0]);
+        const float* w = at(n.inputs[1]);
+        float* y = at(Value{static_cast<int32_t>(i), 0});
+        const float q_scale = 1.0f / std::sqrt(static_cast<float>(g.shape.dk));
+        const int64_t channels = g.shape.channels();
+        if (seg_state_ != nullptr) {  // keep_place gave each segment that keeps its rows a place in its slot
+            sycl_be::gdn_conv_prep_segments(q_, g.shape, x, w, seg_state_, seg_count_, seg_max_tokens_, y, q_scale,
+                                            g.eps);
+            return;
+        }
+        const auto slot = static_cast<size_t>(std::get<graph::StateAttrs>(n.attrs).slot);
+        SharedFixed& f = shared_.fixed[fixed_slot_[slot]];
+        StateBuffers& st = f.state;
+        const int64_t tokens = rows_ != nullptr ? rows_->count : numel(p.shapes[i][0]) / channels;
+        fused_conv_keep(f, g);
+        sycl_be::gdn_conv_prep(q_, g.shape, x, w, reinterpret_cast<const float*>(st.buf[st.cur].get()),
+                               reinterpret_cast<float*>(st.buf[1 - st.cur].get()), y, tokens, q_scale, g.eps,
+                               gdn_log(f, rewinding_));
+    }
+    // What a conv slot on the fused path needs: its shape (settle) and room for a held step's input rows.
+    void fused_conv_keep(SharedFixed& f, const GdnPlan& g) {
+        f.fused = true;
+        f.channels = g.shape.channels();
+        f.kernel = g.shape.kernel;
+        if (shared_.rewind_tokens > 0) hold_logs(f, {f.channels});
+    }
+
+    // GatedDelta node i on the fused path: gated_delta_rows over its conv's rows, the gates formed from a and b, the
+    // pending rows first, a short step's rows and raw gates kept in the slot's log for the next step (gdn_log); a long
+    // step's whole chunks on the chunked scan.
+    void run_gdn_delta(size_t i, const Plan& p) {
+        const GdnPlan& g = gdns_[static_cast<size_t>(gdn_[i])];
+        const Node& n = graph_.nodes()[i];
+        const auto at = [&](const Value& v) {
+            return reinterpret_cast<float*>(rows_ != nullptr ? at_rows(p, v) : ptr(p, v));
+        };
+        const float* y = at(Value{g.conv, 0});
+        float* out = at(Value{static_cast<int32_t>(i), 0});
+        const sycl_be::GdnGates gates{at(g.a), at(g.b), g.shape.v_heads, leaf_f32(g.dt_bias), leaf_f32(g.neg_a)};
+        if (seg_state_ != nullptr) {
+            sycl_be::gated_delta_rows_segments(q_, g.shape, y, gates, seg_state_, seg_count_, seg_max_tokens_, out);
+            return;
+        }
+        const auto& a = std::get<graph::StateAttrs>(n.attrs);
+        SharedFixed& f = shared_.fixed[fixed_slot_[conv_states_ + static_cast<size_t>(a.slot)]];
+        StateBuffers& st = f.state;
+        const int64_t tokens = rows_ != nullptr ? rows_->count : numel(p.shapes[i][0]) / (g.shape.v_heads * g.shape.dv);
+        const auto* before = reinterpret_cast<const float*>(st.buf[st.cur].get());
+        auto* after = reinterpret_cast<float*>(st.buf[1 - st.cur].get());
+        fused_keep(f, g, gates);
+        const sycl_be::GdnLog log = gdn_log(f, rewinding_);
+        int64_t lead = tokens, chunks = 0;
+        if (gdn_scan_runs(g, tokens)) sycl_be::gdn_scan_split(f.tokens, tokens, lead, chunks);
+        if (chunks == 0) {
+            sycl_be::gated_delta_rows(q_, g.shape, y, gates, before, after, out, tokens, log);
+            return;
+        }
+        // the rows before the first whole chunk and after the last on the lanes kernel, the chunks between on the scan
+        const int64_t c = g.shape.channels(), vw = g.shape.v_heads * g.shape.dv;
+        const auto rows_from = [&](int64_t r) {
+            sycl_be::GdnGates from = gates;
+            from.a += r * gates.ld;
+            from.b += r * gates.ld;
+            return from;
+        };
+        const bool first = lead > 0 || log.pending > 0;  // the pending rows and the lead on the lanes kernel
+        if (first) sycl_be::gated_delta_rows(q_, g.shape, y, gates, before, after, out, lead, log);
+        sycl_be::gdn_scan(q_, *this, g.shape, y, gates, lead, chunks, first ? after : before, after, out);
+        const int64_t done = lead + chunks * 64;
+        if (done < tokens) {
+            sycl_be::gated_delta_rows(q_, g.shape, y + done * c, rows_from(done), after, after, out + done * vw,
+                                      tokens - done, {});
+        }
+    }
+
+    // Whether a step of `tokens` rows of GDN plan g takes the chunked scan for its whole chunks: an f16 session on the
+    // matrix engines (gdn_scan_), the scan's heads (on an integrated GPU at most gdn_scan_heads_ of them), one
+    // sequence's step (not a segment), not kept for a truncate, past gdn_scan_rows_.
+    bool gdn_scan_runs(const GdnPlan& g, int64_t tokens) const {
+        return gdn_scan_ && sycl_be::gdn_scan_fits(g.shape) && g.shape.v_heads <= gdn_scan_heads_ && rows_ == nullptr &&
+               seg_state_ == nullptr && !rewinding_ && tokens >= gdn_scan_rows_;
+    }
+
+    // What a recurrent slot on the fused path needs to replay its kept rows (rewind): the shape, the gates' leaves, and
+    // room for gdn_conv_prep's rows and the raw a and b.
+    void fused_keep(SharedFixed& f, const GdnPlan& g, const sycl_be::GdnGates& gates) {
+        f.fused = true;
+        f.k_heads = g.shape.k_heads;
+        f.v_heads = g.shape.v_heads;
+        f.key_dim = g.shape.dk;
+        f.value_dim = g.shape.dv;
+        f.channels = g.shape.channels();
+        f.kernel = g.shape.kernel;
+        f.tiled = g.shape.tiled;
+        f.dt_bias = gates.dt_bias;
+        f.neg_a = gates.neg_a;
+        if (shared_.rewind_tokens > 0) hold_logs(f, {g.shape.channels(), g.shape.v_heads, g.shape.v_heads});
+    }
+    const float* leaf_f32(const Value& v) const {
+        return reinterpret_cast<const float*>(leaf_ptr_[static_cast<size_t>(v.node)]);
     }
 
     // SparseAttention node i: the kernels (sycl_qsa.h) are built for Qwen4-35B-A3B's shapes; anything else, and a cache
@@ -5219,6 +5723,9 @@ private:
     const int64_t max_context_;
     const bool window_kv_;  // SessionOptions::window_kv
     const int64_t conv_band_;  // bytes of unfolded patches a Conv2d pass holds (backend option conv_band)
+    const bool gdn_scan_;          // the fused GDN path's whole chunks may take the chunked scan (gdn_scan_runs)
+    const int64_t gdn_scan_rows_;  // from this many rows a step (backend option gdn)
+    const int64_t gdn_scan_heads_;  // for layers of at most this many value heads
     const bool profiling_;
     const std::string timeline_;  // XS_SYCL_TIMELINE
     int runs_ = 0;                // of this program (its first is not on the timeline)
@@ -5299,6 +5806,12 @@ private:
     std::vector<HalfNormed> half_normed_;
     std::vector<MoePlan> moes_;
     std::vector<int32_t> moe_;  // the output node of a block run as moe_block: its MoePlan, or -1
+    std::vector<GdnPlan> gdns_;
+    std::vector<int32_t> gdn_conv_;   // a CausalConv run as gdn_conv_prep (plan_gdn): its GdnPlan, or -1
+    std::vector<int32_t> gdn_;        // a GatedDelta run as gated_delta_rows over that conv's rows: its GdnPlan, or -1
+    std::vector<int32_t> norm_gate_;  // a Mul run as rms_norm_gated: the RmsNorm folded in, or -1
+    std::vector<std::pair<int64_t, int64_t>> norm_swap_;  // and the head swap its x is read through, or {0, 0}
+    std::vector<uint8_t> fixed_fused_;  // by fixed_slot_ index: the slot of a fused launch (SharedFixed::logs)
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)
     std::vector<char*> leaf_ptr_;  // by node index, weights and constants
     std::vector<sycl_be::QuantWeight> leaf_quant_;  // by node index, quantized weights
@@ -5612,6 +6125,11 @@ public:
                 gemv = value;
                 continue;
             }
+            if (key == "gdn") {  // the fused Gated DeltaNet path's recurrence (SyclProgram reads it)
+                if (value != "auto" && value != "scan" && value != "rows")
+                    fail("sycl backend option gdn=", value, " is not one of auto, scan, rows");
+                continue;
+            }
             if (key == "moe") {
                 if (value != "auto" && value != "block" && value != "ops")
                     fail("sycl backend option moe=", value, " is not one of auto, block, ops");
@@ -5663,7 +6181,7 @@ public:
             }
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
-                     "' (known: attention, block, conv_band, few_rows, gemv, kv_chunk, moe, tiled_rows, xmx_rows, "
+                     "' (known: attention, block, conv_band, few_rows, gdn, gemv, kv_chunk, moe, tiled_rows, xmx_rows, "
                      "xmx_wide)");
             }
             if (value == "rows") {

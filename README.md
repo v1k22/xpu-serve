@@ -742,9 +742,12 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   more expert and the prefill GEMMs' order kept between them after its prefill block (`moe_rows.cpp`,
   `moe_rows_gu.cpp`); and the quantized GEMV on the matrix engines for 1 to 32 rows with a gated MLP's gate and up in
   one launch (`src/backend/sycl/gemm/sycl_xmx_gemv.cpp`, `sycl_xmx_gemv_kernel.h`), from its decode W4 GEMM
-  (`w4a16_gemm.cpp`, `w4a16_c32.hpp`) and its gate | up GEMM with SwiGLU in the epilogue (`mlp.cpp`). The adapted
-  files keep the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was
-  adapted and changed.
+  (`w4a16_gemm.cpp`, `w4a16_c32.hpp`) and its gate | up GEMM with SwiGLU in the epilogue (`mlp.cpp`); and the Gated
+  DeltaNet prefill: the conv with the q / k norms in one launch (`src/backend/sycl/linear_attention/sycl_gdn_prep.cpp`,
+  from `gdn_rows.cpp`) and the chunked scan over 64-row chunks (`sycl_gdn_scan.cpp`, from `gdn_scan.cpp`), and the
+  idea of its decode core's pending log (a speculative step's kept rows run at the next step). The adapted files keep
+  the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was adapted and
+  changed.
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

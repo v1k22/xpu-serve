@@ -193,12 +193,13 @@ inline void requested_outputs(const Env& env) {
 
 // After a step of up to rewind_tokens tokens, truncating to any count inside it and continuing gives what a session
 // that never ran the dropped tokens gives; counts it cannot rebuild are refused and change nothing.
+template <class Layer = HybridLayer>
 inline void truncate_inside_step(const Env& env) {
-    const HybridLayer layer;
+    const Layer layer;
     const Graph* programs[] = {&layer.graph};
     TensorRng rng(42);
-    const TensorMap prefix = HybridLayer::inputs(rng, 5), step = HybridLayer::inputs(rng, 3),
-                    next = HybridLayer::inputs(rng, 2);
+    const TensorMap prefix = Layer::inputs(rng, 5), step = Layer::inputs(rng, 3),
+                    next = Layer::inputs(rng, 2);
     for (const int64_t keep : {0, 1, 2, 3}) {
         CAPTURE(keep);
         const auto spec = env.compile(programs, layer.weights, 4, 1);
@@ -210,14 +211,14 @@ inline void truncate_inside_step(const Env& env) {
         spec->run(step, out);
         spec->truncate(5 + keep);
         CHECK(spec->num_cached() == 5 + keep);
-        if (keep > 0) plain->run(HybridLayer::head(step, keep), want);
+        if (keep > 0) plain->run(Layer::head(step, keep), want);
         spec->run(next, out);
         plain->run(next, want);
         outputs_close(out, want, env);
         // The last step started at 5 + keep: below that is refused, and the refusal leaves every slot as it was.
         CHECK_THROWS_AS(spec->truncate(4 + keep), xs::Error);
         CHECK(spec->num_cached() == 7 + keep);
-        const TensorMap after = HybridLayer::inputs(rng, 1);
+        const TensorMap after = Layer::inputs(rng, 1);
         spec->run(after, out);
         plain->run(after, want);
         outputs_close(out, want, env);
@@ -235,12 +236,13 @@ inline void truncate_inside_step(const Env& env) {
 
 // The last step can be undone whole, whatever its size and without rewind_tokens: what follows is what a session
 // that never ran it gives. Once undone, the step before it cannot be (its state is gone).
+template <class Layer = HybridLayer>
 inline void undo_last_step(const Env& env) {
-    const HybridLayer layer;
+    const Layer layer;
     const Graph* programs[] = {&layer.graph};
     TensorRng rng(43);
-    const TensorMap prefix = HybridLayer::inputs(rng, 5), first = HybridLayer::inputs(rng, 6),
-                    second = HybridLayer::inputs(rng, 3), third = HybridLayer::inputs(rng, 4);
+    const TensorMap prefix = Layer::inputs(rng, 5), first = Layer::inputs(rng, 6),
+                    second = Layer::inputs(rng, 3), third = Layer::inputs(rng, 4);
     const auto session = env.compile(programs, layer.weights, 0, 1);
     const auto plain = env.compile(programs, layer.weights, 0, 1);
     TensorMap out, want;

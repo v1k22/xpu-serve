@@ -1,8 +1,10 @@
 # 0047: Kernels adopted from Xenithium
 
 Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-07), Qwen4's gated residual
-(2026-12-08), the mixture-of-experts block (2026-12-08) and the quantized decode GEMV of 2 to 32 rows with a gated
-MLP's gate | up in one launch (2026-12-08); the other families to follow, each with its own measurement
+(2026-12-08), the mixture-of-experts block (2026-12-08), the quantized decode GEMV of 2 to 32 rows with a gated
+MLP's gate | up in one launch (2026-12-08), and the Gated DeltaNet layer: its conv with the q / k norms in one launch,
+the chunked scan at prefill and a speculative step's cut replayed at the next step (2026-12-09); the other families
+to follow, each with its own measurement
 
 ## Context
 
@@ -329,6 +331,60 @@ What was tried and left out:
 - 256 registers up to 8 rows on every weight of a discrete card: 26 % slower on 6144 x 5120 and slower on every
   2048-wide matrix (kept for weights of 32M elements and more, above).
 - The 1 KB tile layout (option one above): not built.
+
+### Gated DeltaNet: the prep in one launch, the chunked scan at prefill, a cut replayed at the next step: adopted
+
+A Gated DeltaNet layer (the Qwen3.5 family, Qwen3.6, Qwen3.8, Qwen4, SenseNova Loop) ran as the graph's ops between its
+projections: the causal conv with its SiLU, three slice copies of q, k and v, beta's sigmoid, the decay's elementwise
+program, GatedDelta (our lanes kernel: a sub-group per value head and 16 state columns, rows in order, the q / k norms
+inside), RmsNorm and act_mul. On one B60 at 2,048 rows that was 4.8 ms a layer at Qwen4's shape (16 key heads, 32
+value heads of 128) against Xenithium's 1.9 ms: our conv (1.1 ms: a work-item per row and channel, each input read
+four times), the slices (0.38), the norm and gate (0.52), and the row-serial recurrence (2.8 ms) against their chunked
+scan (1.3). At a speculative verify ours kept each step's inputs (a copy launch a slot) and a cut inside the step ran
+the kept rows again from the state before (a launch and a second pass over the state, 11 to 19 us a layer), where
+their pending log runs a cut's rows at the start of the next step.
+
+Three parts, each found by a planning pass of the SYCL session (`plan_gdn`, `plan_norm_gate` in sycl_backend.cpp); the
+graph stays as qwen3_5_decoder.cpp builds it, so cpu-ref, convert's formats and GPTQ's taps see the same ops:
+
+- **The prep in one launch** (`sycl_gdn_prep.cpp`, from their `gdn_rows.cpp`): the CausalConv node runs
+  `gdn_conv_prep`, the conv over the window and the step's rows with the taps and the window in registers (a sub-group
+  per 16 rows and a head's 128 channels; 4 rows in a step of up to 64, one in a step of up to 8), its SiLU, q's and k's
+  l2 norms (a sum over the sub-group) and q's scale, writing q, k and v side by side in the conv's own rows; the
+  slices are skipped and the recurrence reads its rows at their stride. The gates' ops (the decay's Add, Softplus and
+  Mul, beta's Sigmoid) are skipped too: the recurrence forms decay and beta from the raw a and b as those ops do, 16
+  rows at a time (a lane a row, the values broadcast; each lane forming every row cost the lanes kernel a fifth of its
+  time). Their prep wrote the gates in the same launch; ours cannot, as a and b come from matmuls after the conv.
+- **The gated norm in one pass** (`rms_norm_gated` in sycl_norm.cpp): Mul(RmsNorm(o, w), act(z)) as act_mul_ runs it
+  becomes one launch at the Mul (the bits of rms_norm then act_mul at f32).
+- **The chunked scan** (`sycl_gdn_scan.cpp`, from their `gdn_scan.cpp`): from 128 rows, at f16 on the matrix engines
+  with Dk = Dv = 128, the whole 64-row chunks at positions that are multiples of 64 run in chunked form: a pre launch
+  per (chunk, value head) forms T = I + strict_lower(diag(b) (G o K K^T)) and its inverse by forward substitution in
+  f32, Uv, Wk, Qg, Kt and M (grams and products on DPAS with hi / lo f16 operands), then a scan launch per value head
+  walks the chunks with the state in f32 registers (X | Y = [Wk; Qg] S0^T, U = Uv - X, O = Y + M U, S = e^g S + U^T
+  Kt); the rows before the first chunk and after the last stay on the lanes kernel. A prompt cut at multiples of 64
+  gives the same bits as one step.
+- **A cut replayed at the next step** (their pending log, as an idea; our code): a step of at most rewind_tokens rows
+  keeps its rows in its slots' logs (the conv's input rows, the conv's output rows and the raw a and b; the kernels
+  write them as they read them, so there is no keep launch) and writes the state before them; the next step, whatever
+  its size, runs the rows still wanted first, in the same launches. A truncate inside such a step is host bookkeeping
+  (`SharedFixed::pending`); undoing a step whole still works (the state it did not write, and the rows the step before
+  left pending); a snapshot (save_state) runs the pending rows into its copy and leaves the slot as it was; an op off
+  the fused path that reads a slot with pending rows runs them into it first. The Session contract is unchanged: cpu-ref
+  replays at the truncate, the SYCL session at the next step, with the same results.
+
+What it serves: every layer of that pattern with Dk = Dv of 32, 64 or 128 and 4 taps, at f16 and f32, one sequence or
+the segments of a step of several, including a GGUF checkpoint's tiled value heads (the decoder's swaps around the
+recurrence are skipped and the kernels read v, a, b and the gates' leaves at the source head; the output's swap back
+is read through by the gated norm). The chunked scan needs an f16 session on the matrix engines and 128-wide heads; on
+an integrated GPU it runs for layers of at most 32 value heads (below). `--backend-opt gdn=auto|scan|rows`: scan from
+64 rows on any heads, or never.
+
+Changes from theirs: see the files' headers and third_party/xenithium/README.md. In short: SIMT prep, f32 throughout
+(theirs rounds the conv's inputs and outputs, o and y to bf16); f16 DPAS operands in place of bf16 in the scan (the
+operands they keep in one part, Wk, Qg, M and S0, with an error eight times smaller: 3.5e-4 against fp64 on random
+heads where bf16 gave 2.8e-3, by a numpy model of the chunk form before the port, and 3.2 to 5.5e-4 measured on the
+B60); our state layout and slots; no folded norm in the scan, accept word, snapshots inside a call or trees.
 
 ## Measured
 
@@ -718,3 +774,11 @@ both register files, and the GLU), and the CPU tests (822).
   residual, the down and inject at 3 to 8 rows on a kernel without `xmx_prep`, and the many-row kernels' dequantizing
   (their int8 widening is cheaper); for the attention kernels, the gate in the merge or the finish, their int8 q.k on
   the codes, head dims 128 and 512, windows.
+- A Gated DeltaNet layer's conv, slices, gates and norm run as `gdn_conv_prep`, the recurrence and `rms_norm_gated`
+  on the SYCL session (`plan_gdn`, `plan_norm_gate`: the profile names them CausalConv, GatedDelta and Mul), so a
+  change to how qwen3_5_decoder.cpp builds the layer can silently leave the fused path (the device tests `a Gated
+  DeltaNet layer ...` build it the same way, tiled heads included).
+- On that path a short step's conv and recurrent state lag its rows: the state buffers hold the sequence before the
+  step and the rows wait in the slots' logs (`SharedFixed::pending`); every reader of a slot (the next fused step,
+  save_state, an op off the fused path) runs them first. Code that reads a conv or recurrent slot's buffer directly
+  must go through `settle_into` / `settle`.

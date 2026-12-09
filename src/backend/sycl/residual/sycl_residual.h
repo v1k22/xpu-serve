@@ -21,6 +21,13 @@ template <typename Y>
 void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias, Y* y, int64_t rows, int64_t width,
               float eps, int64_t w_rows = 1);
 
+// Rows of `width`: x / rms(x) * w * act(z), act Sigmoid or Silu (RmsNorm and act_mul in one pass: a gated RMSNorm,
+// the output norm of Qwen3.5's and Qwen4's linear attention); w one row. With swap_a: x's rows are each token's
+// swap_a x swap_b heads read swapped (graph.h Transpose of [T, a, b, width] to [T, b, a, width]): row h of a token
+// reads x's head (h % a) b + h / a.
+template <typename Y>
+void rms_norm_gated(sycl::queue& q, const float* x, const float* w, const float* z, UnaryOp act, Y* y, int64_t rows,
+                    int64_t width, float eps, int64_t swap_a = 0, int64_t swap_b = 0);
 // x [outer, width, inner]: each vector along `width` (at stride inner) / rms [* w] (a map's channels at each pixel).
 template <typename Y>
 void rms_norm_strided(sycl::queue& q, const float* x, const float* w, Y* y, int64_t outer, int64_t width,
