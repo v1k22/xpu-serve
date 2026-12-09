@@ -366,7 +366,7 @@ Each card's share of `--ctx` is reserved at load and refused by name when it doe
 ([docs/decisions/0046](docs/decisions/0046-pipeline-split.md)).
 
 ```bash
-xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 13.6 tok/s
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 13.9 tok/s
 ```
 
 ## APIs
@@ -747,7 +747,9 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   from `gdn_rows.cpp`) and the chunked scan over 64-row chunks (`sycl_gdn_scan.cpp`, from `gdn_scan.cpp`), and the
   idea of its decode core's pending log (a speculative step's kept rows run at the next step). The adapted files keep
   the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was adapted and
-  changed.
+  changed. On one Arc Pro B60 they took Qwen4-35B-A3B's prefill up 43 to 56 % and its decode 12 to 21 % (MTP
+  included), Qwen3.5-4B's prefill 19 to 38 % and decode 9 to 21 %, and Qwen3.8-27B Q8_0's prefill on two cards 10 to
+  21 % (docs/decisions/0047).
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

@@ -625,6 +625,10 @@ Against Hugging Face fp32 on the CPU (transformers 5.19):
 `Qwen/Qwen3.5-4B` (`qwen3_5`). Text and images (its vision tower, in the checkpoint and its packs; `--no-vision`
 leaves it off); its MTP head is the drafter, inside the checkpoint and its packs.
 
+Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decisions/0047, main 39f88fe, its q4 GPTQ
+pack, `bench`): prefill 5,003 / 5,644 / 4,976 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before 4,221 / 4,524 /
+3,610), decode 103 / 103 / 93 tok/s after them (before 94 / 95 / 77).
+
 Reference:
 
 ```bash
@@ -929,6 +933,11 @@ place of its norms, an n-gram embedding read from a 160M-row table, and sparse a
 layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text and images (its Qwen3-VL tower). A reasoning
 model: thinking is on (effort high) unless a request turns it off. Its MTP head drafts (`--spec mtp`). Not yet:
 video. Its GGUF files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
+
+Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decisions/0047, main 39f88fe, q4 pack,
+`bench`): prefill 3,211 / 3,704 / 3,386 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before 2,238 / 2,377 /
+2,307), decode 74 to 80 tok/s (65 to 69), 111 tok/s with `--spec mtp --spec-k 2` over chat prompts (92) and 95 over
+16K prompts (85). The tables below were measured before those kernels (2026-12-06) unless they say otherwise.
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
@@ -1627,6 +1636,10 @@ to 6.8 bits a weight, 6 to 23 GB). The original does not fit one card, so a file
 that does: the larger the file, the closer. `-hf` imports the repository's vision tower (`mmproj-BF16.gguf`, 879 MiB
 on the device) with the file: on the Q4_0 file it described a test picture right ("a red circle and a blue square"),
 an image encoded in 111 ms; `--no-vision` leaves the tower off.
+
+The Q8_0 file (30 GB) on two Arc Pro B60s (`--devices GPU.0,GPU.1`, the pipeline split) since the kernels adopted from
+Xenithium (docs/decisions/0047): prefill 833 / 1,000 / 932 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before
+758 / 886 / 769), decode 13.9 / 13.8 / 13.4 tok/s (13.6 / 13.5 / 12.6).
 
 Closest to the reference on one card:
 

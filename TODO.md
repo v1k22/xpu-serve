@@ -531,6 +531,10 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] `convert --table q4`: the tables a model reads on the host (Qwen4's n-gram table) at q4, rounded to nearest at
       `--group`'s columns (q8 stays the default): a Qwen4 pack's table 21.8 GB to about 11 GB, as unsloth's
       UD-IQ4_XS keeps it (IQ4_NL: KL from fp32 0.064 against 0.061 with its Q8_0 table)
+- [x] Kernels adopted from Xenithium (docs/decisions/0047, 2026-12-09): decode and prefill attention at head_dim 256,
+      Qwen4's gated residual, the MoE block, the decode GEMV for 1 to 32 rows with a fused gate | up, the Gated
+      DeltaNet prefill and its replay at the next step. One B60: Qwen4 prefill +43 to +56 %, decode +12 to +21 %;
+      Qwen3.5-4B prefill +19 to +38 %, decode +9 to +21 %; Qwen3.8-27B Q8_0 (two cards) prefill +10 to +21 %
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)

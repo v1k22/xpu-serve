@@ -388,6 +388,39 @@ B60); our state layout and slots; no folded norm in the scan, accept word, snaps
 
 ## Measured
 
+### End to end, the six adoptions together (2026-12-09)
+
+One Arc Pro B60 (Qwen3.8-27B: both, the pipeline split), the b60 container, `xpu-serve bench` through the same
+script before and after (`e2e.sh`, kept outside the repo): the baseline main 6b8b504 (before the family folders)
+against main 39f88fe, run in one session as base, final, base, final; each cell the mean of the two runs, each run the
+median of its warm runs 1 and 2 (of 3). prefill tok/s / decode tok/s:
+
+| case | before | after | prefill | decode |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 (ctx 4096, 128 generated) | 2,238 / 69.4 | 3,211 / 80.3 | +43 % | +16 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 2,377 / 65.4 | 3,704 / 73.6 | +56 % | +13 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 2,307 / 65.7 | 3,386 / 73.8 | +47 % | +12 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 928 / 71.3 | 1,027 / 79.7 | +11 % | +12 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 837 / 91.6 | 938 / 111.0 | +12 % | +21 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 1,884 / 84.5 | 2,562 / 94.9 | +36 % | +12 % |
+| Qwen3.5-4B q4, prompt 512 | 4,221 / 93.5 | 5,003 / 103.4 | +19 % | +11 % |
+| Qwen3.5-4B q4, prompt 2,048 | 4,524 / 94.9 | 5,644 / 103.1 | +25 % | +9 % |
+| Qwen3.5-4B q4, prompt 16,384 | 3,610 / 76.9 | 4,976 / 92.9 | +38 % | +21 % |
+| Qwen3.5-4B q4, six chat prompts, plain | 1,566 / 101.9 | 1,692 / 104.1 | +8 % | +2 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 512 | 758 / 13.6 | 833 / 13.9 | +10 % | +2 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 2,048 | 886 / 13.5 | 1,000 / 13.8 | +13 % | +2 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 16,384 | 769 / 12.6 | 932 / 13.4 | +21 % | +6 % |
+
+Where it comes from, per adoption (the same script after each merge; noisier, one session each): decode attention
+Qwen3.5-4B decode +8 to +19 %; prefill attention 16K prefill +18 % (4B) and +9 % (27B); the gated residual Qwen4
+prefill +15 to +16 %, decode +3 to +12 %; the MoE block Qwen4 prefill +8 to +13 %, decode +0 to +7 %; the decode GEMV
+multi-row steps (Qwen3.5-4B 16 rows 17.4 to 14.0 ms, 32 rows 20.1 to 17.2 ms), plain decode unchanged; Gated DeltaNet
+prefill +9 to +19 % on all three. Qwen3.8-27B's decode is its Q8_0 weights' reads over two cards, which no adoption
+changed. Gates of main 39f88fe on the B60: device suites 144 / 144 at f16 and at f32; KL from fp32 (`perplexity
+--kl-base`, wiki): Qwen4 q4 0.10008 +- 0.005 (before 0.09893; perplexity 6.935 against 6.954, the same top token 86.6
+against 86.8 %), Qwen3.5-4B q4 0.03362 (0.03360): within the noise of rebuilt packs.
+
+
 Kernel, one Arc Pro B60, device time of the attention launches and the gate's elementwise program (theirs: their
 attention and merge, the gate in it), median of 40 calls over rotated cache copies, us (`bench` outside the repo:
 our `attention` entry points with the session's plan, `paged` off = before):
