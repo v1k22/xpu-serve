@@ -1210,7 +1210,8 @@ int bench_embedding(const Args& a, const std::string& dir) {
 // `lanes` > 1 (--sequences): the prompts N at a time, cycled to at least N requests, from N threads (the engine
 // decodes the requests in flight together): each request's decode speed, and the tokens of all over the run's wall
 // time.
-int bench_prompts(EngineService& service, const std::string& path, int n_gen, int runs, int64_t lanes) {
+int bench_prompts(EngineService& service, const std::string& path, int n_gen, int runs, int64_t lanes,
+                  const SamplingParams& sampling, int logprobs) {
     std::ifstream in(path);
     XS_CHECK(in.good(), "cannot read '", path, "'");
     std::vector<std::vector<int32_t>> prompts;
@@ -1245,7 +1246,8 @@ int bench_prompts(EngineService& service, const std::string& path, int n_gen, in
                 }
                 GenerateRequest req;
                 req.prompt = prompts[order[at]];
-                req.sampling.temperature = 0.0f;
+                req.sampling = sampling;
+                req.logprobs = logprobs;
                 req.max_new_tokens = n_gen;
                 req.stop_token_ids = service.model().stop_token_ids;
                 const GenerateResult r = service.generate(req, {});
@@ -1411,10 +1413,15 @@ int cmd_bench(const std::vector<std::string>& argv) {
         .value("negative-prompt", "image models: a negative prompt (with --cfg-scale above 1)")
         .value("cfg-scale", "image models: classifier-free guidance scale")
         .value("prompt", "image models: the prompt; speech models: the text (default: a short one)")
-        .value("seed", "speech models: the sampling seed (default: the model's)")
-        .value("temperature", "speech models: sampling temperature (default: the model's)")
-        .value("top-p", "speech models: top-p (default: the model's)")
-        .value("top-k", "speech models: top-k (default: the model's)")
+        .value("seed", "speech and language models: the sampling seed (default: the model's; a language model: "
+               "a fresh one a request)")
+        .value("temperature", "speech models: sampling temperature (default: the model's); language models: greedy "
+               "unless given")
+        .value("top-p", "speech and language models: top-p (default: the model's; a language model: off)")
+        .value("top-k", "speech and language models: top-k (default: the model's; a language model: off)")
+        .value("min-p", "language models: min-p (default: off)")
+        .value("logprobs", "language models: each generated token's log-probability and this many of the most likely "
+               "tokens' (default: none)")
         .value("max-frames", "speech models: the most frames of audio")
         .value("voice-audio", "speech models: a clip of the voice to clone, with --voice-text")
         .value("voice-text", "speech models: the transcript of --voice-audio")
@@ -1432,6 +1439,9 @@ int cmd_bench(const std::vector<std::string>& argv) {
     if (wants_help(a, "bench", "<model-dir> | <file.gguf> | --hf <org/name[:QUANT]> [options]")) return 0;
     log::set_level(log::parse_level(a.get("log-level")));
     const std::string dir = model_arg(a, "bench").dir.string();
+    if (model_kind(dir) != ModelKind::Language || decides(a, dir)) {
+        refuse_flags(a, {"min-p", "logprobs"}, "a model that does not generate text");
+    }
     if (model_kind(dir) == ModelKind::Policy) return bench_policy(a, dir);
     if (model_kind(dir) == ModelKind::Embedding) return bench_embedding(a, dir);
     if (model_kind(dir) == ModelKind::Image) return bench_image(a, dir);
@@ -1440,8 +1450,15 @@ int cmd_bench(const std::vector<std::string>& argv) {
     refuse_flags(a, {"set-size"}, "a language model");
     auto service = EngineService::create(dir, service_options(a));
     const int n_gen = a.get_int("gen-tokens");
+    // Greedy unless the flags ask for sampling, whatever the model's defaults: one build's runs compare with another's.
+    SamplingParams sampling;
+    sampling.temperature = 0.0f;
+    sampling = sampling_from(a, sampling);
+    if (a.has("min-p")) sampling.min_p = static_cast<float>(a.get_double("min-p"));
+    const int logprobs = a.has("logprobs") ? a.get_int("logprobs") : -1;
     if (!a.get("prompts").empty()) {
-        return bench_prompts(*service, a.get("prompts"), n_gen, a.get_int("runs"), a.get_int("sequences"));
+        return bench_prompts(*service, a.get("prompts"), n_gen, a.get_int("runs"), a.get_int("sequences"), sampling,
+                             logprobs);
     }
     const int n_prompt = a.get_int("prompt-tokens");
     // Doubled, not grown a sentence at a time: each check encodes the whole text.
@@ -1454,7 +1471,8 @@ int cmd_bench(const std::vector<std::string>& argv) {
         prompt.resize(static_cast<size_t>(n_prompt));
         GenerateRequest req;
         req.prompt = prompt;
-        req.sampling.temperature = 0.0f;
+        req.sampling = sampling;
+        req.logprobs = logprobs;
         req.max_new_tokens = n_gen;
         const GenerateResult r = service->generate(req, {});
         if (r.finish == FinishReason::Error) fail("generation failed: ", r.error);
