@@ -11,6 +11,7 @@
 #include "chat/chat_template.h"
 #include "convert/gguf/adapter.h"
 #include "engine/media.h"
+#include "engine/spec/drafter.h"
 #include "image/image.h"
 #include "models/low_rank_model.h"
 #include "tokenizer/tokenizer.h"
@@ -200,15 +201,17 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
     auto backend = make_backend(options.backend);
     // The cache of the whole context and the largest steps reserved at load: --ctx is refused now, not halfway into
     // a long prompt. Speculating, prefill chunks run the prefill program and verifies the verify program
-    // (spec::Program); a drafter's own steps are small. Batching, a batch step is a token of each sequence, and a
-    // verify a round of each.
+    // (spec::Program); the draft program's steps are spec::draft_step_tokens (an MTP head's KV holds the whole
+    // context: unreserved, it grew as the sequence did and could run out of memory past what the load left). Batching,
+    // a batch step is a token of each sequence, and a verify a round of each.
     const int64_t chunk = engine_options.prefill_chunk;
     const int64_t rounds = engine_options.batch ? engine_options.sequences : 1;
     session_options.max_step_tokens = {chunk};
     if (lookup) {
         session_options.max_step_tokens = {chunk, rounds * (engine_options.spec_k + 1)};
     } else if (speculate) {
-        session_options.max_step_tokens = {0, chunk, rounds * (engine_options.spec_k + 1), 0};
+        session_options.max_step_tokens = {0, chunk, rounds * (engine_options.spec_k + 1),
+                                           spec::draft_step_tokens(*model->speculation(), chunk)};
         // A batched draft run: each sequence's waiting pairs (a round's accepted tokens and its pending one).
         if (engine_options.batch_draft) session_options.max_step_tokens.push_back(rounds * (engine_options.spec_k + 1));
     }

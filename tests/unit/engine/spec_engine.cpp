@@ -129,6 +129,15 @@ TEST_CASE("a block drafter: one run proposes a round's drafts, and the greedy to
     CHECK_THROWS_AS(make_engine(5, 64, false, true), xs::Error);  // more drafts a round than the block holds
 }
 
+TEST_CASE("the draft program's largest step: a prefill chunk for a drafter that keeps its own KV, else a block") {
+    // What the session reserves for it (SessionOptions::max_step_tokens): a drafter that keeps its own KV catches up
+    // on a prefill chunk's pairs in one run, so its slots must hold the whole context from the load on.
+    const TinySpecModel chain, block(false, true);
+    CHECK(spec::draft_step_tokens(chain, 512) == 512);
+    CHECK(spec::draft_step_tokens(chain, 3) == 3);
+    CHECK(spec::draft_step_tokens(block, 512) == TinySpecModel::kBlockDrafts + 1);
+}
+
 TEST_CASE("a block's drafts: as given, or the path of the best score of each row through the candidates") {
     TensorMap given;
     given["drafts"] = test::make_tensor(DType::I32, {3}, std::vector<int32_t>{9, 4, 7});

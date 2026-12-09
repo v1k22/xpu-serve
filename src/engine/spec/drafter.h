@@ -65,4 +65,10 @@ public:
 // The runner of the model's way of drafting: over `session`, whose programs are in Program order.
 std::unique_ptr<Drafter> make_drafter(const Speculation& spec, Session& session);
 
+// The most tokens one run of the draft program (kDraft) feeds, what a session reserves for it
+// (SessionOptions::max_step_tokens): a chain drafter that keeps its own KV runs a prefill chunk's pairs at once at the
+// chunk's end (Drafter::flush), so it needs its slots at the whole context and a chunk's step; one that does not
+// starts each run from the last pair alone; a block drafter runs its block after the pending token.
+int64_t draft_step_tokens(const Speculation& spec, int64_t prefill_chunk);
+
 }  // namespace xs::spec

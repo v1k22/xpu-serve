@@ -989,4 +989,4 @@ this order once it is done:
   64k, replace up to 68 of the items every variant answers right, and run the new items for each variant (about
   36 hours of both B60s).
 - **The three hard-100 answers lost to running out of device memory past 65,536 tokens** (TODO.md; the MTP head's KV
-  was not reserved at load): run them again for the two q4 variants once the fix is in.
+  was not reserved at load; fixed since): run them again for the two q4 variants.
