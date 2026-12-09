@@ -286,21 +286,33 @@ void dequantize_rows(const TensorView& v, int64_t first, int64_t count, float* o
     const int64_t cols = v.shape.back();
     const int64_t group = v.quant.group;
     const int64_t groups = cols / group;
+    XS_CHECK(group > 0 && group % 2 == 0 && cols % group == 0, "dequantize: ", cols, " columns in groups of ", group);
     const auto* scales = static_cast<const uint16_t*>(v.quant.scales);
     const auto* biases = static_cast<const uint16_t*>(v.quant.biases);
+    // A group at a time with its scale (and bias) widened once, so the loop over its codes vectorizes; each value is
+    // the one expression it always was (s * code, or s * code + bias), so the bits do not change.
     for (int64_t r = first; r < first + count; ++r) {
         float* o = out + (r - first) * cols;
-        for (int64_t c = 0; c < cols; ++c) {
-            const size_t sg = static_cast<size_t>(r * groups + c / group);
+        for (int64_t g = 0; g < groups; ++g) {
+            const size_t sg = static_cast<size_t>(r * groups + g);
             const float s = f16_to_f32(scales[sg]);
+            float* og = o + g * group;
             if (v.dtype == DType::Q8) {
-                o[c] = s * static_cast<float>(static_cast<const int8_t*>(v.data)[r * cols + c]);
+                const int8_t* q = static_cast<const int8_t*>(v.data) + r * cols + g * group;
+                for (int64_t c = 0; c < group; ++c)
+                    og[c] = s * static_cast<float>(q[c]);
             } else {
-                const uint8_t byte = static_cast<const uint8_t*>(v.data)[(r * cols + c) / 2];
-                const int code = (c % 2 == 0) ? (byte & 0x0F) : (byte >> 4);
-                o[c] = s * static_cast<float>(code) + f16_to_f32(biases[sg]);
+                const float b = f16_to_f32(biases[sg]);
+                const uint8_t* q = static_cast<const uint8_t*>(v.data) + (r * cols + g * group) / 2;
+                for (int64_t j = 0; j < group / 2; ++j) {  // the even column in the low nibble
+                    og[2 * j] = s * static_cast<float>(q[j] & 0x0F) + b;
+                    og[2 * j + 1] = s * static_cast<float>(q[j] >> 4) + b;
+                }
             }
-            if (v.quant.input_scales != nullptr) o[c] *= v.quant.input_scales[c];
+        }
+        if (v.quant.input_scales != nullptr) {
+            for (int64_t c = 0; c < cols; ++c)
+                o[c] *= v.quant.input_scales[c];
         }
     }
 }

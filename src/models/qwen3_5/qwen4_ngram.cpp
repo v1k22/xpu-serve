@@ -1,11 +1,15 @@
 #include "models/qwen3_5/qwen4_ngram.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 
 #include "quant/quant.h"
 #include "util/error.h"
+#include "util/log.h"
+#include "util/mmap_file.h"
 #include "util/parallel.h"
+#include "util/timer.h"
 
 namespace xs::qwen3_5 {
 namespace {
@@ -60,6 +64,13 @@ int64_t floor_mod(int64_t a, int64_t b) {
     const int64_t r = a % b;
     return r < 0 ? r + b : r;
 }
+
+// A step's rows are read on the calling thread up to this many (a decode step's 16 a token, a speculative verify's):
+// waking the pool costs more than reading them (docs/decisions/0047, round 2). Past it, on up to kRowThreads of the
+// pool, at least kRowsPerThread rows each.
+constexpr int64_t kOneThreadRows = 1024;
+constexpr int64_t kRowThreads = 32;
+constexpr int64_t kRowsPerThread = 64;
 
 }  // namespace
 
@@ -116,6 +127,23 @@ NgramTable::NgramTable(const Ngram& cfg, int64_t vocab_size, const WeightStore& 
                  ", expected [", shard_rows_, ", ", head_dim_, "]");
         shards_.push_back(t);
     }
+    // The table's pages mapped now: a step's rows fall on pages at random, each a page fault the first time it is read.
+    Timer timer;
+    size_t bytes = 0;
+    const auto map = [&](const void* data, size_t n) {
+        populate(data, n);
+        bytes += n;
+    };
+    for (const TensorView* t : shards_) {
+        map(t->data, t->nbytes());
+        if (is_quantized(t->dtype)) {
+            const auto group_bytes = static_cast<size_t>(t->numel() / t->quant.group) * sizeof(uint16_t);
+            map(t->quant.scales, group_bytes);
+            if (t->quant.biases != nullptr) map(t->quant.biases, group_bytes);
+        }
+    }
+    log::debug("qwen4: the n-gram table's ", bytes >> 20, " MiB mapped in ", static_cast<int>(timer.elapsed_ms()),
+               " ms");
 }
 
 std::vector<int64_t> NgramHash::ids(std::span<const int32_t> history, std::span<const int32_t> tokens,
@@ -165,13 +193,18 @@ HostTensor NgramTable::rows(std::span<const int32_t> history, std::span<const in
     const int64_t heads = hash_.config().heads(), n = static_cast<int64_t>(tokens.size());
     HostTensor out(DType::F32, {n, hash_.config().embed_dim});
     float* dst = out.data<float>();
-    parallel_ranges(n * heads, [&](int64_t a, int64_t b) {
-        for (int64_t k = a; k < b; ++k) {
-            const int64_t row = id[static_cast<size_t>(k)];
-            quant::read_rows(*shards_[static_cast<size_t>(row / shard_rows_)], row % shard_rows_, 1,
-                             dst + k * head_dim_);
-        }
-    });
+    const int64_t rows = n * heads;
+    const int64_t threads = rows <= kOneThreadRows ? 1 : std::min(kRowThreads, rows / kRowsPerThread);
+    parallel_ranges(
+        rows,
+        [&](int64_t a, int64_t b) {
+            for (int64_t k = a; k < b; ++k) {
+                const int64_t row = id[static_cast<size_t>(k)];
+                quant::read_rows(*shards_[static_cast<size_t>(row / shard_rows_)], row % shard_rows_, 1,
+                                 dst + k * head_dim_);
+            }
+        },
+        threads);
     return out;
 }
 

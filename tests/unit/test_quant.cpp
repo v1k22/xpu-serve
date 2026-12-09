@@ -71,6 +71,47 @@ TEST_SUITE("quant") {
         }
     }
 
+    TEST_CASE("dequantize: each value is its code times its group's scale, plus q4's bias, then its column's scale") {
+        for (const DType format : {DType::Q8, DType::Q4}) {
+            for (const int64_t group : {32, 64, 128}) {
+                for (const bool awq : {false, true}) {
+                    CAPTURE(dtype_name(format));
+                    CAPTURE(group);
+                    CAPTURE(awq);
+                    const int64_t rows = 7, cols = 256;
+                    const std::vector<float> w = random_matrix(rows, cols, 11, 3.0f);
+                    quant::Quantized q = quant::quantize(f32_view(w, rows, cols), format, group);
+                    if (awq) q.input_scales = random_matrix(1, cols, 12, 2.0f);
+                    const TensorView v = q.view();
+                    std::vector<float> got(static_cast<size_t>(4 * cols));
+                    quant::dequantize_rows(v, 2, 4, got.data());
+                    for (int64_t r = 2; r < 6; ++r) {
+                        for (int64_t c = 0; c < cols; ++c) {
+                            const size_t g = static_cast<size_t>(r * (cols / group) + c / group);
+                            const float s = f16_to_f32(q.scales[g]);
+                            const auto at = static_cast<size_t>(r * cols + c);
+                            float want = 0.0f;
+                            if (format == DType::Q8) {
+                                want = s * static_cast<float>(static_cast<int8_t>(q.codes[at]));
+                            } else {
+                                const uint8_t byte = q.codes[at / 2];
+                                const int code = c % 2 == 0 ? (byte & 0x0F) : (byte >> 4);
+                                want = s * static_cast<float>(code) + f16_to_f32(q.biases[g]);
+                            }
+                            if (awq) want *= q.input_scales[static_cast<size_t>(c)];
+                            const float have = got[static_cast<size_t>((r - 2) * cols + c)];
+                            if (std::memcmp(&have, &want, sizeof want) != 0) {
+                                CAPTURE(r);
+                                CAPTURE(c);
+                                CHECK(have == want);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     TEST_CASE("q4 codes: low nibble is the even column; values on the grid come back exactly") {
         std::vector<float> w(64);
         for (int i = 0; i < 64; ++i)

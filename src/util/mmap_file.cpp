@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <utility>
 
@@ -48,6 +49,21 @@ MappedFile& MappedFile::operator=(MappedFile&& other) noexcept {
         size_ = std::exchange(other.size_, 0);
     }
     return *this;
+}
+
+void populate(const void* data, size_t bytes) {
+    if (data == nullptr || bytes == 0) return;
+    const auto page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const uintptr_t first = reinterpret_cast<uintptr_t>(data) / page * page;
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(data) + bytes + page - 1) / page * page;
+#ifndef MADV_POPULATE_READ
+    constexpr int MADV_POPULATE_READ = 22;  // Linux 5.14
+#endif
+    // Errors are not fatal: a kernel without MADV_POPULATE_READ (EINVAL) gets read-ahead alone, and a range past the
+    // mapping (ENOMEM) is mapped as far as it goes.
+    if (::madvise(reinterpret_cast<void*>(first), end - first, MADV_POPULATE_READ) != 0 && errno == EINVAL) {
+        ::madvise(reinterpret_cast<void*>(first), end - first, MADV_WILLNEED);
+    }
 }
 
 void MappedFile::release() noexcept {

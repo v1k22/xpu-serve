@@ -27,4 +27,9 @@ private:
     size_t size_ = 0;
 };
 
+// Maps the pages of [data, data + bytes) into the process now, reading in what the page cache does not hold, where
+// they belong to a file's memory map: rows read later at random places then fault no page in (a host table's). Memory
+// that is not mapped is left alone.
+void populate(const void* data, size_t bytes);
+
 }  // namespace xs

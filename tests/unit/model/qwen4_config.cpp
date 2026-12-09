@@ -2,11 +2,16 @@
 // and the n-gram embedding's hashing against transformers' (models/qwen4_moe/modeling_qwen4_moe.py).
 #include <doctest/doctest.h>
 
+#include <cstring>
 #include <nlohmann/json.hpp>
+#include <random>
+#include <string>
 #include <vector>
 
+#include "backend/backend_test_util.h"
 #include "models/qwen3_5/qwen3_5.h"
 #include "models/qwen3_5/qwen4_ngram.h"
+#include "quant/quant.h"
 #include "util/error.h"
 
 namespace {
@@ -180,4 +185,53 @@ TEST_CASE("qwen4 n-gram hashing: transformers' constants and row ids, across an 
     const std::vector<int64_t> later =
         hash.ids(std::span<const int32_t>(tokens).first(5), std::span<const int32_t>(tokens).subspan(5), 0);
     CHECK(later == std::vector<int64_t>(ids.begin() + 5 * 16, ids.end()));
+}
+
+TEST_CASE(
+    "qwen4 n-gram table: a step's rows are the table's rows at its ids, read on one thread or many, bit for bit") {
+    xs::qwen3_5::Ngram cfg;
+    cfg.layer = 0;
+    cfg.size = 3;
+    cfg.heads_per_ngram = 2;
+    cfg.embed_dim = 128;  // 4 heads of 32
+    cfg.conv_kernel = 4;
+    cfg.vocab_base = 50;
+    cfg.divisible_by = 4;
+    cfg.shards = 2;
+    cfg.eos = 0;
+    const int64_t vocab = 300, head_dim = 32;
+    const xs::qwen3_5::NgramHash hash(cfg, vocab);
+    REQUIRE(hash.rows() % 2 == 0);
+    const int64_t shard_rows = hash.rows() / 2;
+    const std::string prefix = "ple.";
+    xs::test::MemoryWeights weights;
+    xs::test::TensorRng rng(5);
+    for (int s = 0; s < 2; ++s) {
+        const xs::HostTensor f = rng.uniform(xs::DType::F32, {shard_rows, head_dim});
+        weights.add_quantized(prefix + "ngram_embedding.shard_" + std::to_string(s) + ".weight",
+                              xs::quant::quantize(f.view(), xs::DType::Q8, 32));
+    }
+    const xs::qwen3_5::NgramTable table(cfg, vocab, weights, prefix);
+    std::mt19937 pick(3);
+    std::vector<int32_t> tokens(400), history = {7, 0, 12};
+    for (int32_t& t : tokens)
+        t = static_cast<int32_t>(pick() % (vocab - 1)) + 1;
+    // a decode step, a verify, and a prefill whose 1,600 rows go to the pool
+    for (const size_t n : {size_t{1}, size_t{3}, size_t{400}}) {
+        CAPTURE(n);
+        const std::span<const int32_t> step(tokens.data(), n);
+        const xs::HostTensor rows = table.rows(history, step, 0);
+        const std::vector<int64_t> ids = hash.ids(history, step, 0);
+        REQUIRE(rows.shape() == xs::Dims{static_cast<int64_t>(n), cfg.embed_dim});
+        std::vector<float> want(static_cast<size_t>(head_dim));
+        int64_t differ = 0;
+        for (size_t k = 0; k < ids.size(); ++k) {
+            const xs::TensorView& shard =
+                *weights.find(prefix + "ngram_embedding.shard_" + std::to_string(ids[k] / shard_rows) + ".weight");
+            xs::quant::read_rows(shard, ids[k] % shard_rows, 1, want.data());
+            differ += std::memcmp(rows.data<float>() + k * static_cast<size_t>(head_dim), want.data(),
+                                  want.size() * sizeof(float)) != 0;
+        }
+        CHECK(differ == 0);
+    }
 }

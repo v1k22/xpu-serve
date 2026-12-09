@@ -24,3 +24,5 @@ Ideas taken without their code:
   accepted ones first, so a partial accept needs no replay launch (`sycl_gated_delta.cpp` `gated_delta_rows`,
   `sycl_backend.cpp` `SharedFixed::logs`).
 - Their gated RMSNorm in one pass (`gdn_rows.cpp`, step 6): `sycl_norm.cpp` `rms_norm_gated`.
+- Their PLE table reader (`src/arch/qwen38/ple_table.cpp`): a step's rows read on one thread, each widened by a plain
+  loop (`qwen4_ngram.cpp` `NgramTable::rows`, `quant.cpp` `dequantize_rows`).
