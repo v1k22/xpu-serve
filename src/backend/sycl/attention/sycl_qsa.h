@@ -12,6 +12,9 @@
 // matrix engines with q split into two f16 parts and a rigorous error bound; the few groups whose order the bound
 // leaves open are rescored in fp64 in the reference's summation order), and the attention keeps f32 accuracy (q and
 // the probabilities enter the matrix engines as two f16 parts each). Deterministic: no float atomics, fixed orders.
+// A call of up to 8 queries (decode, a speculative verify) selects in a dense layout (every group's interval, then a
+// work-group a row) and, up to kQsaDecodeRows of them, can attend on a decode kernel; more queries take the layouts
+// prefill takes.
 //
 
 #include <cstddef>
@@ -45,13 +48,20 @@ void qsa_select(sycl::queue& q, const float* qi, const sycl::half* kg, const int
                 int64_t G, void* scratch);
 size_t qsa_select_scratch_bytes(int64_t T, int64_t G);
 
+// Up to this many queries a call can attend on the decode kernel (work-groups of several blocks at once over a
+// short run of each query's keys); more take the per-unit kernel that prefill takes (as fast at 3 queries on the Arc
+// Pro B60, faster from 4).
+constexpr int64_t kQsaDecodeRows = 3;
+
 // Attention over the selected tokens. qp [T, 16, 256] f32; out [T, 16, 256] f32; sel and pos as above; the cache
 // holds positions 0 .. N - 1 as [N, 2, 256] rows: KV = sycl::half (k, v; `kv` unused, may be null), or KV = void
 // with `kv` (a host pointer) describing the int8 streams (KvFormat::I8: codes [N, 2, 256] int8 and one f32 scale
-// per (token, head) row; k and v unused). `scale` multiplies q . k (1/16 for head_dim 256).
+// per (token, head) row; k and v unused). `scale` multiplies q . k (1/16 for head_dim 256). Calls of at most
+// `decode_rows` queries (and kQsaDecodeRows) run the decode kernel: a discrete card's choice (AttentionPlan).
 template <typename KV>
 void qsa_attention(sycl::queue& q, const float* qp, const KV* k, const KV* v, const KvQuantized* kv, const int32_t* sel,
-                   const int32_t* pos, float* out, int64_t T, int64_t N, float scale, void* scratch);
+                   const int32_t* pos, float* out, int64_t T, int64_t N, float scale, void* scratch,
+                   int64_t decode_rows = kQsaDecodeRows);
 size_t qsa_attention_scratch_bytes(int64_t T);  // covers every call with at most T queries (0 from T = 128 on)
 
 // Testing knobs (not for production): cap the selection's candidate buffers and its in-local-memory band so that

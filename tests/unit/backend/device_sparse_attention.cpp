@@ -1,9 +1,10 @@
 // Qwen4's sparse attention (SparseAttention) on the GPU against cpu-ref's fp64 op, over Qwen4-35B-A3B's shapes and
-// past its budget (2,048 tokens), so queries drop groups: an f16 and an int8 cache, prefill chunks then decode steps,
-// and two sequences stepped together (run_segments). The indexer's keys are built so that every query's ranking of
-// the groups has gaps far wider than f16 rounding (the GPU scores f16 group keys, cpu-ref f64 ones): the choice is
-// the same on both, and the outputs differ by the cache's rounding alone. With the rows' positions on several axes
-// (sparse_positions_cases.h): positions equal to the rows' indices give the outputs of a run without them, bit for bit.
+// past its budget (2,048 tokens), so queries drop groups: an f16 and an int8 cache, prefill chunks then decode steps
+// and verifies of up to 8 queries, keys that tie, and two sequences stepped together (run_segments). The indexer's
+// keys are built so that every query's ranking of the groups has gaps far wider than f16 rounding (the GPU scores f16
+// group keys, cpu-ref f64 ones), or ties bit for bit on both: the choice is the same on both, and the outputs differ
+// by the cache's rounding alone. With the rows' positions on several axes (sparse_positions_cases.h): positions equal
+// to the rows' indices give the outputs of a run without them, bit for bit.
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -64,20 +65,25 @@ float f16_exact(float x) {
 }
 
 // The inputs of a sequence's tokens [first, first + count): random q, k, v; indexer keys whose groups score 4 a_g
-// against every query (a_g a permutation of evenly spaced values), so rankings have gaps of 3.6 / groups.
+// against every query (a_g a permutation of evenly spaced values), so rankings have gaps of 3.6 / groups. With `ties`,
+// every key is (0, .., 0, a_g, 0, ..) with a_g = +1 for two groups in five and -1 for the rest: every group scores
+// one value or exactly 0, bit for bit on both backends, so the choice is all ties (the positive groups first, the
+// lower first, then groups of key 0 the lower first).
 struct Inputs {
-    explicit Inputs(uint32_t seed, int64_t tokens) : rng(seed) {
+    explicit Inputs(uint32_t seed, int64_t tokens, bool ties = false) : rng(seed), ties(ties) {
         const int64_t groups = tokens / kGroup + 1;
         std::vector<int64_t> perm(static_cast<size_t>(groups));
         std::iota(perm.begin(), perm.end(), 0);
         std::shuffle(perm.begin(), perm.end(), std::mt19937(seed));
         for (int64_t g = 0; g < groups; ++g) {
-            score.push_back(f16_exact(0.05f + 0.9f * static_cast<float>(perm[static_cast<size_t>(g)]) / groups));
+            const auto x = static_cast<uint32_t>(perm[static_cast<size_t>(g)]);
+            score.push_back(ties ? (x % 5 < 2 ? 1.0f : -1.0f)
+                                 : f16_exact(0.05f + 0.9f * static_cast<float>(x) / groups));
         }
         std::mt19937 noise(seed + 1);
         std::uniform_real_distribution<float> d(-0.3f, 0.3f);
         for (int64_t c = 0; c < kHalf; ++c)
-            shared_rot.push_back(f16_exact(d(noise)));  // the same in every row
+            shared_rot.push_back(ties ? 0.0f : f16_exact(d(noise)));  // the same in every row
     }
     TensorMap step(int64_t first, int64_t count, quant::KvFormats kv, TensorMap* reference) {
         TensorMap in;
@@ -95,7 +101,7 @@ struct Inputs {
                 ik.data<float>()[t * kHalf + c] = shared_rot[static_cast<size_t>(c)];
             std::fill_n(iv.data<float>() + t * kHalf, kHalf, 0.0f);
             iv.data<float>()[t * kHalf] = a;
-            iv.data<float>()[t * kHalf + 1] = f16_exact(std::sqrt(1.0f - a * a));
+            iv.data<float>()[t * kHalf + 1] = ties ? 0.0f : f16_exact(std::sqrt(1.0f - a * a));
         }
         in["iq"] = iq;
         in["ik"] = ik;
@@ -114,6 +120,7 @@ struct Inputs {
         return in;
     }
     test::TensorRng rng;
+    bool ties;
     std::vector<float> score, shared_rot;
 };
 
@@ -165,15 +172,16 @@ std::vector<HostTensor> fresh_run(const std::vector<std::tuple<const TensorMap*,
 }
 
 // One sequence through `steps` on the GPU and on cpu-ref (over the values the GPU's cache keeps).
-void one_sequence(quant::KvFormats kv, uint32_t seed, const std::vector<int64_t>& steps = kSteps) {
-    SessionOptions o = dev::options(4096);
+void one_sequence(quant::KvFormats kv, uint32_t seed, const std::vector<int64_t>& steps = kSteps, bool ties = false,
+                  int64_t context = 4096) {
+    SessionOptions o = dev::options(context);
     o.kv = kv;
     const auto gpu = dev::backend().compile(sparse_graph(false), test::MemoryWeights{}, o);
     SessionOptions ro;
     ro.precision = DType::F32;
-    ro.max_context = 4096;
+    ro.max_context = context;
     const auto cpu = make_backend("cpu-ref")->compile(sparse_graph(false), test::MemoryWeights{}, ro);
-    Inputs inputs(seed, 4096);
+    Inputs inputs(seed, context, ties);
     int64_t first = 0;
     for (const int64_t count : steps) {
         TensorMap reference, out, expected;
@@ -197,6 +205,24 @@ TEST_SUITE("device sparse attention" * doctest::skip(!dev::enabled())) {
     TEST_CASE("sparse attention over an int8 cache") {
         if (!dev::is_f16()) return;
         one_sequence({quant::KvFormat::I8, quant::KvFormat::I8}, 42);
+    }
+    TEST_CASE("steps of 1 to 8 queries past the budget (decode, a speculative verify) over f16 and int8 caches") {
+        // A few queries select in the dense layout (every group's interval, a work-group a row), up to 3 attend on the
+        // decode kernel and their partial rows merge in the few-row combine; steps end inside groups.
+        if (!dev::is_f16()) return;
+        const std::vector<int64_t> steps{512, 512, 512, 512, 64, 1, 2, 3, 5, 8, 1, 8, 4, 7, 6};
+        one_sequence({}, 45, steps);
+        one_sequence({quant::KvFormat::I8, quant::KvFormat::I8}, 46, steps);
+    }
+    TEST_CASE("ties: groups of one score are chosen the lower first, then groups of key 0") {
+        // Every key scores one value or exactly 0. Below 1,280 groups fewer than 512 score above 0 and the rest of
+        // the choice is groups of key 0 (lowest first); past it the 512 lowest of the positive groups, a band larger
+        // than the decode resolve holds in local memory (its fallback).
+        if (!dev::is_f16()) return;
+        const std::vector<int64_t> steps{1024, 1024, 1, 3, 8, 1024, 1024, 1024, 1, 3, 8, 2};
+        one_sequence({}, 47, steps, true, 8192);
+        one_sequence({quant::KvFormat::I8, quant::KvFormat::I8}, 48, {1024, 1024, 1024, 1024, 1024, 1024, 1, 3}, true,
+                     8192);
     }
     TEST_CASE("below its budget a few queries attend on the paged decode kernel; the group keys follow past it") {
         // Steps of up to 16 queries that keep every group (2,051 keys at the most) are causal attention over all

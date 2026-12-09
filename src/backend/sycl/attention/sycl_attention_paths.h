@@ -38,6 +38,10 @@ struct AttentionPlan {
     // A quantized cache of more visible keys than this goes to the fused kernel a chunk of them at a time
     // (attention_quantized); 0: always whole.
     int64_t kv_chunk = kKvChunkKeys;
+    // Qwen4's sparse attention: queries a call attends to on its decode kernel (sycl_qsa.h qsa_attention, at most
+    // kQsaDecodeRows); 0 on an integrated GPU (Arc B390), where the per-unit kernel is as fast at one query and faster
+    // at more.
+    int64_t qsa_decode_rows = 3;
 };
 
 // Keys and values in two parts, k / v holding the first `first_len` (an Attention over Concat(k1, k2) with the

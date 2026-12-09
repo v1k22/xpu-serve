@@ -5551,11 +5551,11 @@ private:
         if (kv.dtype == kKvCodes) {
             const sycl_be::KvQuantized codes = kv_streams(kv, 0);
             sycl_be::qsa_attention<void>(q_, qp, nullptr, nullptr, &codes, sel, pos, out, tokens, keys, a.scale,
-                                         scratch);
+                                         scratch, attention_.qsa_decode_rows);
         } else {
             sycl_be::qsa_attention<half>(q_, qp, reinterpret_cast<const half*>(kv.k.get()),
                                          reinterpret_cast<const half*>(kv.v.get()), nullptr, sel, pos, out, tokens,
-                                         keys, a.scale, scratch);
+                                         keys, a.scale, scratch, attention_.qsa_decode_rows);
         }
     }
 
@@ -6362,7 +6362,10 @@ public:
         attention.f16_queries = attention.xmx && options.precision == DType::F16;
         attention.compute_units = devices_[index].get_info<sycl::info::device::max_compute_units>();
         attention.local_bytes = static_cast<int64_t>(devices_[index].get_info<sycl::info::device::local_mem_size>());
-        if (integrated_gpu(devices_[index])) attention.score_cache = kScoreCacheBytes;
+        if (integrated_gpu(devices_[index])) {
+            attention.score_cache = kScoreCacheBytes;
+            attention.qsa_decode_rows = 0;
+        }
         std::shared_ptr<SyclWorkspace> workspace = workspaces_[index].lock();
         if (workspace == nullptr) {
             workspace = std::make_shared<SyclWorkspace>(it->second);

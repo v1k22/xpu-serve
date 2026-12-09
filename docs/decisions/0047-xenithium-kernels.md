@@ -5,7 +5,9 @@ Status: **accepted** for decode and prefill attention at head_dim 256 (2026-12-0
 MLP's gate | up in one launch (2026-12-08), and the Gated DeltaNet layer: its conv with the q / k norms in one launch,
 the chunked scan at prefill and a speculative step's cut replayed at the next step (2026-12-09), and in a second round
 the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs and outputs through pinned host
-memory (2026-12-09); the other families to follow, each with its own measurement
+memory (2026-12-09), and Qwen4's sparse attention at decode and verify: the selection in their layout and select over
+our exact intervals, a decode attention kernel (2026-12-09); the other families to follow, each with its own
+measurement
 
 ## Context
 
@@ -444,6 +446,57 @@ The rest the measurement showed, each above 50 us a step or a chunk, and why it 
 - A sampled step reads its whole logits row (1 MiB of a 248,320-token vocabulary): staged now, its download took 0.43
   ms against 0.95, most of it the link's bandwidth. A shortlist drawn on the device (the comparison's item B11) would
   leave the row there.
+
+### Qwen4's sparse attention at decode and verify (round 2): their layout and select over our intervals (ideas)
+
+Past 2,051 tokens Qwen4's ten full-attention layers run sparse attention (decision 0045): each query's 512 best
+groups of 4 tokens by the indexer, then attention over them. At decode main took 161 us a layer at 16K on the B60
+(1.6 ms of a 10.7 ms token, `XS_SYCL_PROFILE`), 2.5 to 2.9 times their native QSA's. The kernels alone (a bench
+outside the repo over our entry points, L2 flushed by reads before each call): the score 51 us, the resolve 57 (89 at
+64K), the attention 38 and its combine 12. Both selection kernels ran on a few percent of the device: the score cut
+the groups into chunks of at least 256 (16 sub-groups at 16K, 64 at 64K), one work-group a row resolved the chunks'
+candidates. No code was taken; their layout and their select are the ideas (`qsa.cpp`'s score, a thread per 64
+blocks writing every block's score; `topk_wg.hpp`'s `topk_long_wg`, a floor from its items' maxima, the keys above it
+compacted in order into local memory, a histogram select on them), here over our exact selection's intervals. For
+calls of up to 8 queries (decode, a speculative verify); prefill keeps its paths:
+
+- **The score writes every group's interval** (the dense layout, lo and hi each [T][G]): a sub-group per (pair of
+  tokens, 32 groups), 128 sub-groups at 16K, 512 at 64K; the bound as before (q in two f16 parts, |q| . |k| on the
+  matrix engines). The pair's q is prepared once a work-group in local memory (its rows' largest |q|, the A operands)
+  where every sub-group prepared all of it (5 us of the kernel), and a sub-group's 32 group keys are loaded first, on
+  their way meanwhile.
+- **The resolve: one work-group of 512 a row**, each item a run of consecutive groups' intervals in registers. A floor
+  from their histogram: the 256-th largest of the items' second largest lo (256 items reach it with two groups each, so
+  it is at most the row's 512-th largest lo); every group that can be chosen has hi at or above it. Those are counted
+  with a 2,048-bin histogram of their lo beside, staged in local memory in group order, and the histogram's bin holding
+  the 512-th largest lo brackets theta_lo (a bin of more than 16 groups is split again over 11 more bits; at 4K, where
+  every group is a candidate, the first bins are a quarter of an octave). The bracket stands in for the exact theta_lo
+  (main's three radix passes): theta_hi from its top, the band from its bottom, so the bin's few groups join the band (4
+  to 14 members on random keys), which is rescored in fp64 in the reference's order as before, now a sub-group a member
+  (lane l: blocks 2 (l % 4) and 2 (l % 4) + 1 of head l / 4, the 8 block sums then added in order across lanes) where a
+  work-item per (member, head) took 8 to 19 us. Rows whose candidates (past 4,096) or band (past 256) do not fit local
+  memory, mass ties, set a flag and a fallback launch runs the generic path for them from global memory over every
+  group; it returns at once for the others (under 1.5 us). In the decode kernel the generic path was a stack call that
+  cost 12 us whether it ran or not.
+- **Attention on a decode kernel** (`AttnDecodeKernel`, up to 3 queries on a discrete card): our block body, with 4
+  sub-groups a block (64 dims each) and 2 blocks side by side in a work-group, each block's V loaded with its K (not
+  after its softmax), the later blocks of the work-group's run prefetched, the two blocks' states merged in local
+  memory at the end; 32 work-groups a (token, KV head) at one query, 11 at three, so a work-group walks 2 or 3 rounds
+  where the per-unit kernel walked 5 blocks. From 4 queries the per-unit kernel is faster (an MTP verify of 3 ties),
+  and on the Arc B390 at every count (`AttentionPlan::qsa_decode_rows`, 0 on an integrated GPU). Up to 8 queries the
+  partial rows merge in a combine that computes the splits' weights side by side and keeps 8 splits' loads in flight
+  (3 to 4 us where a loop of dependent loads took 7 to 12).
+
+Kept: the selection is exact against fp64 as before (the bench's `select` cases: 1 to 8 rows at 100 to 65,536 tokens,
+ties, mass zeros, duplicated keys, and the fallbacks forced by small caps; the device suite's new cases: steps of 1 to
+8 queries, and keys that tie bit for bit, past 1,280 groups a band beyond local memory) and deterministic (repeats bit
+for bit); the attention at f32 accuracy against fp64 (row-relative error under 3e-6), its sums in a fixed order (the
+decode kernel's split differs from the per-unit kernel's, so its rounding does); prefill unchanged (its select is
+the same or faster: the multi-split resolve shares the band's new rescoring; its attention kernel is main's, a struct
+of its own: compiled beside the decode kernel's template, the shared version cost prefill 7 to 13 %). Not done:
+the combine folded into the attention's last work-group (it needs a counter the work-groups of a unit share, zeroed
+before each call: state the scratch does not keep), the score's q prepared once a call (a launch), and the
+fallback's flag read by the attention (it must run before).
 
 ## Measured
 
@@ -1008,3 +1061,15 @@ removed tens of microseconds; the greedy text over four chat prompts is main's.
   on the B60 (theirs 16.9 against 23.4 us a Qwen4 layer: our three launches and the state's stores through L2), and
   the scan's pre and run in one pass on an integrated GPU (the round trip of its operands is what loses at 48 heads on
   the B390).
+- A Qwen4 sparse-attention call of up to 8 queries selects in the dense layout: its scratch holds every group's
+  interval of each query (8 bytes a group: 1 MiB at 64K tokens and 8 queries), and it launches the score, the resolve
+  and a fallback that returns at once unless a row's ties overflowed local memory. Prefill keeps the split layout and
+  `ResolveKernel`, which now shares the band's rescoring (`resolve_staged`) with the decode resolve.
+- Up to 3 queries attend on `AttnDecodeKernel` on a discrete card (`AttentionPlan::qsa_decode_rows`, 0 on an
+  integrated GPU), more on `AttnKernel`: a change to the block body is made in both. `AttnKernel` stays a struct of its
+  own: as one template with the decode kernel its prefill launches ran 7 to 13 % slower.
+- Next for Qwen4's sparse attention (each when measured): the combine folded into the attention's last work-group (a
+  counter a unit's work-groups share, zeroed before every call: state the session's scratch does not keep), the
+  positions launch folded into the select, a score and resolve in one launch at one query (the last work-group
+  resolves), the score's memory at 64K (20 us cold for 4 MB of group keys: 200 GB/s), and the decode kernel at 3
+  queries (it ties the per-unit kernel there, and theirs).

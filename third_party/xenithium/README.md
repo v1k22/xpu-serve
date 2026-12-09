@@ -29,3 +29,10 @@ Ideas taken without their code:
 - Their pinned host memory for the copies between the host and a card (`include/xenithium/rt/fabric.hpp`
   `Fabric::alloc_host`): a run's inputs and outputs staged through pinned memory the session owns (`sycl_backend.cpp`
   `HostStaging`).
+- Their native QSA decode's selection (`src/kernels/attention/qsa.cpp`: every block scored by many threads, then a
+  work-group a row; `src/kernels/attention/topk_wg.hpp` `topk_long_wg` and `kth_floor`: a floor from the items'
+  maxima, the keys above it compacted in order into local memory, a histogram select on them): the dense layout of a
+  few queries' selection over our exact intervals (`sycl_qsa.cpp` `DenseScoreKernel`, `ResolveDenseKernel`).
+- Their QSA decode attention over short tiles of a row's selection, a work-group each (`qsa.cpp` `attn`): several
+  work-groups a row, each a short run of blocks with its values loaded beside its keys (`sycl_qsa.cpp`
+  `AttnDecodeKernel`).
