@@ -366,7 +366,7 @@ Each card's share of `--ctx` is reserved at load and refused by name when it doe
 ([docs/decisions/0046](docs/decisions/0046-pipeline-split.md)).
 
 ```bash
-xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 13.9 tok/s
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 14.0 tok/s
 ```
 
 ## APIs
@@ -749,7 +749,9 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   the Apache License 2.0; `third_party/xenithium/` holds its `LICENSE`, `NOTICE` and the list of what was adapted and
   changed. On one Arc Pro B60 they took Qwen4-35B-A3B's prefill up 43 to 56 % and its decode 12 to 21 % (MTP
   included), Qwen3.5-4B's prefill 19 to 38 % and decode 9 to 21 %, and Qwen3.8-27B Q8_0's prefill on two cards 10 to
-  21 % (docs/decisions/0047).
+  21 % (docs/decisions/0047). Two ideas of its host side followed, with no code taken: a step's table rows read on
+  one thread (its PLE table reader) and a step's inputs and outputs through pinned host memory: Qwen4-35B-A3B's
+  decode up another 16 to 22 % (27 % with MTP), Qwen3.5-4B's 5 to 6 % (docs/decisions/0047, round 2).
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

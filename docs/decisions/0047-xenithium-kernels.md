@@ -413,8 +413,8 @@ What changed:
   the one expression it was, bit for bit (a unit test checks every value of q8 and q4 at groups of 32, 64 and 128,
   with and without AWQ's column scales).
 - **The table's pages are mapped at load** (`populate`: `madvise(MADV_POPULATE_READ)` over the table's codes and
-  scales). Qwen4's table took 0.4 s when the page cache held it; otherwise load reads it from disk once, in order,
-  where decoding would have read it a page at a time.
+  scales). Qwen4's table (20,752 MiB in the pack) took 0.4 to 0.8 s when the page cache held it; otherwise load reads
+  it from disk once, in order, where decoding would have read it a page at a time.
 - **Pinned staging** (`HostStaging`, the SYCL session's): a run's inputs of up to 64 KiB and outputs of up to 4 MiB
   are copied through pinned host memory the session owns, at its offsets in a step's layout (inputs, then outputs);
   larger ones go from and to their host tensors as before. On the B60 a large transfer gains nothing from pinned
@@ -422,8 +422,8 @@ What changed:
   fill it; 1 MiB down: 0.81 ms pageable, 0.37 pinned plus 0.15). On an integrated GPU pinned memory wins at every size
   (Arc B390: 16 MiB up 1.09 ms pageable, 0.18 pinned plus 0.54; down 0.96 against 0.22 plus 0.54), so there every
   transfer up to 64 MiB is staged. The staging is sized at load with the reservation (the most any step of up to each
-  program's reserved tokens takes) and named in the reservation's log line (pinned host memory, not the device's: a
-  few MiB for a language model); a session that reserves nothing grows it before a larger run, as the arena. A run
+  program's reserved tokens takes) and named in the reservation's log line (pinned host memory, not the device's: 5.0
+  MiB for Qwen4 with its MTP head); a session that reserves nothing grows it before a larger run, as the arena. A run
   writes it only once the run before has waited for its copies, which every run does before it returns (for its
   outputs, or for the queue when it fails): a host buffer reused while an asynchronous copy still read it is how
   weights were once corrupted on another engine. A float input narrower than the device's f32 is widened straight
@@ -890,6 +890,64 @@ prompts, chat_short 5 of 17 tokens where main matched 17). The device suites: 14
 (141 on main and three new cases), 143 of 143 on the B390 (the case that reserves the most memory the driver reports
 free left out, as before: the shared box cannot give it).
 
+### Round 2: the host side of a step (2026-12-09)
+
+Host time inside the engine on one Arc Pro B60 (the Qwen4-35B-A3B q4 pack unless named), `bench` with timers around
+each part of a step and a wait for the device before the downloads, so that a download is its copy alone; medians
+over the steps, us, main aa741c7 / now. A sampled step: temperature 0.8, top-k 40; two sequences: `--sequences 2`
+over the chat prompts; Qwen3.8-27B Q8_0 on two B60s: each card's run (its stage):
+
+| step | n-gram rows | uploads | downloads, the device done | the step |
+|---|---|---|---|---|
+| Qwen4 decode, a token | 1,730 / 4 | 43 / 11 | 909 / 9 | 13,984 / 11,196 |
+| Qwen4 decode, a sampled token | 780 / 8 | 36 / 16 | 951 / 429 | 12,058 / 10,650 |
+| Qwen4 MTP verify, 3 rows | 1,630 / 25 | 47 / 12 | 1,371 / 62 | 17,224 / 14,306 |
+| Qwen4 MTP draft, a chained one | - | 36 / 8 | 1,211 / 25 | 2,069 / 846 |
+| Qwen4 MTP round of 2 drafts | 1,630 / 25 | | | 21,908 / 16,153 |
+| Qwen4 two sequences, a decode step | | 38 / 10 | 871 / 9 | |
+| Qwen4 prefill chunk, 1,024 tokens | 2,717 / 1,000 | 2,486 / 1,331 | 990 / 15 | 268,833 / 267,012 |
+| Qwen4 prefill chunk, 2,048 tokens | 2,949 / 3,223 | 2,153 / 2,793 | 489 / 26 | 509,716 / 509,234 |
+| Qwen4 MTP prefill chunk, 1,024 tokens: its hidden rows | | 5,271 / 3,887 | 19,588 / 18,462 | |
+| Qwen3.5-4B q4 decode, a token | - | 10 / 6 | 492 / 8 | 9,798 / 9,233 |
+| Qwen3.8-27B Q8_0 decode, a token: card 0, card 1 | - | 154, 154 / 150, 149 | 494, 438 / 20, 9 | 71,988 / 71,404 |
+
+The prefill chunks' rows are medians of three chunks (2,048 tokens: 2.0 to 12.6 ms at main, 1.1 to 12.0 now, the
+first run's the slowest); a chunk's rows are a fraction of a percent of it either way. Submitting a Qwen4 decode
+step's launches took 4.9 ms at main and 2.7 now, overlapped with the device.
+
+End to end on one B60 (Qwen3.8-27B: both), `bench` through the script of round 1 (`e2e.sh`, kept outside the repo):
+main aa741c7 against this branch, run in one session as main, this, main, this; each cell the mean of the two runs,
+each run the median of its warm runs 1 and 2 (of 3). prefill tok/s / decode tok/s:
+
+| case | main | now | prefill | decode |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 (ctx 4096, 128 generated) | 3,226 / 82.1 | 3,258 / 99.2 | +1 % | +21 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 3,726 / 77.2 | 3,758 / 89.5 | +1 % | +16 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 3,378 / 74.5 | 3,406 / 86.3 | +1 % | +16 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 1,038 / 82.0 | 1,090 / 99.8 | +5 % | +22 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 920 / 109.7 | 986 / 139.6 | +7 % | +27 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 2,556 / 96.8 | 2,582 / 118.0 | +1 % | +22 % |
+| Qwen3.5-4B q4, prompt 512 | 5,015 / 103.5 | 5,047 / 109.7 | +1 % | +6 % |
+| Qwen3.5-4B q4, prompt 2,048 | 5,636 / 102.0 | 5,662 / 108.4 | +0 % | +6 % |
+| Qwen3.5-4B q4, prompt 16,384 | 4,974 / 92.1 | 4,994 / 96.8 | +0 % | +5 % |
+| Qwen3.5-4B q4, six chat prompts, plain | 1,688 / 104.4 | 1,733 / 110.2 | +3 % | +6 % |
+| Qwen3.5-4B q4, six chat prompts, prompt lookup | 1,694 / 106.6 | 1,730 / 112.3 | +2 % | +5 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 512 | 836 / 13.9 | 834 / 14.0 | -0 % | +1 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 2,048 | 1,000 / 13.9 | 1,006 / 14.0 | +1 % | +1 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 16,384 | 931 / 13.4 | 930 / 13.6 | -0 % | +1 % |
+
+Qwen4's decode token went from 12.2 to 10.1 ms at a 512-token prompt and its MTP round from 21.9 to 16.2 ms, the host
+time removed; two sequences at once (`--sequences 2`, chat prompts; one run each of the timed builds) 102 to 133 tok/s
+in all, with MTP 129 to 174.
+Gates: the device suites 145 / 145 at f16 and at f32 on the B60 (main's 144 and the staging case), 144 / 144 at f16
+and at f32 on the Arc B390 (the case that reserves the most memory the driver reports free left out, as before); greedy
+text as main's over six chat prompts of 128 tokens for Qwen4 q4 plain and with MTP k = 2 and for Qwen3.5-4B q4, over
+three of 64 for Qwen3.8-27B Q8_0 on two cards; sampled text (temperature 0.8, top-k 40, a seed) as main's for Qwen4
+plain and with MTP and for Qwen3.5-4B; KL of the Qwen4 q4 pack from fp32 0.10008, as main. On the Arc B390
+(Qwen3.5-4B's checkpoint at f16, main, this, main, this) decode stayed at 12.6 to 12.7 tok/s and prefill within the
+runs' spread (2,642 to 2,713 tok/s at a 512-token prompt): a token there is 79 ms of the device's and the host time
+removed tens of microseconds; the greedy text over four chat prompts is main's.
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -932,6 +990,11 @@ free left out, as before: the shared box cannot give it).
   residual, the down and inject at 3 to 8 rows on a kernel without `xmx_prep`, and the many-row kernels' dequantizing
   (their int8 widening is cheaper); for the attention kernels, the gate in the merge or the finish, their int8 q.k on
   the codes, head dims 128 and 512, windows.
+- A run's inputs and outputs go through its session's pinned staging (`HostStaging`), which a run reuses only after the
+  run before waited for its copies: code that adds a copy between the host and the device inside a run takes its
+  bytes from that layout or keeps its own host memory alive until the run's wait.
+- Loading Qwen4 maps its n-gram table's pages (0.4 to 0.8 s when the page cache holds the table; otherwise it reads the
+  21.8 GB once, in order).
 - A Gated DeltaNet layer's conv, slices, gates and norm run as `gdn_conv_prep`, the recurrence and `rms_norm_gated`
   on the SYCL session (`plan_gdn`, `plan_norm_gate`: the profile names them CausalConv, GatedDelta and Mul), so a
   change to how qwen3_5_decoder.cpp builds the layer can silently leave the fused path (the device tests `a Gated

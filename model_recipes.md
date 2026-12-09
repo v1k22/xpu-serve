@@ -627,7 +627,8 @@ leaves it off); its MTP head is the drafter, inside the checkpoint and its packs
 
 Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decisions/0047, main 39f88fe, its q4 GPTQ
 pack, `bench`): prefill 5,003 / 5,644 / 4,976 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before 4,221 / 4,524 /
-3,610), decode 103 / 103 / 93 tok/s after them (before 94 / 95 / 77).
+3,610), decode 103 / 103 / 93 tok/s after them (before 94 / 95 / 77); since a step's outputs go through pinned host
+memory (round 2) 110 / 108 / 97 tok/s, 110 over chat prompts (104).
 
 Reference:
 
@@ -938,6 +939,9 @@ Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decision
 `bench`): prefill 3,211 / 3,704 / 3,386 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before 2,238 / 2,377 /
 2,307), decode 74 to 80 tok/s (65 to 69), 111 tok/s with `--spec mtp --spec-k 2` over chat prompts (92) and 95 over
 16K prompts (85). The tables below were measured before those kernels (2026-12-06) unless they say otherwise.
+Since the host side of a step (decision 0047, round 2: the n-gram rows on one thread, pinned staging): decode 99 /
+90 / 86 tok/s after those prompts (82 / 77 / 75 the same day before it), 100 over chat prompts (82), 140 with MTP
+k = 2 over chat prompts (110) and 118 over 16K prompts (97); prefill within 1 % (chat prompts 5 to 7 % faster).
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
@@ -1639,7 +1643,8 @@ an image encoded in 111 ms; `--no-vision` leaves the tower off.
 
 The Q8_0 file (30 GB) on two Arc Pro B60s (`--devices GPU.0,GPU.1`, the pipeline split) since the kernels adopted from
 Xenithium (docs/decisions/0047): prefill 833 / 1,000 / 932 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before
-758 / 886 / 769), decode 13.9 / 13.8 / 13.4 tok/s (13.6 / 13.5 / 12.6).
+758 / 886 / 769), decode 13.9 / 13.8 / 13.4 tok/s (13.6 / 13.5 / 12.6); 14.0 / 14.0 / 13.6 tok/s since the hand-over
+between the cards goes through pinned host memory (round 2).
 
 Closest to the reference on one card:
 
