@@ -533,6 +533,21 @@ memory, f32 throughout where they round to bf16, our layout, slots and logs, f16
 segments or streaming state stores). Numerics: the bits of the three launches but for the order of f32 sums (the
 conv's norms, k . S and o by quarters, the gated norm's sum, a and b's dot products).
 
+### A residual's add and its RMSNorm in one pass (round 2): their rmsnorm, an idea
+
+A dense decoder (the Qwen3.5 family, Qwen3.8) adds each branch's output into its residual stream and norms the sum:
+two launches at decode, an Add and an RmsNorm, where their `rms_norm` is one (the comparison's item B10: ours 2.44 to
+2.65 times theirs at decode); and at prefill our norm alone streamed at 59 % of the B60's bandwidth against their 88 %
+(f32 against their bf16, the same bytes counted). `plan_add_norm` finds RmsNorm(Add(a, b), w) over a row of `width`
+(f32, a row of weights) and runs `add_rms_norm` at the Add: the sum written where the Add's memory is (the next Add
+reads it), the norm into the norm's memory (live from the Add, `norm_at_`), the norm not launched; at every step's
+rows. The bandwidth was the layout: a lane's 8 values contiguous made each of a sub-group's loads and stores 16 runs of
+32 bytes, which the B60 streamed at two thirds of the rate (as the gated residual's write found, above). Rows of a
+multiple of 128 (every hidden size here) now have a lane's 8 values as two runs of 4 interleaved across the sub-group
+(`run_at`), so each load and store of a sub-group is 256 contiguous bytes; `rms_norm` and `rms_norm_gated` take the
+same layout. No code of theirs: their work-group a row with a thread's columns from load to store is our layout's
+structure already. Numerics: the sum's bits are the Add's; the norms' bits but for the order of the sum of squares.
+
 ## Measured
 
 ### End to end, the six adoptions together (2026-12-09)

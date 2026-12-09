@@ -2293,6 +2293,7 @@ private:
             reads_[i].push_back(nodes[kc].inputs[1]);
             reads_[i].push_back(nodes[vc].inputs[1]);
         }
+        plan_add_norm();
         plan_packed(readers);
         for (GdnPlan& g : gdns_) {  // a and b in a packed launch stay there (plan_gdn_core)
             if (g.ab_x.node >= 0 && (pk_of_[static_cast<size_t>(g.a.node)] >= 0 || pk_of_[static_cast<size_t>(g.b.node)] >= 0))
@@ -2865,6 +2866,36 @@ private:
     // The threads the device runs at once at 128 registers: 8 an XVE (a compute unit).
     int64_t core_threads() const { return attention_.compute_units * 8; }
 
+    // RmsNorm(Add(a, b), w) over the last axis of [T, width], a and b of that shape, w a row of f32 leaves (the Add
+    // usually read by the next Add too: the residual stream): the Add's launch writes the sum and the norm
+    // (add_rms_norm), the norm's memory live from the Add (norm_at_), the norm not launched. The dense decoders'
+    // residual (Qwen3.5, Qwen3.8 and alike: a norm after each branch's add), at every step's rows.
+    void plan_add_norm() {
+        const auto& nodes = graph_.nodes();
+        add_norm_.assign(nodes.size(), -1);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& n = nodes[i];
+            if (n.kind != OpKind::RmsNorm || fused_[i] != Fused::No || norm_at_[i] >= 0 || n.inputs.size() != 2 ||
+                n.inputs[0].index != 0 || std::get<graph::NormAttrs>(n.attrs).axis >= 0)
+                continue;
+            const auto ad = static_cast<size_t>(n.inputs[0].node);
+            const Node& add = nodes[ad];
+            const Dims& out = n.outputs[0].shape;
+            if (add.kind != OpKind::Add || fused_[ad] != Fused::No || add_norm_[ad] >= 0 || norm_bias_[ad] >= 0 ||
+                mm_add_[ad] >= 0 || moe_[ad] >= 0 || out.size() != 2 || out[0] != kT ||
+                add.outputs[0].shape != out || graph_.type(add.inputs[0]).shape != out ||
+                graph_.type(add.inputs[1]).shape != out || dt(add.inputs[0]) != DType::F32 ||
+                dt(add.inputs[1]) != DType::F32 || dt(n.inputs[1]) != DType::F32 ||
+                graph_.type(n.inputs[1]).shape != Dims{out[1]})
+                continue;
+            const OpKind wk = graph_.node(n.inputs[1]).kind;
+            if (wk != OpKind::Constant && wk != OpKind::Weight) continue;
+            add_norm_[ad] = static_cast<int32_t>(i);
+            norm_at_[i] = static_cast<int32_t>(ad);
+            reads_[i].clear();  // its weight is a leaf the Add's launch reads in place
+        }
+    }
+
     struct MoePlan {  // a MoE block run as sycl_be::moe_block (plan_moe)
         Value x, logits, gate_up, down;
         Value shared_gate, shared_up, shared_down, shared_logit;  // invalid: no shared expert
@@ -3371,7 +3402,7 @@ private:
         rules.max_ops = sycl_be::kEwSteps;
         rules.free = [&](size_t i) {
             return fused_[i] == Fused::No && act_mul_[i] < 0 && norm_bias_[i] < 0 && mm_add_[i] < 0 &&
-                   attn_split_[i] < 0 && pk_of_[i] < 0 && moe_[i] < 0;
+                   attn_split_[i] < 0 && pk_of_[i] < 0 && moe_[i] < 0 && add_norm_[i] < 0;
         };
         rules.readable = [&](Value v) { return dt(v) == DType::F32; };
         ew_group_.assign(nodes.size(), -1);
@@ -4701,6 +4732,33 @@ private:
             case OpKind::Add:
             case OpKind::Mul:
             case OpKind::Div: {
+                if (add_norm_[i] >= 0) {  // the sum and its RmsNorm in one pass (plan_add_norm)
+                    const auto nm = static_cast<size_t>(add_norm_[i]);
+                    const Node& norm = graph_.nodes()[nm];
+                    const int64_t width = out_shape.back();
+                    const float* a = in_f32(0);
+                    const float* b = in_f32(1);
+                    const auto* w = reinterpret_cast<const float*>(ptr(p, norm.inputs[1]));
+                    char* y = ptr(p, Value{static_cast<int32_t>(nm), 0});
+                    XS_CHECK(dt(Value{static_cast<int32_t>(i), 0}) == DType::F32, where(i), ": a residual's sum in f16");
+                    const float eps = std::get<graph::NormAttrs>(norm.attrs).eps;
+                    if (sycl_be::add_rms_norm_fits(a, b, w, out, y, width)) {
+                        if (dtype_[nm][0] == DType::F16) {
+                            sycl_be::add_rms_norm(q_, a, b, w, out, reinterpret_cast<half*>(y), out_n / width, width, eps);
+                        } else {
+                            sycl_be::add_rms_norm(q_, a, b, w, out, reinterpret_cast<float*>(y), out_n / width, width,
+                                                  eps);
+                        }
+                        return;
+                    }
+                    sycl_be::binary_same(q_, sycl_be::BinaryOp::Add, a, b, out, out_n);
+                    if (dtype_[nm][0] == DType::F16) {
+                        sycl_be::rms_norm(q_, out, w, nullptr, reinterpret_cast<half*>(y), out_n / width, width, eps);
+                    } else {
+                        sycl_be::rms_norm(q_, out, w, nullptr, reinterpret_cast<float*>(y), out_n / width, width, eps);
+                    }
+                    return;
+                }
                 if (mm_add_[i] >= 0) {  // out = a + x @ w^T: a GEMM adding into out, which holds a in place or a copy
                     const Value a = reads_[i][0];
                     const Value x = reads_[i][1];
@@ -5905,6 +5963,9 @@ private:
             key = str_cat("GatedRead+Up ", ws[0], "x", ws[1], " ", dtype_name(dt(up)), " T=", p.shapes[i][0][0]);
         } else if (n.kind == OpKind::GatedStreamWrite && write_norm_[i] >= 0) {  // and the norm (plan_gated_residual)
             key = str_cat("GatedWrite+RmsNorm T=", p.shapes[i][0][0]);
+        } else if (add_norm_[i] >= 0) {  // an Add and the RmsNorm of its sum (plan_add_norm)
+            const Dims& o = p.shapes[i][0];
+            key = str_cat("Add+RmsNorm [", o[0], ",", o[1], "]");
         } else if (core_[i] >= 0 && p.skip[static_cast<size_t>(gdns_[static_cast<size_t>(core_[i])].delta)] != 0) {
             const Dims& o = p.shapes[i][0];  // a GDN layer in one launch (plan_gdn_core)
             key = str_cat("GdnCore [", o[0], ",", o[1], ",", o[2], "]");
@@ -6110,6 +6171,7 @@ private:
     std::vector<int32_t> gdn_;        // a GatedDelta run as gated_delta_rows over that conv's rows: its GdnPlan, or -1
     std::vector<int32_t> norm_gate_;  // a Mul run as rms_norm_gated: the RmsNorm folded in, or -1
     std::vector<int32_t> core_;  // that Mul: its GDN layer's GdnPlan where a short step runs it in one launch, or -1
+    std::vector<int32_t> add_norm_;  // an Add whose launch writes the RmsNorm of its sum too: that norm, or -1
     std::vector<std::pair<int64_t, int64_t>> norm_swap_;  // and the head swap its x is read through, or {0, 0}
     std::vector<uint8_t> fixed_fused_;  // by fixed_slot_ index: the slot of a fused launch (SharedFixed::logs)
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)

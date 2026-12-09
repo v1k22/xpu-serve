@@ -21,6 +21,14 @@ template <typename Y>
 void rms_norm(sycl::queue& q, const float* x, const float* w, const float* bias, Y* y, int64_t rows, int64_t width,
               float eps, int64_t w_rows = 1);
 
+// A residual's add and the RMSNorm of its sum in one pass: sum = a + b, y = sum / rms(sum) * w, rows of `width` (a
+// multiple of 128 up to 8,192), every pointer 16-byte aligned (add_rms_norm_fits). The sum's bits are the Add's; y the
+// norm's but for the order of its sum of squares. A work-group a row, each lane 8 columns from load to store.
+bool add_rms_norm_fits(const void* a, const void* b, const void* w, const void* sum, const void* y, int64_t width);
+template <typename Y>
+void add_rms_norm(sycl::queue& q, const float* a, const float* b, const float* w, float* sum, Y* y, int64_t rows,
+                  int64_t width, float eps);
+
 // Rows of `width`: x / rms(x) * w * act(z), act Sigmoid or Silu (RmsNorm and act_mul in one pass: a gated RMSNorm,
 // the output norm of Qwen3.5's and Qwen4's linear attention); w one row. With swap_a: x's rows are each token's
 // swap_a x swap_b heads read swapped (graph.h Transpose of [T, a, b, width] to [T, b, a, width]): row h of a token

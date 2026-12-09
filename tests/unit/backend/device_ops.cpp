@@ -767,6 +767,38 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("a residual's add and the rms_norm of its sum (one launch on SYCL) at decode and prefill rows") {
+        // x + y read by the norm and by the next add, as a dense decoder's residual stream; widths whose rows the
+        // fused pass takes at 8, 16 and 20 columns an item, and one it does not (the add and the norm as before)
+        for (const int64_t width : {2560, 4096, 5120, 1004}) {
+            CAPTURE(width);
+            test::TensorRng rng(static_cast<uint32_t>(width));
+            test::MemoryWeights w;
+            w.add("norm", rng.uniform(DType::F32, {width}, 1.0f));
+            Graph g;
+            const Value x = g.input("x", DType::F32, {kT, width});
+            const Value sum = g.add(x, g.input("y", DType::F32, {kT, width}));
+            g.output("norm", g.rms_norm(sum, g.weight(w, "norm"), 1e-6f));
+            g.output("next", g.add(sum, g.input("z", DType::F32, {kT, width})));
+            for (const int64_t rows : {1, 3, 8, 70, 512}) {
+                CAPTURE(rows);
+                const HostTensor xh = rng.uniform(DType::F32, {rows, width}, 2.0f);
+                const HostTensor yh = rng.uniform(DType::F32, {rows, width}, 2.0f);
+                const HostTensor zh = rng.uniform(DType::F32, {rows, width}, 2.0f);
+                const TensorMap out = dev::run(g, w, {{"x", xh}, {"y", yh}, {"z", zh}});
+                const auto plus = [](Tensor64 a, const Tensor64& b) {
+                    for (int64_t i = 0; i < a.numel(); ++i) a[i] += b[i];
+                    return a;
+                };
+                const Tensor64 s64 = plus(to_f64(xh), to_f64(yh));
+                const Tensor64 weight = to_f64(w.tensor("norm"));
+                CHECK(dev::close("add_rms_norm", out.at("norm"), test::ref::rms_norm(s64, &weight, 1e-6),
+                                 dev::tolerance({1e-5, 1e-5}, {4e-3, 4e-3})));
+                CHECK(dev::close("add_rms_norm sum", out.at("next"), plus(s64, to_f64(zh)), kElementwise));
+            }
+        }
+    }
+
     TEST_CASE("rms_norm over a map's channels (axis 1 of [N, C, H, W])") {
         test::TensorRng rng(42);
         test::MemoryWeights w;

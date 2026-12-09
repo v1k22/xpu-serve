@@ -25,6 +25,8 @@ Ideas taken without their code:
   accepted ones first, so a partial accept needs no replay launch (`sycl_gated_delta.cpp` `gated_delta_rows`,
   `sycl_backend.cpp` `SharedFixed::logs`).
 - Their gated RMSNorm in one pass (`gdn_rows.cpp`, step 6): `sycl_norm.cpp` `rms_norm_gated`.
+- Their residual add and RMSNorm in one launch (`src/kernels/residual/rmsnorm.cpp` `rms_norm`): `sycl_norm.cpp`
+  `add_rms_norm`, which the session runs for RmsNorm(Add(a, b)) (`sycl_backend.cpp` `plan_add_norm`).
 - Their PLE table reader (`src/arch/qwen38/ple_table.cpp`): a step's rows read on one thread, each widened by a plain
   loop (`qwen4_ngram.cpp` `NgramTable::rows`, `quant.cpp` `dequantize_rows`).
 - Their pinned host memory for the copies between the host and a card (`include/xenithium/rt/fabric.hpp`
