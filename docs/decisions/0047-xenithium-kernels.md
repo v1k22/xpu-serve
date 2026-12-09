@@ -516,6 +516,8 @@ row's writes wait for no second barrier), o's parts likewise; then each row's ga
 at a time. Where a work-group of quarters per value head does not fit the device's threads at once (Qwen3.8-27B's 48
 heads: 1,536 threads where the B60 runs 1,280 at 128 registers) a sub-group holds a half of the key rows (64 a lane):
 48 heads in one wave, the rows twice as long each, so there the core takes steps of up to 4 rows (`gdn_core_rows`).
+On an integrated GPU it takes steps of up to 2 rows (Arc B390: 1.02 to 1.05 times the three launches' speed at 1 and
+2 rows, 0.95 to 0.98 from 3; `kGdnCoreRowsIgpu`); `--backend-opt gdn_core=N` sets the bound.
 
 How it runs (`plan_gdn_core`, after `plan_gdn` and `plan_norm_gate`): the GDN layer whose recurrence's output only
 its gated norm reads runs at the norm's Mul at a step of one sequence of up to 8 rows (4) after up to 16 pending
@@ -526,7 +528,7 @@ its head's two dot products, and their launches go as well. A step of several se
 of its own (`Step::segmented`) and keeps the three launches; so do longer steps. The logs are the ones the three
 launches read and write (the conv's input rows, its output rows with q and k normed, the raw a and b), so a step on
 either path follows a held step of the other; the replay at the next step is unchanged. `--backend-opt gdn_core=off`
-keeps the three launches.
+keeps the three launches everywhere.
 
 Changes from theirs: see the file's header and third_party/xenithium/README.md (SIMT, the parts of k . S in local
 memory, f32 throughout where they round to bf16, our layout, slots and logs, f16 projection weights; no trees,
@@ -547,6 +549,14 @@ multiple of 128 (every hidden size here) now have a lane's 8 values as two runs 
 (`run_at`), so each load and store of a sub-group is 256 contiguous bytes; `rms_norm` and `rms_norm_gated` take the
 same layout. No code of theirs: their work-group a row with a thread's columns from load to store is our layout's
 structure already. Numerics: the sum's bits are the Add's; the norms' bits but for the order of the sum of squares.
+
+### The Arc B390's tiled GEMM for long K (round 2): from the comparison (item C3)
+
+On an integrated GPU a quantized matmul past quant_gemm's rows runs `quant_gemm_tiled` up to 512 rows and dequantize +
+oneMKL past them. The comparison measured the tiled kernel still ahead at 1,024 rows where K is long (Arc B390:
+17408 x 5120 6.1 against 6.8 ms, 2048 x 4096 0.90 against 1.07; at K = 2,048 the GEMM wins), and a prefill chunk is
+1,024 tokens by default: `QuantMatmulPlan::tiled_rows_long_k` takes it up to 1,024 rows for K of 4,096 or more
+(`kTiledLongKRows`; `--backend-opt tiled_rows=N` sets both bounds). A discrete card is unchanged.
 
 ## Measured
 

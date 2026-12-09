@@ -291,8 +291,8 @@ void rms_norm_strided(sycl::queue& q, const float* x, const float* w, Y* y, int6
     template void rms_norm_strided<Y>(sycl::queue&, const float*, const float*, Y*, int64_t, int64_t, int64_t, float); \
     template void rms_norm_gated<Y>(sycl::queue&, const float*, const float*, const float*, UnaryOp, Y*, int64_t,      \
                                     int64_t, float, int64_t, int64_t);                                                 \
-    template void add_rms_norm<Y>(sycl::queue&, const float*, const float*, const float*, float*, Y*, int64_t, int64_t, \
-                                  float);                                                                              \
+    template void add_rms_norm<Y>(sycl::queue&, const float*, const float*, const float*, float*, Y*, int64_t,         \
+                                  int64_t, float);                                                                     \
     template void layer_norm<Y>(sycl::queue&, const float*, const float*, const float*, const float*, Y*, int64_t,     \
                                 int64_t, float);
 XS_INSTANTIATE_OUT(float)

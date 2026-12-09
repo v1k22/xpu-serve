@@ -145,7 +145,8 @@ QuantPath quant_path(int64_t m, int64_t n, int64_t k, const QuantWeight& w, cons
     if (m <= kGemvMaxRows) return QuantPath::Gemv;
     if (plan.f32) return QuantPath::Dequant;
     if (m <= plan.few_rows && quant_gemm_fits(m, n, k, w)) return QuantPath::FewRows;
-    if (m <= plan.tiled_rows && quant_gemm_tiled_fits(m, n, k, w)) return QuantPath::Tiled;
+    const int64_t tiled = k >= kTiledLongK ? std::max(plan.tiled_rows, plan.tiled_rows_long_k) : plan.tiled_rows;
+    if (m <= tiled && quant_gemm_tiled_fits(m, n, k, w)) return QuantPath::Tiled;
     return QuantPath::Dequant;
 }
 

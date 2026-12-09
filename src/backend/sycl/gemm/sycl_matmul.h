@@ -33,6 +33,7 @@ void matmul_half_y(sycl::queue& q, Scratch& scratch, const X* x, const half* w, 
 // format takes the GEMV, from xmx_block_rows rows its matrix-engine version (gemv_block_xmx), up to few_rows rows that
 // kernel over tiles of 8 rows (gemm_block_xmx), or the dequantized weight.
 enum class QuantPath : uint8_t { Gemv, GemvXmx, FewRows, Tiled, Dequant };
+constexpr int64_t kTiledLongK = 4096;  // QuantMatmulPlan::tiled_rows_long_k
 struct QuantMatmulPlan {  // what the device favours, set once per session
     bool f32 = false;           // f32 precision: the GEMV, else dequantize to f32 and oneMKL
     int64_t xmx_gemv_rows = 0;  // gemv_quant_xmx on q4 from this many rows up to xmx_max_rows (0: never)
@@ -41,6 +42,7 @@ struct QuantMatmulPlan {  // what the device favours, set once per session
     int64_t xmx_block_rows = 0;  // gemv_block_xmx likewise, for the GGUF block formats
     int64_t few_rows = 0;       // quant_gemm, gemm_block_xmx up to this many rows, at most kQuantGemmMaxRows (0: no)
     int64_t tiled_rows = 0;     // quant_gemm_tiled up to this many rows (0: never)
+    int64_t tiled_rows_long_k = 0;  // and up to this many for K of kTiledLongK or more (0: tiled_rows)
     int64_t compute_units = 0;  // the matrix-engine kernels' split of K
     int64_t xmx_wide_from = 0;  // gemv_quant_xmx up to 8 rows: 256 registers from this many weight elements (0: all)
     XmxDevice xmx() const { return XmxDevice{compute_units, xmx_wide_from}; }

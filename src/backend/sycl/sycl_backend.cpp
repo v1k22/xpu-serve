@@ -303,8 +303,11 @@ bool integrated_gpu(const sycl::device& d) {
 // Past them, on an integrated GPU (system memory) quant_gemm_tiled up to kTiledMaxRows (Arc B390, a 17408 x 5120 q4
 // weight at 512 rows: 3.1 ms against 4.0 for dequantize + GEMM), then oneMKL's GEMM, which amortizes the f16 copy of
 // the weight (1,024 rows: 6.3 against 5.2 ms); on a discrete card's faster memory dequantize + GEMM is as fast or
-// faster from 128 rows (Arc Pro B60: 1.5 ms both at 512 rows, 1.1 against 1.5 at 128).
+// faster from 128 rows (Arc Pro B60: 1.5 ms both at 512 rows, 1.1 against 1.5 at 128). For K of 4,096 or more
+// quant_gemm_tiled still wins at 1,024 rows on the integrated GPU (Arc B390: 17408 x 5120 at 1,024 rows 6.1 against
+// 6.8 ms, 2048 x 4096 0.90 against 1.07; at K = 2,048 the GEMM wins): kTiledLongKRows.
 constexpr int64_t kTiledMaxRows = 512;
+constexpr int64_t kTiledLongKRows = 1024;
 // GEMM-path attention on an integrated GPU: a chunk of queries whose scores and probabilities fit here stays in the
 // GPU's cache between its three launches instead of streaming through system memory (Arc B390, pi05's prefix of 928
 // tokens, 18 layers: 225.4 ms a call in one chunk, 226.2 with 2 MiB chunks, 221.3 with 4, 221.6 with 6). On a discrete
@@ -333,6 +336,8 @@ constexpr int64_t kGdnScanRows = 128;
 // Qwen3.5-4B's 32 heads 1.23 times as fast as the lanes kernel, Qwen3.8-27B's 48 heads 0.94 times); a discrete card
 // for any (Arc Pro B60: 1.97 and 1.45 times).
 constexpr int64_t kGdnScanHeadsIgpu = 32;
+// The rows a step of a GDN layer runs in one launch on an integrated GPU (gdn_core_rows_option).
+constexpr int64_t kGdnCoreRowsIgpu = 2;
 
 // How quantized matmuls run (the GEMV option: auto, vector = the GEMV only, xmx = its matrix-engine version from one
 // row, where it fits; xmx_rows: the most rows that version takes, xmx_wide: the weight elements from which it runs at
@@ -365,6 +370,7 @@ sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::Attent
     if (attention.xmx) {
         p.few_rows = few_rows >= 0 ? few_rows : sycl_be::kQuantGemmMaxRows;
         p.tiled_rows = tiled_rows >= 0 ? tiled_rows : integrated_gpu(d) ? kTiledMaxRows : 0;
+        p.tiled_rows_long_k = tiled_rows >= 0 ? tiled_rows : integrated_gpu(d) ? kTiledLongKRows : 0;
     }
     return p;
 }
@@ -663,6 +669,15 @@ private:
     size_t host_bytes_ = 0;
 };
 
+// Backend option gdn_core: auto (the device's bound: on an integrated GPU 2 rows, where the core gained 2 to 5 % at
+// 1 and 2 rows and lost from 3 on the Arc B390; else sycl_be::gdn_core_rows), off, or the most rows a step it takes.
+int64_t gdn_core_rows_option(const SessionOptions& options, bool integrated) {
+    const auto it = options.extra.find("gdn_core");
+    if (it == options.extra.end() || it->second == "auto") return integrated ? kGdnCoreRowsIgpu : -1;
+    if (it->second == "off") return 0;
+    return std::stoll(it->second);
+}
+
 // One program (graph) of a session: its plans, fusions and launches over the shared state.
 class SyclProgram final : private sycl_be::Scratch {
 public:
@@ -686,7 +701,7 @@ public:
                                   integrated_gpu(shared.q.get_device())
                               ? kGdnScanHeadsIgpu
                               : INT64_MAX),
-          gdn_core_(options.extra.count("gdn_core") == 0 || options.extra.at("gdn_core") != "off"),
+          gdn_core_rows_(gdn_core_rows_option(options, integrated_gpu(shared.q.get_device()))),
           profiling_(env_flag("XS_SYCL_PROFILE")),
           timeline_(timeline_path()),
           sync_(env_flag("XS_SYCL_SYNC")),
@@ -2296,8 +2311,8 @@ private:
         plan_add_norm();
         plan_packed(readers);
         for (GdnPlan& g : gdns_) {  // a and b in a packed launch stay there (plan_gdn_core)
-            if (g.ab_x.node >= 0 && (pk_of_[static_cast<size_t>(g.a.node)] >= 0 || pk_of_[static_cast<size_t>(g.b.node)] >= 0))
-                g.ab_x = Value{-1, 0};
+            const auto packed = [&](const Value& v) { return pk_of_[static_cast<size_t>(v.node)] >= 0; };
+            if (g.ab_x.node >= 0 && (packed(g.a) || packed(g.b))) g.ab_x = Value{-1, 0};
         }
         plan_elementwise(readers);
         // MatMuls with quantized weights of one format that read the same x (an MLP's gate and up, attention's q, k
@@ -2808,14 +2823,14 @@ private:
         }
     }
 
-    // A Gated DeltaNet layer on the fused path whose output only its gated norm reads (plan_gdn, plan_norm_gate; through
-    // the swap back of a tiled checkpoint's heads): a step of up to kGdnCoreRows rows of one sequence runs the layer in
-    // one launch at the norm's Mul (sycl_gdn_core.cpp; core_runs): the conv and the recurrence do not launch (Plan::skip)
-    // and the conv's input rows and the raw gates live until the Mul. Other steps keep the three launches. Backend
-    // option gdn_core=off: never.
+    // A Gated DeltaNet layer on the fused path whose output only its gated norm reads (plan_gdn, plan_norm_gate;
+    // through the swap back of a tiled checkpoint's heads): a short step of one sequence runs the layer in one launch
+    // at the norm's Mul (sycl_gdn_core.cpp; core_runs): the conv and the recurrence do not launch (Plan::skip) and the
+    // conv's input rows and the raw gates live until the Mul. Other steps keep the three launches. Backend option
+    // gdn_core: off, or the most rows.
     void plan_gdn_core(const std::vector<int>& readers) {
         const auto& nodes = graph_.nodes();
-        if (!gdn_core_) return;
+        if (gdn_core_rows_ == 0) return;
         for (size_t i = 0; i < nodes.size(); ++i) {
             if (norm_gate_[i] < 0) continue;
             const Value x = reads_[i][0];
@@ -2842,7 +2857,8 @@ private:
                 if (v.index != 0 || n.kind != OpKind::MatMul || readers[mm] != 1 || fused_[mm] != Fused::No ||
                     graph_.node(n.inputs[1]).kind != OpKind::Weight ||
                     dt(n.inputs[1]) != DType::F16 || dt(n.inputs[0]) != DType::F32 ||
-                    graph_.type(n.inputs[1]).shape.size() != 2 || graph_.type(n.inputs[1]).shape[0] != g.shape.v_heads ||
+                    graph_.type(n.inputs[1]).shape.size() != 2 ||
+                    graph_.type(n.inputs[1]).shape[0] != g.shape.v_heads ||
                     graph_.type(n.inputs[0]).shape != (Dims{kT, graph_.type(n.inputs[1]).shape[1]}))
                     return nullptr;
                 return &n;
@@ -2859,8 +2875,9 @@ private:
     // Whether a step runs GDN layer g in one launch (plan_gdn_core): one sequence's step of up to kGdnCoreRows rows,
     // in a session whose logs hold at most kGdnCorePending rows.
     bool core_runs(const GdnPlan& g, const Step& step) const {
+        const int64_t rows = gdn_core_rows_ >= 0 ? gdn_core_rows_ : sycl_be::gdn_core_rows(g.shape, core_threads());
         return g.mul >= 0 && !step.segmented && step.tokens >= 1 &&
-               step.tokens <= sycl_be::gdn_core_rows(g.shape, core_threads()) &&
+               step.tokens <= std::min(rows, sycl_be::kGdnCoreRows) &&
                shared_.rewind_tokens <= sycl_be::kGdnCorePending;
     }
     // The threads the device runs at once at 128 registers: 8 an XVE (a compute unit).
@@ -4459,7 +4476,8 @@ private:
                         new_block(j);
                     break;
             }
-            for (const std::vector<Value>* list : {&reads_[i], static_cast<const std::vector<Value>*>(&core_reads[i])}) {
+            const std::vector<Value>* lists[] = {&reads_[i], &core_reads[i]};
+            for (const std::vector<Value>* list : lists) {
                 for (const Value& in : *list) {
                     const int b = block_of[static_cast<size_t>(in.node)][static_cast<size_t>(in.index)];
                     if (b >= 0) block_last[static_cast<size_t>(b)] = std::max(block_last[static_cast<size_t>(b)], i);
@@ -4740,11 +4758,13 @@ private:
                     const float* b = in_f32(1);
                     const auto* w = reinterpret_cast<const float*>(ptr(p, norm.inputs[1]));
                     char* y = ptr(p, Value{static_cast<int32_t>(nm), 0});
-                    XS_CHECK(dt(Value{static_cast<int32_t>(i), 0}) == DType::F32, where(i), ": a residual's sum in f16");
+                    XS_CHECK(dt(Value{static_cast<int32_t>(i), 0}) == DType::F32, where(i),
+                             ": a residual's sum in f16");
                     const float eps = std::get<graph::NormAttrs>(norm.attrs).eps;
                     if (sycl_be::add_rms_norm_fits(a, b, w, out, y, width)) {
                         if (dtype_[nm][0] == DType::F16) {
-                            sycl_be::add_rms_norm(q_, a, b, w, out, reinterpret_cast<half*>(y), out_n / width, width, eps);
+                            sycl_be::add_rms_norm(q_, a, b, w, out, reinterpret_cast<half*>(y), out_n / width, width,
+                                                  eps);
                         } else {
                             sycl_be::add_rms_norm(q_, a, b, w, out, reinterpret_cast<float*>(y), out_n / width, width,
                                                   eps);
@@ -5555,9 +5575,9 @@ private:
         }
     }
 
-    // The gated norm's Mul node i of a GDN layer whose step runs in one launch (plan_gdn_core): gdn_decode_core over the
-    // conv's input rows, the raw gates and z, into the Mul's memory, both slots' state and logs as run_gdn_conv and
-    // run_gdn_delta would leave them.
+    // The gated norm's Mul node i of a GDN layer whose step runs in one launch (plan_gdn_core): gdn_decode_core over
+    // the conv's input rows, the raw gates (or a and b's inputs) and z, into the Mul's memory, both slots' state and
+    // logs as run_gdn_conv and run_gdn_delta would leave them.
     void run_gdn_core(size_t i, const Plan& p) {
         const GdnPlan& g = gdns_[static_cast<size_t>(core_[i])];
         const auto& nodes = graph_.nodes();
@@ -6085,7 +6105,9 @@ private:
     const bool gdn_scan_;          // the fused GDN path's whole chunks may take the chunked scan (gdn_scan_runs)
     const int64_t gdn_scan_rows_;  // from this many rows a step (backend option gdn)
     const int64_t gdn_scan_heads_;  // for layers of at most this many value heads
-    const bool gdn_core_;           // a GDN layer's short steps in one launch (backend option gdn_core; plan_gdn_core)
+    // a GDN layer's short steps in one launch up to this many rows (backend option gdn_core; plan_gdn_core): -1 the
+    // device's bound (sycl_be::gdn_core_rows), 0 never
+    const int64_t gdn_core_rows_;
     const bool profiling_;
     const std::string timeline_;  // XS_SYCL_TIMELINE
     int runs_ = 0;                // of this program (its first is not on the timeline)
@@ -6500,7 +6522,10 @@ public:
                 continue;
             }
             if (key == "gdn_core") {  // its short steps in one launch (SyclProgram reads it)
-                if (value != "auto" && value != "off") fail("sycl backend option gdn_core=", value, " is not one of auto, off");
+                const bool rows = !value.empty() && value.size() <= 2 &&
+                                  value.find_first_not_of("0123456789") == std::string::npos;
+                if (value != "auto" && value != "off" && !rows)
+                    fail("sycl backend option gdn_core=", value, " is not one of auto, off or a row count");
                 continue;
             }
             if (key == "moe") {
@@ -6554,8 +6579,8 @@ public:
             }
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
-                     "' (known: attention, block, conv_band, few_rows, gdn, gemv, kv_chunk, moe, tiled_rows, xmx_rows, "
-                     "xmx_wide)");
+                     "' (known: attention, block, conv_band, few_rows, gdn, gdn_core, gemv, kv_chunk, moe, tiled_rows, "
+                     "xmx_rows, xmx_wide)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;

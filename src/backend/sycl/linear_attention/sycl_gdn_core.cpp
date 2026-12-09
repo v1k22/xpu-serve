@@ -40,9 +40,9 @@ namespace {
 constexpr int kTaps = 4;  // gdn_fused_fits
 using F4 = sycl::vec<float, 4>;
 
-// Local memory of a launch, in floats: the a and b projections' sub-group sums, the step's conv rows (q normed and scaled | k normed | v), the pending rows' k
-// and v, the gates of every row (decay, beta), the q / k norms' sub-group sums, the quarters' k . S (two rows' worth)
-// and o of the step's rows, and the gated norm's sub-group sums.
+// Local memory of a launch, in floats: the a and b projections' sub-group sums, the step's conv rows (q normed and
+// scaled | k normed | v), the pending rows' k and v, the gates of every row (decay, beta), the q / k norms' sub-group
+// sums, the quarters' k . S (two rows' worth) and o of the step's rows, and the gated norm's sub-group sums.
 struct CoreSlm {
     int64_t ab, y, pk, gates, sq, kv, o, nsq, total;
     CoreSlm(int64_t d, int64_t tokens, int64_t pending, int64_t kQuarters) {
@@ -61,7 +61,7 @@ struct CoreSlm {
 
 template <int D, int kQuarters, UnaryOp Act, typename Y>
 struct GdnCore {
-    static constexpr int kR = D / kQuarters;  // key rows a lane holds
+    static constexpr int kR = D / kQuarters;   // key rows a lane holds
     static constexpr int kCb = D / kSubGroup;  // value column blocks
     static constexpr int kItems = kQuarters * D;
     int64_t k_heads, v_heads;
@@ -219,7 +219,8 @@ struct GdnCore {
                     part += s[4 * i + j] * kk[j];
                 }
             }
-            XS_GDN_SLM float* buf = kvp + (n % 2) * kQuarters * D;  // two rows' buffers: a row's writes wait for one barrier
+            // two rows' buffers: a row's writes wait for one barrier
+            XS_GDN_SLM float* buf = kvp + (n % 2) * kQuarters * D;
             buf[qt * D + col] = part;
             sycl::group_barrier(it.get_group());
             float kv = 0.0f;
