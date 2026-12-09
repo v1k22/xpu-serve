@@ -732,6 +732,72 @@ shortest Qwen4 prompts, cosine 0.981714 to 0.981688 and 0.964493 to 0.966433, th
 suites pass at f16 and f32 on the B60 (141 each: two new cases, every row count from 1 to 32 at six formats under
 both register files, and the GLU), and the CPU tests (822).
 
+The Gated DeltaNet layer between its projections, one Arc Pro B60, us (bench outside the repo: the layer's ops as the
+session runs them, main ab1ef36 built against its own tree; the device span behind a busy kernel at 1 to 8 rows,
+median of 40; back to back at 512 and 2,048 rows; the median of three alternated rounds); theirs from the comparison
+(their core launch, their prefill stages). q4: Qwen4-35B-A3B's and Qwen3.5-4B's shape (16 key heads, 32 value heads
+of 128); q38: Qwen3.8-27B's (16, 48). A step at 1 to 8 rows: conv to gated norm; a speculative round: the step and
+the replay of a cut (main: keep and a replay launch at the truncate; now: the step holds its rows and the next one
+runs them first):
+
+| case | q4 main | q4 now | q4 theirs | q38 main | q38 now | q38 theirs |
+|---|---|---|---|---|---|---|
+| decode, 1 row | 25.4 | 23.4 | 16.9 | 30.7 | 28.8 | 29.6 |
+| verify of 3 rows, 1 kept | 43.4 | 26.0 | 21.4 | 50.3 | 32.2 | 39.8 |
+| verify of 3 rows, all kept | 33.2 | 27.1 | 24.9 | 38.3 | 32.8 | 46.7 |
+| verify of 8 rows, 1 kept | 51.3 | 31.0 | 36.8 | 59.7 | 38.5 | 76.3 |
+| verify of 8 rows, all kept | 40.3 | 36.0 | 46.4 | 47.7 | 42.9 | 94.7 |
+| prefill 512 rows | 1,098 | 458 | 574 | 1,283 | 665 | 727 |
+| prefill 2,048 rows | 4,784 | 1,705 | 1,887 | 5,348 | 2,429 | 2,603 |
+
+At 2,048 rows (q4): the conv, slices and gates 1,105 + 378 + 8 us became the prep's 372; the recurrence 2,776 the
+scan's 991 (the lanes kernel over prepared rows 1,960); the norm and gate 518 the one pass's 343. Theirs: prep 556,
+scan 1,298, norm 32 (their norm folded into the scan's output). The scan pays from 64 rows on the q4 shape (45 against
+55 us) and from 128 on the q38 one (112 against 134); the bound is 128 rows for both. At one row the prep (3.6 us)
+does what the conv and the gates did (5.5), the recurrence takes what it took; theirs, one fused core, is 1.4 times
+faster there on the B60, ours faster from 3 rows held whole.
+
+On the Arc B390 (ptl-86, the same bench, three rounds), main / now (theirs): q4 decode 1 row 35.3 / 32.0 (51.7);
+verify of 3 rows with 1 kept 61.1 / 37.1, of 8 rows 71.8 / 46.1 (56.7 and 97.3); prefill 512 rows 1,697 / 1,151
+(1,182), 2,048 rows 7,417 / 4,429 (4,198). The scan there: q4 at 2,048 rows 2,395 against the lanes kernel's 2,973
+us, but q38 3,269 against 3,078 (the pre's 104 KB a chunk and head written and read again weigh more on 115 GB/s),
+so an integrated GPU runs it for 32 value heads or fewer.
+
+End to end on one B60 (`e2e.sh`, the median of the warm runs; main at ab1ef36 run in the same session; Qwen3.8-27B
+Q8_0 on two B60s, a GGUF file: its tiled heads), prefill / decode tok/s:
+
+| case | main | now |
+|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 / 2,048 / 16K | 2,846 / 3,184 / 2,970; 78.0 / 74.1 / 74.5 | 3,229 / 3,689 / 3,381; 86.1 / 71.7 / 73.3 |
+| Qwen4 q4, six chat prompts; with MTP (k = 2) | 1,001 / 78.4; 916 / 103.2 (2.17 a verify) | 1,041 / 82.9; 945 / 109.2 (2.24) |
+| Qwen4 q4, three 16K prompts with MTP (k = 2) | 2,299 / 96.8 (2.22) | 2,551 / 97.7 (2.14) |
+| Qwen3.5-4B q4, prompt 512 / 2,048 / 16K | 4,322 / 4,725 / 4,248; 104.1 / 102.6 / 92.0 | 5,006 / 5,641 / 4,972; 104.4 / 104.3 / 92.2 |
+| Qwen3.5-4B q4, chat; with n-gram drafts | 1,642 / 104.1; 1,639 / 105.1 | 1,687 / 103.8; 1,687 / 105.9 |
+| Qwen3.8-27B Q8_0, two B60s, prompt 512 / 2,048 / 16K | 765 / 906 / 846; 13.8 / 13.7 / 13.3 | 833 / 1,004 / 930; 13.9 / 13.9 / 13.4 |
+
+Prefill 1.13 to 1.16 times main for Qwen4, 1.16 to 1.19 for Qwen3.5-4B, 1.09 to 1.11 for the 27B. Decode is as main:
+a Qwen4 decode step's device time (`XS_SYCL_PROFILE`, after a 2,048-token prompt) is 10.32 ms on main and 10.24
+with this, and three more alternated rounds of Qwen4's decode after 2,048 and 16K tokens gave 71 to 80 tok/s for
+both (the box's spread). With MTP a round takes 20.9 to 21.2 ms on main and 20.4 to 20.5 ms now over the chat prompts
+(22.8 to 23.0 and 21.8 to 22.0 over the 16K ones), while the acceptance moved with the numerics (2.17 to 2.24 and
+2.22 to 2.14 tokens a verify). On the Arc B390 (Qwen3.5-4B's checkpoint, f16, two rounds): prefill 2,520 to 2,650
+tok/s at 512 tokens and 2,621 to 2,824 at 2,048; decode (12.6 to 12.7), a step of 3 or 8 rows and chat with n-gram
+drafts as main.
+
+Numerics: the prep and the lanes kernel are f32 as before (relerr 1e-7 to 4e-7 against a double recurrence over the
+same rows); the scan 3.2 to 5.5e-4 (f16 DPAS operands; bf16 as theirs would give about 3e-3). KL of the q4 packs from
+the checkpoint (`perplexity --kl-base`, chunks in steps of 512 rows: the scan; 3 and 1: the verify's and the decode
+path), main / now (main's 1-row figures from the decode GEMV's measurements, the others from this session): Qwen4
+(wiki512.base) 0.09992 / 0.10008, 0.09864 / 0.10014, 0.09809 / 0.09874 (+- 0.005); Qwen3.5-4B (a base of main's run
+of the checkpoint) 0.03361 / 0.03362, 0.03359 / 0.03360, 0.03358 / 0.03358.
+Greedy text over four chat prompts (128 tokens): Qwen3.5-4B q4 as main on all four; Qwen4 q4 on one, the others take
+a near synonym after 153 to 270 characters ("known as" / "called"). Model parity as main (the tiny Qwen3.5 VL at f32
+and f16 and the Qwen3.5-4B MTP head pass, the same numbers to 1e-4; the tiny Qwen4 dense at f32 passes; the tiny Qwen4
+at f16, the sparse one and the Qwen4 q4 pack fail as on main, the q4 pack's greedy matches as main's on six of seven
+prompts, chat_short 5 of 17 tokens where main matched 17). The device suites: 144 of 144 at f16 and f32 on the B60
+(141 on main and three new cases), 143 of 143 on the B390 (the case that reserves the most memory the driver reports
+free left out, as before: the shared box cannot give it).
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -782,3 +848,8 @@ both register files, and the GLU), and the CPU tests (822).
   step and the rows wait in the slots' logs (`SharedFixed::pending`); every reader of a slot (the next fused step,
   save_state, an op off the fused path) runs them first. Code that reads a conv or recurrent slot's buffer directly
   must go through `settle_into` / `settle`.
+- Next for Gated DeltaNet (each when measured): the gated norm folded into the scan's output store (as theirs: our
+  separate pass takes 343 us of a 2,048-row layer on the B60, 10 ms of a Qwen4 chunk), a fused decode core at one row
+  on the B60 (theirs 16.9 against 23.4 us a Qwen4 layer: our three launches and the state's stores through L2), and
+  the scan's pre and run in one pass on an integrated GPU (the round trip of its operands is what loses at 48 heads on
+  the B390).
