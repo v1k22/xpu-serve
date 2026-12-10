@@ -2446,6 +2446,8 @@ private:
             reads_[i].push_back(nodes[kc].inputs[1]);
             reads_[i].push_back(nodes[vc].inputs[1]);
         }
+        plan_dflash_selector(readers);
+        plan_pair_dot(readers);
         plan_add_norm();
         plan_packed(readers);
         for (GdnPlan& g : gdns_) {  // a and b in a packed launch stay there (plan_gdn_core)
@@ -3021,6 +3023,213 @@ private:
     // The threads the device runs at once at 128 registers: 8 an XVE (a compute unit).
     int64_t core_threads() const { return attention_.compute_units * 8; }
 
+    // DFlash 2's candidate selector (Drafter::selector_outputs):
+    //   scores = Add(ReduceSum(Mul(Reshape(Gather(pred_cb, senders), [n,k,1,r]),
+    //                              Reshape(Mul(Gather(succ_cb, cand), Reshape(hidden, [n,1,r])), [n,1,k,r])), 3),
+    //                Reshape(unary, [n,1,k]))
+    // runs as one sycl_be::dflash_selector launch at the Add, skipping all internal ops and the [n, k, k, r] tensor.
+    void plan_dflash_selector(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        selector_of_.assign(nodes.size(), -1);
+        const auto sole = [&](Value v) {
+            const auto u = static_cast<size_t>(v.node);
+            return v.index == 0 && readers[u] == 1 && fused_[u] == Fused::No;
+        };
+        const auto ok_cb = [&](Value v) {
+            const auto u = static_cast<size_t>(v.node);
+            const DType d = dt(v);
+            return v.index == 0 && nodes[u].kind == OpKind::Weight &&
+                   (d == DType::F32 || d == DType::F16 || is_quantized(d));
+        };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& add = nodes[i];
+            if (add.kind != OpKind::Add || fused_[i] != Fused::No || mm_add_[i] >= 0 || norm_bias_[i] >= 0 ||
+                moe_[i] >= 0) {
+                continue;
+            }
+            const Dims& out = add.outputs[0].shape;
+            if (out.size() != 3 || out[0] <= 0 || out[1] <= 0 || out[1] != out[2]) continue;
+            const int64_t n = out[0], k = out[1];
+            for (size_t side = 0; side < 2; ++side) {
+                const Value pair_v = add.inputs[side];
+                const Value unary_rv = add.inputs[1 - side];
+                if (!sole(pair_v) || !sole(unary_rv)) continue;
+                const Node& pair = nodes[static_cast<size_t>(pair_v.node)];
+                const Node& unary_r = nodes[static_cast<size_t>(unary_rv.node)];
+                if (pair.kind != OpKind::ReduceSum || std::get<graph::AxisAttrs>(pair.attrs).axis != 3 ||
+                    unary_r.kind != OpKind::Reshape || graph_.type(unary_rv).shape != (Dims{n, 1, k})) {
+                    continue;
+                }
+                const Value unary = unary_r.inputs[0];
+                if (graph_.type(unary).shape != (Dims{n, k}) || dt(unary) != DType::F32) continue;
+                const Value mul_pv = pair.inputs[0];
+                if (!sole(mul_pv)) continue;
+                const Node& mul_p = nodes[static_cast<size_t>(mul_pv.node)];
+                if (mul_p.kind != OpKind::Mul || mul_p.outputs[0].shape.size() != 4) continue;
+                const int64_t r = mul_p.outputs[0].shape[3];
+                if (r <= 0 || mul_p.outputs[0].shape != (Dims{n, k, k, r}) ||
+                    !sycl_be::dflash_selector_fits(k, r, attention_.local_bytes)) {
+                    continue;
+                }
+                Value pred_rv, succ_rv;
+                if (graph_.type(mul_p.inputs[0]).shape == (Dims{n, k, 1, r}) &&
+                    graph_.type(mul_p.inputs[1]).shape == (Dims{n, 1, k, r})) {
+                    pred_rv = mul_p.inputs[0];
+                    succ_rv = mul_p.inputs[1];
+                } else if (graph_.type(mul_p.inputs[1]).shape == (Dims{n, k, 1, r}) &&
+                           graph_.type(mul_p.inputs[0]).shape == (Dims{n, 1, k, r})) {
+                    pred_rv = mul_p.inputs[1];
+                    succ_rv = mul_p.inputs[0];
+                } else {
+                    continue;
+                }
+                if (!sole(pred_rv) || !sole(succ_rv)) continue;
+                const Node& pred_r = nodes[static_cast<size_t>(pred_rv.node)];
+                const Node& succ_r = nodes[static_cast<size_t>(succ_rv.node)];
+                if (pred_r.kind != OpKind::Reshape || succ_r.kind != OpKind::Reshape) continue;
+                const Value pred_gv = pred_r.inputs[0];
+                const Value succ_mv = succ_r.inputs[0];
+                if (!sole(pred_gv) || !sole(succ_mv)) continue;
+                const Node& pred_g = nodes[static_cast<size_t>(pred_gv.node)];
+                const Node& succ_m = nodes[static_cast<size_t>(succ_mv.node)];
+                if (pred_g.kind != OpKind::Gather || succ_m.kind != OpKind::Mul) continue;
+                const Value pred_cb = pred_g.inputs[0];
+                const Value senders_v = pred_g.inputs[1];
+                if (!ok_cb(pred_cb) || graph_.type(pred_cb).shape.size() != 2 ||
+                    graph_.type(pred_cb).shape[1] != r || dt(senders_v) != DType::I32) {
+                    continue;
+                }
+                Value succ_gv, hid_rv;
+                if (sole(succ_m.inputs[0]) && nodes[static_cast<size_t>(succ_m.inputs[0].node)].kind == OpKind::Gather &&
+                    sole(succ_m.inputs[1]) && nodes[static_cast<size_t>(succ_m.inputs[1].node)].kind == OpKind::Reshape) {
+                    succ_gv = succ_m.inputs[0];
+                    hid_rv = succ_m.inputs[1];
+                } else if (sole(succ_m.inputs[1]) &&
+                           nodes[static_cast<size_t>(succ_m.inputs[1].node)].kind == OpKind::Gather &&
+                           sole(succ_m.inputs[0]) &&
+                           nodes[static_cast<size_t>(succ_m.inputs[0].node)].kind == OpKind::Reshape) {
+                    succ_gv = succ_m.inputs[1];
+                    hid_rv = succ_m.inputs[0];
+                } else {
+                    continue;
+                }
+                const Node& succ_g = nodes[static_cast<size_t>(succ_gv.node)];
+                const Node& hid_r = nodes[static_cast<size_t>(hid_rv.node)];
+                const Value succ_cb = succ_g.inputs[0];
+                const Value cand = succ_g.inputs[1];
+                const Value hidden = hid_r.inputs[0];
+                if (!ok_cb(succ_cb) || graph_.type(succ_cb).shape.size() != 2 ||
+                    graph_.type(succ_cb).shape[1] != r || dt(cand) != DType::I32 ||
+                    graph_.type(cand).shape != (Dims{n, k}) || graph_.type(hid_rv).shape != (Dims{n, 1, r}) ||
+                    graph_.type(hidden).shape != (Dims{n, r}) || dt(hidden) != DType::F32) {
+                    continue;
+                }
+                Value anchor;
+                int32_t senders_node = -1, slice_node = -1;
+                if (n == 1) {
+                    if (graph_.type(senders_v).shape != (Dims{1, k})) continue;
+                    anchor = senders_v;
+                } else {
+                    if (!sole(senders_v)) continue;
+                    const Node& cat = nodes[static_cast<size_t>(senders_v.node)];
+                    if (cat.kind != OpKind::Concat || std::get<graph::AxisAttrs>(cat.attrs).axis != 0 ||
+                        cat.inputs.size() != 2) {
+                        continue;
+                    }
+                    anchor = cat.inputs[0];
+                    const Value sl_v = cat.inputs[1];
+                    if (dt(anchor) != DType::I32 || graph_.type(anchor).shape != (Dims{1, k}) || !sole(sl_v)) {
+                        continue;
+                    }
+                    const Node& sl = nodes[static_cast<size_t>(sl_v.node)];
+                    const auto& sa = std::get<graph::SliceAttrs>(sl.attrs);
+                    if (sl.kind != OpKind::Slice || sl.inputs[0] != cand || sa.axis != 0 || sa.begin != 0 ||
+                        sa.end != n - 1) {
+                        continue;
+                    }
+                    senders_node = senders_v.node;
+                    slice_node = sl_v.node;
+                }
+                const auto skip = [&](int32_t id) {
+                    fused_[static_cast<size_t>(id)] = Fused::Skip;
+                    reads_[static_cast<size_t>(id)].clear();
+                };
+                skip(pair_v.node);
+                skip(unary_rv.node);
+                skip(mul_pv.node);
+                skip(pred_rv.node);
+                skip(succ_rv.node);
+                skip(pred_gv.node);
+                skip(succ_mv.node);
+                skip(succ_gv.node);
+                skip(hid_rv.node);
+                if (senders_node >= 0) skip(senders_node);
+                if (slice_node >= 0) skip(slice_node);
+                selector_of_[i] = static_cast<int32_t>(selectors_.size());
+                selectors_.push_back({n, k, r});
+                reads_[i] = {unary, cand, anchor, hidden, pred_cb, succ_cb};
+                break;
+            }
+        }
+    }
+
+    // Pairwise dot product ReduceSum(Mul(Reshape(a, [n,k,1,r]), Reshape(b, [n,1,k,r])), 3) as one sycl_be::pair_dot
+    // launch (DSpine's refinement tail, and any selector whose codebooks do not fuse).
+    void plan_pair_dot(const std::vector<int>& readers) {
+        const auto& nodes = graph_.nodes();
+        pair_dot_.assign(nodes.size(), 0);
+        const auto sole = [&](Value v) {
+            const auto u = static_cast<size_t>(v.node);
+            return v.index == 0 && readers[u] == 1 && fused_[u] == Fused::No;
+        };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& red = nodes[i];
+            if (red.kind != OpKind::ReduceSum || fused_[i] != Fused::No ||
+                std::get<graph::AxisAttrs>(red.attrs).axis != 3) {
+                continue;
+            }
+            const Dims& out = red.outputs[0].shape;
+            if (out.size() != 3 || out[1] <= 0 || out[1] != out[2]) continue;
+            const int64_t n = out[0], k = out[1];
+            const Value mul_v = red.inputs[0];
+            if (!sole(mul_v)) continue;
+            const Node& mul = nodes[static_cast<size_t>(mul_v.node)];
+            if (mul.kind != OpKind::Mul || mul.outputs[0].shape.size() != 4) continue;
+            const int64_t r = mul.outputs[0].shape[3];
+            if (r <= 0 || mul.outputs[0].shape != (Dims{n, k, k, r}) ||
+                !sycl_be::pair_dot_fits(k, r, attention_.local_bytes)) {
+                continue;
+            }
+            Value a_rv, b_rv;
+            if (graph_.type(mul.inputs[0]).shape == (Dims{n, k, 1, r}) &&
+                graph_.type(mul.inputs[1]).shape == (Dims{n, 1, k, r})) {
+                a_rv = mul.inputs[0];
+                b_rv = mul.inputs[1];
+            } else if (graph_.type(mul.inputs[1]).shape == (Dims{n, k, 1, r}) &&
+                       graph_.type(mul.inputs[0]).shape == (Dims{n, 1, k, r})) {
+                a_rv = mul.inputs[1];
+                b_rv = mul.inputs[0];
+            } else {
+                continue;
+            }
+            if (!sole(a_rv) || !sole(b_rv)) continue;
+            const Node& a_r = nodes[static_cast<size_t>(a_rv.node)];
+            const Node& b_r = nodes[static_cast<size_t>(b_rv.node)];
+            if (a_r.kind != OpKind::Reshape || b_r.kind != OpKind::Reshape) continue;
+            const Value a = a_r.inputs[0], b = b_r.inputs[0];
+            if (graph_.type(a).shape != (Dims{n, k, r}) || graph_.type(b).shape != (Dims{n, k, r}) ||
+                dt(a) != DType::F32 || dt(b) != DType::F32) {
+                continue;
+            }
+            for (int32_t id : {mul_v.node, a_rv.node, b_rv.node}) {
+                fused_[static_cast<size_t>(id)] = Fused::Skip;
+                reads_[static_cast<size_t>(id)].clear();
+            }
+            pair_dot_[i] = 1;
+            reads_[i] = {a, b};
+        }
+    }
+
     // RmsNorm(Add(a, b), w) over the last axis of [T, width], a and b of that shape, w a row of f32 leaves (the Add
     // usually read by the next Add too: the residual stream): the Add's launch writes the sum and the norm
     // (add_rms_norm), the norm's memory live from the Add (norm_at_), the norm not launched. The dense decoders'
@@ -3037,7 +3246,7 @@ private:
             const Node& add = nodes[ad];
             const Dims& out = n.outputs[0].shape;
             if (add.kind != OpKind::Add || fused_[ad] != Fused::No || add_norm_[ad] >= 0 || norm_bias_[ad] >= 0 ||
-                mm_add_[ad] >= 0 || moe_[ad] >= 0 || out.size() != 2 || out[0] != kT ||
+                mm_add_[ad] >= 0 || moe_[ad] >= 0 || selector_of_[ad] >= 0 || out.size() != 2 || out[0] != kT ||
                 add.outputs[0].shape != out || graph_.type(add.inputs[0]).shape != out ||
                 graph_.type(add.inputs[1]).shape != out || dt(add.inputs[0]) != DType::F32 ||
                 dt(add.inputs[1]) != DType::F32 || dt(n.inputs[1]) != DType::F32 ||
@@ -3557,7 +3766,7 @@ private:
         rules.max_ops = sycl_be::kEwSteps;
         rules.free = [&](size_t i) {
             return fused_[i] == Fused::No && act_mul_[i] < 0 && norm_bias_[i] < 0 && mm_add_[i] < 0 &&
-                   attn_split_[i] < 0 && pk_of_[i] < 0 && moe_[i] < 0 && add_norm_[i] < 0;
+                   attn_split_[i] < 0 && pk_of_[i] < 0 && moe_[i] < 0 && add_norm_[i] < 0 && selector_of_[i] < 0;
         };
         rules.readable = [&](Value v) { return dt(v) == DType::F32; };
         ew_group_.assign(nodes.size(), -1);
@@ -4991,6 +5200,24 @@ private:
             case OpKind::Add:
             case OpKind::Mul:
             case OpKind::Div: {
+                if (selector_of_[i] >= 0) {  // DFlash 2 selector in one launch (plan_dflash_selector)
+                    const SelectorPlan& sp = selectors_[static_cast<size_t>(selector_of_[i])];
+                    const auto table_of = [&](size_t idx) -> sycl_be::SelectorTable {
+                        const Value v = reads_[i][idx];
+                        sycl_be::SelectorTable t;
+                        t.dtype = dt(v);
+                        if (is_quantized(t.dtype)) {
+                            t.quant = leaf_quant_[static_cast<size_t>(v.node)];
+                        } else {
+                            t.data = ptr(p, v);
+                        }
+                        return t;
+                    };
+                    sycl_be::dflash_selector(q_, read_f32(0), reinterpret_cast<const int32_t*>(ptr(p, reads_[i][1])),
+                                             reinterpret_cast<const int32_t*>(ptr(p, reads_[i][2])), read_f32(3),
+                                             table_of(4), table_of(5), out, sp.n, sp.k, sp.r);
+                    return;
+                }
                 if (add_norm_[i] >= 0) {  // the sum and its RmsNorm in one pass (plan_add_norm)
                     const auto nm = static_cast<size_t>(add_norm_[i]);
                     const Node& norm = graph_.nodes()[nm];
@@ -5568,6 +5795,11 @@ private:
                 return;
             }
             case OpKind::ReduceSum: {
+                if (pair_dot_[i] != 0) {  // pairwise dot product in one launch (plan_pair_dot)
+                    const Dims& a = p.shapes[static_cast<size_t>(reads_[i][0].node)][static_cast<size_t>(reads_[i][0].index)];
+                    sycl_be::pair_dot(q_, read_f32(0), read_f32(1), out, a[0], a[1], a[2]);
+                    return;
+                }
                 const int axis = std::get<graph::AxisAttrs>(n.attrs).axis;
                 const Dims& in = in_shape(0);
                 int64_t outer = 1;
@@ -6240,6 +6472,12 @@ private:
             key = str_cat("GatedRead+Up ", ws[0], "x", ws[1], " ", dtype_name(dt(up)), " T=", p.shapes[i][0][0]);
         } else if (n.kind == OpKind::GatedStreamWrite && write_norm_[i] >= 0) {  // and the norm (plan_gated_residual)
             key = str_cat("GatedWrite+RmsNorm T=", p.shapes[i][0][0]);
+        } else if (selector_of_[i] >= 0) {  // DFlash 2 selector in one launch (plan_dflash_selector)
+            const SelectorPlan& sp = selectors_[static_cast<size_t>(selector_of_[i])];
+            key = str_cat("DFlashSelector [", sp.n, ",", sp.k, ",", sp.r, "]");
+        } else if (pair_dot_[i] != 0) {  // pairwise dot product in one launch (plan_pair_dot)
+            const Dims& o = p.shapes[i][0];
+            key = str_cat("PairDot [", o[0], ",", o[1], ",", o[2], "]");
         } else if (add_norm_[i] >= 0) {  // an Add and the RmsNorm of its sum (plan_add_norm)
             const Dims& o = p.shapes[i][0];
             key = str_cat("Add+RmsNorm [", o[0], ",", o[1], "]");
@@ -6451,6 +6689,12 @@ private:
     std::vector<int32_t> norm_gate_;  // a Mul run as rms_norm_gated: the RmsNorm folded in, or -1
     std::vector<int32_t> core_;  // that Mul: its GDN layer's GdnPlan where a short step runs it in one launch, or -1
     std::vector<int32_t> add_norm_;  // an Add whose launch writes the RmsNorm of its sum too: that norm, or -1
+    struct SelectorPlan {
+        int64_t n = 0, k = 0, r = 0;
+    };
+    std::vector<SelectorPlan> selectors_;
+    std::vector<int32_t> selector_of_;  // an Add run as dflash_selector (plan_dflash_selector): its SelectorPlan, or -1
+    std::vector<uint8_t> pair_dot_;     // a ReduceSum run as pair_dot (plan_pair_dot)
     std::vector<std::pair<int64_t, int64_t>> norm_swap_;  // and the head swap its x is read through, or {0, 0}
     std::vector<uint8_t> fixed_fused_;  // by fixed_slot_ index: the slot of a fused launch (SharedFixed::logs)
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)

@@ -9,6 +9,7 @@
 #include <sycl/sycl.hpp>
 
 #include "backend/sycl/core/sycl_core.h"
+#include "tensor/dtype.h"
 
 namespace xs::sycl_be {
 
@@ -58,5 +59,20 @@ void two_stage_head_argmax(sycl::queue& q, const float* x, const QuantWeight& w8
 // The same selection alone: TopK of wide rows (topk() takes it where candidates_fit).
 void topk_select(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width,
                  int64_t k, void* scratch);
+
+// Fused DFlash 2 candidate selector (sycl_selector.cpp): computes scores[i][j][c] = unary[i][c] +
+// sum_d pred[sender(i, j)][d] * hidden[i][d] * succ[cand[i][c]][d] in one launch without materializing [n, k, k, r].
+struct SelectorTable {
+    const void* data = nullptr;  // float* or half* when dtype is F32 or F16
+    DType dtype = DType::F32;    // F32, F16, Q8 or Q4
+    QuantWeight quant;           // used when dtype is Q8 or Q4
+};
+bool dflash_selector_fits(int64_t k, int64_t r, int64_t local_bytes);
+void dflash_selector(sycl::queue& q, const float* unary, const int32_t* cand, const int32_t* anchor,
+                     const float* hidden, const SelectorTable& pred, const SelectorTable& succ, float* scores,
+                     int64_t n, int64_t k, int64_t r);
+// Fused pairwise dot product out[i][j][c] = sum_d a[i][j][d] * b[i][c][d] (sycl_selector.cpp, DSpine's refinement).
+bool pair_dot_fits(int64_t k, int64_t r, int64_t local_bytes);
+void pair_dot(sycl::queue& q, const float* a, const float* b, float* out, int64_t n, int64_t k, int64_t r);
 
 }  // namespace xs::sycl_be
