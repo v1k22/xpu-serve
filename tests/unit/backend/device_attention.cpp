@@ -582,6 +582,47 @@ TEST_SUITE("device attention" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("multi-row attention at head_dim 64 and 128 (2, 4 and 8 rows) on flash_attention") {
+        // Covers the block-drafter and multi-row decode crossover where Auto takes flash_attention at head_dim <= 128:
+        // causal and non-causal, sliding window and full context, f16 and int8 KV, and a cache long enough to split.
+        for (const int64_t head_dim : {64, 128}) {
+            for (const bool causal : {true, false}) {
+                for (const int64_t window : {int64_t{0}, int64_t{32}}) {
+                    for (const quant::KvFormats& kv : {quant::KvFormats{}, kI8}) {
+                        AttentionCase c;
+                        c.heads = 16;
+                        c.kv_heads = 4;
+                        c.head_dim = head_dim;
+                        c.window = window;
+                        c.causal = causal;
+                        c.kv = kv;
+                        c.steps = {40, 2, 4, 8};
+                        c.unchecked = 1;
+                        CAPTURE(describe(c));
+                        CHECK(attention_matches(c, static_cast<uint32_t>(3700 + head_dim + window + (causal ? 1 : 0))));
+                    }
+                }
+            }
+        }
+        // DFlash 2 / DSpine block shape (32/8 heads of 128, window 2048, 8 rows) over a cache that exceeds the window
+        // and splits across work-groups.
+        for (const bool causal : {false, true}) {
+            for (const quant::KvFormats& kv : {quant::KvFormats{}, kI8}) {
+                AttentionCase c;
+                c.heads = 32;
+                c.kv_heads = 8;
+                c.head_dim = 128;
+                c.window = 2048;
+                c.causal = causal;
+                c.kv = kv;
+                c.steps = {2100, 8};
+                c.unchecked = 1;
+                CAPTURE(describe(c));
+                CHECK(attention_matches(c, static_cast<uint32_t>(3900 + (causal ? 1 : 0))));
+            }
+        }
+    }
+
     TEST_CASE("planted bug: TurboQuant KV output must not match the reference over the unrounded keys and values") {
         for (const std::string& impl : dev::attention_impls()) {
             for (const quant::KvFormats& kv : kTurboFormats) {

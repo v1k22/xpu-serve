@@ -2435,7 +2435,7 @@ private:
             sycl_be::AttentionShape sh;
             sh.tokens = q.size() == 4 ? q[0] * q[1] : q[0];
             sh.head_dim = q.back();
-            if (sh.head_dim <= 128 || !sycl_be::attention_matrix_path(sh, attention_.path)) continue;
+            if (sh.head_dim <= 128 || !sycl_be::attention_matrix_path(sh, attention_)) continue;
             fused_[kc] = Fused::Skip;
             fused_[vc] = Fused::Skip;
             reads_[kc].clear();
@@ -3965,7 +3965,7 @@ private:
         const auto gemm_attention = [&](size_t a) {
             if (attention_.path == sycl_be::AttentionPath::Rows) return false;
             const std::optional<sycl_be::AttentionShape> s = attention_of(a);
-            return s && sycl_be::attention_matrix_path(*s, attention_.path);
+            return s && sycl_be::attention_matrix_path(*s, attention_);
         };
         // attention whose fused kernels write f16 (sycl_be::attention_half_out): q, k and v in f16
         const auto fused_attention = [&](size_t a) {

@@ -39,10 +39,24 @@ void gemm_heads(sycl::queue& q, transpose tb, int64_t m, int64_t n, int64_t k, f
     }
 }
 
-bool rows_path(const AttentionShape& s, AttentionPath path) {
+// At head_dim <= 128 on the matrix engines, flash_attention's 8-row tiles beat the per-row kernel from 2 queries over
+// an f16 cache (2-10x on the B60, 1.1-6.2x on the B390) and from 8 queries over a quantized cache (1.4-3.0x even after
+// decoding the visible keys), while 1 query stays on the per-row kernel (docs/decisions/0047).
+constexpr int64_t kFlashMinRowsF16 = 2;
+constexpr int64_t kFlashMinRowsQuant = 8;
+
+bool flash_replaces_rows(const AttentionShape& s, const AttentionPlan& plan, bool half_kv, bool quantized) {
+    if (plan.path != AttentionPath::Auto || !plan.xmx || !half_kv) return false;
+    if (!flash_attention_shape_fits(s)) return false;
+    return s.tokens >= (quantized ? kFlashMinRowsQuant : kFlashMinRowsF16);
+}
+
+bool rows_path(const AttentionShape& s, const AttentionPlan& plan, bool half_kv, bool quantized) {
     if (!attention_rows_head_dim(s.head_dim)) return false;
-    const bool automatic = path == AttentionPath::Auto || path == AttentionPath::Paged;
-    return path == AttentionPath::Rows || (automatic && s.tokens <= kAttentionRowsMax);
+    if (plan.path == AttentionPath::Rows) return true;
+    const bool automatic = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Paged;
+    if (!automatic || s.tokens > kAttentionRowsMax) return false;
+    return !flash_replaces_rows(s, plan, half_kv, quantized);
 }
 
 // Over an f16 cache, steps of more rows than the per-row kernel takes over fewer keys than this run as fast or faster
@@ -111,7 +125,9 @@ void attention_by_rows(sycl::queue& q, Scratch& scratch, float* out, const Atten
 
 }  // namespace
 
-bool attention_matrix_path(const AttentionShape& s, AttentionPath path) { return !rows_path(s, path); }
+bool attention_matrix_path(const AttentionShape& s, const AttentionPlan& plan) {
+    return !rows_path(s, plan, plan.f16_queries, false);
+}
 
 bool attention_paged_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
                           const quant::KvFormats& formats) {
@@ -127,7 +143,9 @@ bool attention_esimd_runs(const AttentionShape& s, const AttentionPlan& plan, DT
 
 bool attention_segments_fit(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,
                             const quant::KvFormats& formats) {
-    return rows_path(s, plan.path) || attention_paged_runs(s, plan, kv_dtype, formats);
+    const bool quantized = kv_dtype == DType::U8;
+    const bool half_kv = kv_dtype == DType::F16 || (quantized && plan.f16_queries);
+    return rows_path(s, plan, half_kv, quantized) || attention_paged_runs(s, plan, kv_dtype, formats);
 }
 
 template <typename KV>
@@ -161,12 +179,14 @@ void attention_segments(sycl::queue& q, Scratch& scratch, const float* qp, const
 template <typename KV, typename QT>
 void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, const KV* v, float* out,
                const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second) {
-    XS_CHECK(second.k == nullptr || (!rows_path(s, plan.path) && s.head_dim > 128),
+    const bool can_flash = std::is_same_v<KV, half> && second.k == nullptr && flash_attention_fits(s, k, v);
+    const bool use_rows = rows_path(s, plan, can_flash, false);
+    XS_CHECK(second.k == nullptr || (!use_rows && s.head_dim > 128),
              "sycl attention: keys in two parts take the GEMM path only");
     bool fused = false;  // the fused matrix-engine kernel runs this shape
     if constexpr (std::is_same_v<KV, half>) {
         const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
-        fused = want && plan.xmx && second.k == nullptr && !rows_path(s, plan.path) && flash_attention_fits(s, k, v);
+        fused = want && plan.xmx && can_flash && !use_rows;
     }
     if constexpr (std::is_same_v<KV, half> && std::is_same_v<QT, float>) {
         if (second.k == nullptr && paged_path(s, plan, true)) {
@@ -192,7 +212,7 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
         }
         return;
     }
-    if (rows_path(s, plan.path)) {
+    if (use_rows) {
         if constexpr (std::is_same_v<QT, float>) {
             attention_by_rows(q, scratch, out, s,
                               [&](int64_t split, float* part) { attention_rows(q, qp, k, v, out, s, split, part); });
@@ -310,7 +330,7 @@ void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, cons
 
 bool attention_half_out_shape(const AttentionShape& s, const AttentionPlan& plan, bool two_parts) {
     const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
-    if (!want || !plan.xmx || rows_path(s, plan.path)) return false;
+    if (!want || !plan.xmx || rows_path(s, plan, !two_parts, false)) return false;
     return mqa_attention_shape_fits(s) ||
            (!two_parts && (flash_attention_shape_fits(s) || long_attention_shape_fits(s)));
 }
@@ -365,8 +385,9 @@ size_t attention_scratch_bytes(const AttentionShape& s, const AttentionPlan& pla
         return partials(flash_attention_split(s, plan.compute_units));
     }
     // attention()'s paths in its order
-    const bool fused =
-        half_kv && want && plan.xmx && !two_parts && !rows_path(s, plan.path) && flash_attention_shape_fits(s);
+    const bool can_flash = half_kv && !two_parts && flash_attention_shape_fits(s);
+    const bool use_rows = rows_path(s, plan, can_flash, false);
+    const bool fused = want && plan.xmx && can_flash && !use_rows;
     if (s.block > 0 && !fused) {
         AttentionShape one = s;
         one.block = 0;
@@ -376,7 +397,7 @@ size_t attention_scratch_bytes(const AttentionShape& s, const AttentionPlan& pla
     if (half_kv && !half_q && !two_parts && paged_path(s, plan, true))
         return paged_attention_scratch_bytes(s, s.tokens);
     if (half_kv && !two_parts && flash256_path(s, plan)) return flash256_attention_scratch_bytes(s);
-    if (rows_path(s, plan.path)) {
+    if (use_rows) {
         const int64_t split = rows_split(s);
         return split > 1 ? static_cast<size_t>(s.tokens * s.q_heads * split * (s.head_dim + 2)) * sizeof(float) : 0;
     }
@@ -463,7 +484,7 @@ void attention_quantized(sycl::queue& q, Scratch& scratch, Scratch& kv_scratch, 
         attention_flash256(q, scratch, qp, kv.k.codes, kv.v.codes, kv.k.scales, kv.v.scales, out, s, plan);
         return;
     }
-    if (rows_path(s, plan.path)) {
+    if (rows_path(s, plan, std::is_same_v<CT, half>, true)) {
         attention_by_rows(q, scratch, out, s, [&](int64_t split, float* part) {
             attention_rows_quantized(q, qp, kv, out, s, split, part);
         });
@@ -513,7 +534,7 @@ AttentionScratch attention_quantized_scratch_bytes(const AttentionShape& s, cons
         r.scratch = flash256_attention_scratch_bytes(s);
         return r;
     }
-    if (rows_path(s, plan.path)) {
+    if (rows_path(s, plan, half_ct, true)) {
         const int64_t split = rows_split(s);
         r.scratch = split > 1 ? static_cast<size_t>(queries * split * (d + 2)) * sizeof(float) : 0;
         return r;

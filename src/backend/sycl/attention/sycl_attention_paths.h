@@ -16,10 +16,11 @@ namespace xs::sycl_be {
 
 // Auto: at head_dim 256 over an f16 or int8 cache, where the plan and the shape allow them, paged_attention up to
 // kPagedAttentionRowsMax queries (over an f16 cache, more than kAttentionRowsMax queries from 8,192 keys) and
-// flash256_attention beyond; else attention_rows up to kAttentionRowsMax queries; beyond, flash_attention or, one KV
-// head at head_dim 256, mqa_attention where the device and shape allow them, GEMMs otherwise. Rows, Gemm, Flash and
-// Paged force one (tests): Flash the fused kernels (flash256_attention at head_dim 256 for any number of queries),
-// GEMMs where they do not fit; Paged paged_attention where it fits, else what Auto takes.
+// flash256_attention beyond; at head_dim <= 128 on the matrix engines where flash_attention fits, flash_attention from
+// 2 queries over an f16 cache and from 8 over a quantized cache; else attention_rows up to kAttentionRowsMax queries;
+// beyond, flash_attention or, one KV head at head_dim 256, mqa_attention where the device and shape allow them, GEMMs
+// otherwise. Rows, Gemm, Flash and Paged force one (tests): Flash the fused kernels (flash256_attention at head_dim 256
+// for any number of queries), GEMMs where they do not fit; Paged paged_attention where it fits, else what Auto takes.
 enum class AttentionPath : uint8_t { Auto, Rows, Gemm, Flash, Paged };
 inline constexpr int64_t kAttentionRowsMax = 8;
 inline constexpr int64_t kKvChunkKeys = 65536;
@@ -58,7 +59,7 @@ template <typename KV, typename QT = float>
 void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, const KV* v, float* out,
                const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second = {});
 // True when attention() runs on the matrix engines (flash or GEMMs) for this shape: f16 operands welcome.
-bool attention_matrix_path(const AttentionShape& s, AttentionPath path);
+bool attention_matrix_path(const AttentionShape& s, const AttentionPlan& plan);
 // attention() with q, k, v and out in f16, which the fused kernels take (flash_attention, mqa_attention): saves its
 // consumer converting it (an output projection's GEMM). attention_half_out_shape: the shape alone takes them (the
 // operands' addresses are checked as it runs); `two_parts`: the keys in two parts (KvSecond).
