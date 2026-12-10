@@ -1008,4 +1008,4 @@ this order once it is done:
 - **The three hard-100 answers lost to running out of device memory past 65,536 tokens** (TODO.md; the MTP head's KV
   was not reserved at load; fixed since): run them again for the two q4 variants.
 - **Models asked for later:** TODO.md's model table rows marked Later (Granite Docling v2 2B, Cohere Transcribe 2.0
-  and its nano, Kokoro 82M, Ideogram 4.6 dev NF4); enable one only when asked.
+  and its nano, Kokoro 82M, Ideogram 4.6 dev NF4, ZAYA1.5-8B-Diffusion); enable one only when asked.
