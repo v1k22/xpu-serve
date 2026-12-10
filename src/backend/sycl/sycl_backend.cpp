@@ -636,30 +636,36 @@ public:
         q.wait();
         workspace->release();
         kv_scratch.release();
-        buffers.clear();
+        for (auto it = buffers.begin(); it != buffers.end();) {
+            it = it->second.persistent ? std::next(it) : buffers.erase(it);
+        }
     }
 
-    // graph.h's buffer `b` stored as `dtype` (zeros when new).
+    // graph.h's buffer `b` stored as `dtype` (zeros when new). Row-indexed buffers (`persistent`) keep their exact
+    // dtype (f32), survive release_scratch, and are billed in reserve().
     struct SharedBuffer {
         DeviceBuffer mem;
         DType dtype = DType::F32;
         Dims shape;
         int axis = 0;
+        bool persistent = false;
     };
-    SharedBuffer& buffer(const graph::BufferAttrs& b, DType dtype) {
+    SharedBuffer& buffer(const graph::BufferAttrs& b, DType dtype, bool persistent) {
         auto [it, fresh] = buffers.try_emplace(b.label);
         SharedBuffer& s = it->second;
         if (fresh) {
             s.dtype = dtype;
             s.shape = b.shape;
             s.axis = b.axis;
+            s.persistent = persistent;
             const size_t bytes = static_cast<size_t>(numel(b.shape)) * dtype_size(dtype);
             s.mem = DeviceBuffer(q, bytes);
             q.memset(s.mem.get(), 0, bytes);
         }
-        XS_CHECK(s.shape == b.shape && s.axis == b.axis && s.dtype == dtype, "sycl: buffer '", b.label, "' is ",
-                 dims_to_string(s.shape), " along axis ", s.axis, " in ", dtype_name(s.dtype), "; a node takes it as ",
-                 dims_to_string(b.shape), " along axis ", b.axis, " in ", dtype_name(dtype));
+        XS_CHECK(s.shape == b.shape && s.axis == b.axis && s.dtype == dtype && s.persistent == persistent,
+                 "sycl: buffer '", b.label, "' is ", dims_to_string(s.shape), " along axis ", s.axis, " in ",
+                 dtype_name(s.dtype), "; a node takes it as ", dims_to_string(b.shape), " along axis ", b.axis, " in ",
+                 dtype_name(dtype));
         return s;
     }
 
@@ -780,6 +786,19 @@ public:
         }
         infer_dtypes();
         check_ops();
+        scatter_read_.assign(graph_.nodes().size(), 0);
+        for (const Node& n : graph_.nodes()) {
+            for (const Value& in : n.inputs) {
+                if (graph_.nodes()[static_cast<size_t>(in.node)].kind == OpKind::BufferScatter) {
+                    scatter_read_[static_cast<size_t>(in.node)] = 1;
+                }
+            }
+        }
+        for (const auto& o : graph_.outputs()) {
+            if (graph_.nodes()[static_cast<size_t>(o.value.node)].kind == OpKind::BufferScatter) {
+                scatter_read_[static_cast<size_t>(o.value.node)] = 1;
+            }
+        }
         plan_fusions(weights);
         plan_conv_xmx();
         plan_half_values();
@@ -1313,7 +1332,7 @@ public:
         for (size_t i = 0; i < nodes.size(); ++i) {
             const OpKind kind = nodes[i].kind;
             if (kind == OpKind::KvCache || kind == OpKind::CausalConv || kind == OpKind::DynamicConv ||
-                kind == OpKind::GatedDelta || kind == OpKind::BufferWrite) {
+                kind == OpKind::GatedDelta || kind == OpKind::BufferWrite || kind == OpKind::BufferScatter) {
                 need(i);
             }
         }
@@ -1348,7 +1367,8 @@ public:
     // slot it writes, its bytes at its largest (the whole context; a slot that keeps its window alone, the window and
     // a step) and whether that grows with the context; and the arena of such a step over a full cache.
     struct Need {
-        std::map<size_t, std::pair<int64_t, bool>> slots;  // shared slot -> (bytes, grows with the context)
+        std::map<size_t, std::pair<int64_t, bool>> slots;   // shared slot -> (bytes, grows with the context)
+        std::map<std::string, graph::BufferAttrs> buffers;  // persistent row-indexed buffers (exact f32)
         size_t arena = 0;
         size_t scratch = 0;     // the most one launch of the step takes of the session's scratch (scratch_need)
         size_t kv_scratch = 0;  // and of its kv_scratch: a quantized cache decoded for the matrix paths
@@ -1363,6 +1383,11 @@ public:
                 const int64_t per_token = b.k + b.v + b.k_scale + b.v_scale, cap = kv_capacity(kv, step, context);
                 n.slots[kv_slot_[j]] = {cap * per_token + group_key_bytes(j, kv, cap), !keeps_window(kv)};
             }
+        }
+        for (const Node& node : graph_.nodes()) {
+            if (node.kind != OpKind::BufferScatter && node.kind != OpKind::BufferGather) continue;
+            const auto& b = std::get<graph::BufferAttrs>(node.attrs);
+            n.buffers.emplace(b.label, b);
         }
         const int64_t tokens = std::min(step, context);
         const Plan& plan = plan_for(Step{tokens, context});
@@ -2096,6 +2121,7 @@ private:
                     dtype_[i][1] = dtype_[i][3] = DType::I32;
                     break;
                 case OpKind::BufferWrite:  // its output holds nothing: a value for the node
+                case OpKind::BufferScatter:
                     dtype_[i][0] = DType::I32;
                     break;
                 case OpKind::Gather:
@@ -2131,10 +2157,12 @@ private:
                 case OpKind::Constant:
                     break;
                 case OpKind::BufferWrite:
+                case OpKind::BufferScatter:
                     need(0, is_f32(0), "f32");
                     need(1, dt(n.inputs[1]) == DType::I32, "i32");
                     break;
                 case OpKind::BufferRead:
+                case OpKind::BufferGather:
                     need(0, dt(n.inputs[0]) == DType::I32, "i32");
                     break;
                 case OpKind::Reshape:
@@ -5971,7 +5999,7 @@ private:
             case OpKind::BufferWrite:
             case OpKind::BufferRead: {
                 const auto& b = std::get<graph::BufferAttrs>(n.attrs);
-                SyclShared::SharedBuffer& buf = shared_.buffer(b, precision_);
+                SyclShared::SharedBuffer& buf = shared_.buffer(b, precision_, /*persistent=*/false);
                 const auto ax = static_cast<size_t>(b.axis);
                 int64_t outer = 1, inner = 1;
                 for (size_t d = 0; d < ax; ++d)
@@ -5993,6 +6021,23 @@ private:
                     go(reinterpret_cast<float*>(buf.mem.get()));
                 }
                 if (n.kind == OpKind::BufferWrite) q_.memset(out_raw, 0, sizeof(int32_t));
+                return;
+            }
+            case OpKind::BufferScatter:
+            case OpKind::BufferGather: {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                SyclShared::SharedBuffer& buf = shared_.buffer(b, DType::F32, /*persistent=*/true);
+                const int64_t dim = b.shape[0];
+                const int64_t width = numel(b.shape) / dim;
+                auto* mem = reinterpret_cast<float*>(buf.mem.get());
+                if (n.kind == OpKind::BufferScatter) {
+                    const auto* rows = reinterpret_cast<const int32_t*>(in_ptr(1));
+                    sycl_be::buffer_scatter_rows(q_, in_f32(0), mem, in_shape(0)[0], dim, width, rows);
+                    if (scatter_read_[i] != 0) q_.memset(out_raw, 0, sizeof(int32_t));
+                } else {
+                    const auto* rows = reinterpret_cast<const int32_t*>(in_ptr(0));
+                    sycl_be::buffer_gather_rows(q_, mem, out, in_shape(0)[0], dim, width, rows);
+                }
                 return;
             }
             case OpKind::DynamicConv: {
@@ -6834,6 +6879,7 @@ private:
     std::vector<sycl_be::KvSegment> seg_kv_host_;
     std::vector<sycl_be::AttentionSegment> seg_attn_host_;
     std::vector<int64_t> seg_state_at_, seg_kv_at_, seg_attn_at_;
+    std::vector<char> scatter_read_;  // per node: BufferScatter whose [1] i32 output is read or returned
     std::map<std::tuple<int64_t, int64_t, bool>, Plan> plans_;
     // The last run, for fetch: its plan, step, the nodes it launched (null: all), where its outputs' part of the
     // staging starts, and the workspace's use it was.
@@ -6869,10 +6915,12 @@ public:
         struct Bill {
             // A sequence's KV slots that grow with the context, and the others; a step; the sequences.
             // scratch: the workspace's allocation for the largest request, `request`; kv_scratch: the session's own
-            // for its largest, `kv_request` (a quantized cache decoded)
-            int64_t growing = 0, fixed = 0, arena = 0, scratch = 0, request = 0, kv_scratch = 0, kv_request = 0;
+            // for its largest, `kv_request` (a quantized cache decoded); buffers: persistent row-indexed buffers.
+            int64_t growing = 0, fixed = 0, buffers = 0, arena = 0, scratch = 0, request = 0, kv_scratch = 0,
+                    kv_request = 0;
             int64_t sequences = 1;
             int64_t staging = 0;  // pinned host memory, not the device's: a step's inputs and outputs (HostStaging)
+            std::map<std::string, graph::BufferAttrs> row_buffers;
             int64_t kv() const { return sequences * (growing + fixed); }
             int64_t step() const {  // as the workspace and the kv_scratch allocate them
                 return static_cast<int64_t>(SyclWorkspace::arena_allocation(static_cast<size_t>(arena))) + scratch +
@@ -6890,12 +6938,22 @@ public:
                     auto [it, fresh] = slots.emplace(slot, need);
                     if (!fresh) it->second.first = std::max(it->second.first, need.first);
                 }
+                for (const auto& [label, attrs] : n.buffers) {
+                    auto [it, fresh] = b.row_buffers.emplace(label, attrs);
+                    XS_CHECK(fresh || (it->second.shape == attrs.shape && it->second.axis == attrs.axis),
+                             "sycl: buffer '", label, "' has two shapes across programs");
+                }
                 b.arena = std::max(b.arena, static_cast<int64_t>(n.arena));
                 b.request = std::max(b.request, static_cast<int64_t>(n.scratch));
                 b.kv_request = std::max(b.kv_request, static_cast<int64_t>(n.kv_scratch));
                 b.staging = std::max(b.staging, static_cast<int64_t>(n.staging));
             }
             for (const auto& [slot, need] : slots) (need.second ? b.growing : b.fixed) += need.first;
+            for (const auto& [label, attrs] : b.row_buffers) {
+                if (shared_->buffers.count(label) == 0) {
+                    b.buffers += numel(attrs.shape) * static_cast<int64_t>(sizeof(float));
+                }
+            }
             b.scratch = static_cast<int64_t>(SyclWorkspace::scratch_allocation(static_cast<size_t>(b.request)));
             b.kv_scratch = static_cast<int64_t>(GrowingScratch::allocation(static_cast<size_t>(b.kv_request)));
             return b;
@@ -6908,7 +6966,7 @@ public:
         const auto held = static_cast<int64_t>(t.bytes.load());  // weights, and what other sessions hold
         const int64_t others = held - ws.bytes();                // all but the workspace
         const auto after = [&](const Bill& x) {  // what the device holds once the bill is reserved
-            return others + x.kv() + x.kv_scratch +
+            return others + x.kv() + x.buffers + x.kv_scratch +
                    ws.bytes_with(static_cast<size_t>(x.arena), static_cast<size_t>(x.request));
         };
         const auto refuse = [&](const std::string& why) {
@@ -6926,7 +6984,9 @@ public:
             fail("sycl: a context of ", context, " tokens (--ctx)", sequences > 1 ? str_cat(" in each of ", sequences,
                  " sequences") : "", " does not fit ", device, " (", gib(total), " GiB): ", gib(others),
                  " GiB in use (weights, media encoders), the KV cache ", gib(b.kv()), " GiB (",
-                 b.growing / context, " bytes a token), a step of ", std::min(largest, context), " tokens over it ",
+                 b.growing / context, " bytes a token)",
+                 b.buffers > 0 ? str_cat(", row buffers ", mib(b.buffers), " MiB") : "",
+                 ", a step of ", std::min(largest, context), " tokens over it ",
                  gib(b.step()), " GiB", ws.bytes() > 0 ? str_cat(" (the device's step memory, which its other ",
                  "sessions share, holds ", gib(ws.bytes()), " GiB)") : "", why, "; at most ", lo * 1024,
                  " tokens fit (or fewer bytes a token, --kv-dtype i8 or turbo4, or a smaller step, --prefill-chunk)");
@@ -6940,6 +7000,9 @@ public:
                 }
             }
             shared_->use(0);
+            for (const auto& [label, attrs] : b.row_buffers) {
+                shared_->buffer(attrs, DType::F32, /*persistent=*/true);
+            }
             shared_->ensure_arena(static_cast<size_t>(b.arena));
             if (b.request > 0) shared_->get(static_cast<size_t>(b.request));
             if (b.kv_request > 0) shared_->kv_scratch.get(static_cast<size_t>(b.kv_request));
@@ -6949,7 +7012,8 @@ public:
         shared_->staging.ensure(static_cast<size_t>(b.staging));
         log::info("sycl: reserved the KV cache of ", context, " tokens",
                   sequences > 1 ? str_cat(" for each of ", sequences, " sequences") : "", " (", gib(b.kv()),
-                  " GiB) and a step's ", gib(b.step()),
+                  " GiB)", b.buffers > 0 ? str_cat(", row buffers ", mib(b.buffers), " MiB") : "",
+                  " and a step's ", gib(b.step()),
                   " GiB (the device's step memory, shared by its sessions: ", gib(ws.bytes()), " GiB); ",
                   gib(total - static_cast<int64_t>(t.bytes.load())), " GiB of ", device, " left; ",
                   mib(static_cast<int64_t>(shared_->staging.bytes())), " MiB of pinned host memory for a step's ",

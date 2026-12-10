@@ -510,6 +510,94 @@ inline void buffers(const Env& env) {
     CHECK(all_close(out.at("rows"), Tensor64({2, 5, 6}), env.atol, env.rtol));  // a new buffer: zeros
 }
 
+// Row-indexed buffers (BufferScatter / BufferGather): exact f32 storage even in f16 sessions, dropped negative rows,
+// survival across release_scratch and sequence switches, segmented scatter/gather across sequences, aligned (width % 4
+// == 0) and unaligned widths.
+inline void row_buffers(const Env& env) {
+    for (const int64_t width : {16, 10}) {
+        CAPTURE(width);
+        const Dims shape{12, width};
+        auto writer = std::make_unique<Graph>();
+        writer->allow_segments();
+        const Value wx = writer->input("x", DType::F32, {kT, width});
+        const Value wr = writer->input("rows", DType::I32, {kT});
+        writer->buffer_scatter("ring", shape, wx, wr);
+        writer->output("echo", wx);  // segmented output with kT first; BufferScatter is not an output
+        writer->validate();
+
+        auto reader = std::make_unique<Graph>();
+        reader->allow_segments();
+        const Value rr = reader->input("rows", DType::I32, {kT});
+        reader->output("out", reader->buffer_gather("ring", shape, rr));
+        reader->validate();
+
+        auto static_rw = std::make_unique<Graph>();
+        const Value sr = static_rw->input("rows", DType::I32, {1});
+        const Value sx = static_rw->input("x", DType::F32, {1, width});
+        static_rw->output("written", static_rw->buffer_scatter("ring", shape, sx, sr));
+        static_rw->validate();
+
+        const Graph* programs[] = {writer.get(), reader.get(), static_rw.get()};
+        const auto session = env.compile(programs, MemoryWeights{}, 0, 2);
+        const auto ints = [](std::vector<int32_t> v) {
+            const auto n = static_cast<int64_t>(v.size());
+            return HostTensor::from_vector(DType::I32, {n}, std::move(v));
+        };
+        // Values with low mantissa bits that f16 would round: must come back bit-identical in f32.
+        auto make_rows = [&](int64_t n, float base) {
+            std::vector<float> v(static_cast<size_t>(n * width));
+            for (int64_t i = 0; i < n * width; ++i) {
+                v[static_cast<size_t>(i)] = base + static_cast<float>(i) * 1.0001234e-4f + 0.1234567f;
+            }
+            return HostTensor::from_vector(DType::F32, {n, width}, std::move(v));
+        };
+        std::vector<float> expected(static_cast<size_t>(12 * width), 0.0f);
+        auto record = [&](const HostTensor& x, const std::vector<int32_t>& rows) {
+            for (size_t r = 0; r < rows.size(); ++r) {
+                if (rows[r] < 0) continue;
+                std::copy_n(x.data<float>() + static_cast<int64_t>(r) * width, width,
+                            expected.data() + static_cast<int64_t>(rows[r]) * width);
+            }
+        };
+
+        // Scatter with some negative (dropped) indices, on sequence 0.
+        const HostTensor batch1 = make_rows(4, 1.0f);
+        const std::vector<int32_t> idx1{2, -1, 5, 0};
+        TensorMap out;
+        session->run(0, {{"x", batch1}, {"rows", ints(idx1)}}, out);
+        record(batch1, idx1);
+
+        // Static R = 1 scatter on sequence 1 (session-wide buffer survives use()).
+        session->use(1);
+        const HostTensor one = make_rows(1, 3.0f);
+        session->run(2, {{"x", one}, {"rows", ints({9})}}, out);
+        CHECK(out.at("written").data<int32_t>()[0] == 0);
+        record(one, {9});
+
+        // Release scratch: persistent row-indexed buffer MUST survive intact.
+        session->release_scratch();
+
+        // Segmented scatter across sequence 0 and sequence 1 (overwrite slot 5, write 7 and 11, drop -1).
+        const HostTensor batch2 = make_rows(4, 5.0f);
+        const std::vector<int32_t> idx2{7, -1, 5, 11};
+        const Segment segs[] = {{0, 2}, {1, 2}};
+        session->run_segments(0, segs, {{"x", batch2}, {"rows", ints(idx2)}}, out, {});
+        record(batch2, idx2);
+
+        // Segmented gather of written, overwritten, untouched (0), and cross-sequence slots: exact bit match.
+        const std::vector<int32_t> query{0, 2, 3, 5, 7, 9, 11};
+        const Segment qsegs[] = {{0, 4}, {1, 3}};
+        session->run_segments(1, qsegs, {{"rows", ints(query)}}, out, {});
+        const HostTensor& got = out.at("out");
+        REQUIRE(got.shape() == Dims{static_cast<int64_t>(query.size()), width});
+        for (size_t r = 0; r < query.size(); ++r) {
+            const float* g = got.data<float>() + static_cast<int64_t>(r) * width;
+            const float* e = expected.data() + static_cast<int64_t>(query[r]) * width;
+            CHECK(std::memcmp(g, e, static_cast<size_t>(width) * sizeof(float)) == 0);
+        }
+    }
+}
+
 // Attention after a cache (AttentionAttrs::after_cache): a writer keys a prefix into a slot once, a reader attends to
 // that prefix and its step's own keys, every key visible, run again and again over the same prefix (a denoising
 // loop's flow steps) and over two sequences' prefixes; with a bias over the cache's rows; and causal over the step's

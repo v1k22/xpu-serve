@@ -14,23 +14,39 @@ namespace xs::split {
 
 namespace {
 
+// A BufferScatter mirror forwarded after its writing stage runs.
+struct PartMirror {
+    size_t target_device = 0;
+    size_t program = 0;  // the helper scatter program on target_device
+    std::string x_source;
+    std::string rows_source;
+    bool x_from_output = false;
+    bool rows_from_output = false;
+};
+
 // A stage as its device's session runs it.
 struct Part {
     size_t device = 0;
     size_t program = 0;                // in its device's session
     bool writes = false;               // appends to state slots
+    bool writes_buffer = false;        // writes a session buffer
     bool fixed = false;                // keeps conv or recurrent state
     std::vector<std::string> inputs;   // the program's inputs it reads
     std::vector<std::string> fed;      // the values earlier parts hand it
     std::vector<std::string> outputs;  // the program's outputs it gives
     std::vector<std::string> hands;    // the values it hands later parts
+    std::vector<PartMirror> mirrors;
+    std::set<std::string> mirror_outputs;
 };
 
 class SplitSession final : public Session {
 public:
     SplitSession(std::vector<std::unique_ptr<Session>> sessions, std::vector<std::vector<Part>> parts,
-                 std::vector<std::vector<Stage>> stages)
-        : sessions_(std::move(sessions)), parts_(std::move(parts)), stages_(std::move(stages)) {
+                 std::vector<std::vector<Stage>> stages, std::vector<std::unique_ptr<graph::Graph>> mirror_graphs)
+        : sessions_(std::move(sessions)),
+          parts_(std::move(parts)),
+          stages_(std::move(stages)),
+          mirror_graphs_(std::move(mirror_graphs)) {
         for (const std::vector<Part>& program : parts_) {
             std::set<std::string>& names = outputs_.emplace_back();
             for (const Part& part : program)
@@ -179,8 +195,11 @@ private:
             for (const std::string& name : part.hands) {
                 if (wanted.count(name)) ask[s].push_back(name);
             }
-            runs[s] = part.writes || !ask[s].empty();
-            if (runs[s]) wanted.insert(part.fed.begin(), part.fed.end());
+            runs[s] = part.writes || part.writes_buffer || !ask[s].empty();
+            if (runs[s]) {
+                for (const std::string& name : part.mirror_outputs) ask[s].push_back(name);
+                wanted.insert(part.fed.begin(), part.fed.end());
+            }
         }
         TensorMap handed;
         std::vector<std::pair<const Part*, int64_t>> done;  // parts that wrote state, and their tokens before
@@ -205,7 +224,42 @@ private:
                     session.run_segments(part.program, segments, in, out, ask_part);
                 }
                 if (part.writes) done.emplace_back(&part, before);
+                for (const PartMirror& m : part.mirrors) {
+                    const auto fetch_src = [&](const std::string& name, bool from_out) -> const HostTensor& {
+                        if (from_out) return out.at(name);
+                        if (const auto it = handed.find(name); it != handed.end()) return it->second;
+                        return inputs.at(name);
+                    };
+                    const HostTensor& x = fetch_src(m.x_source, m.x_from_output);
+                    const HostTensor& rows = fetch_src(m.rows_source, m.rows_from_output);
+                    const int64_t r_count = rows.dim(0);
+                    const int32_t* idx = rows.data<int32_t>();
+                    int64_t keep = 0;
+                    for (int64_t r = 0; r < r_count; ++r) keep += idx[r] >= 0 ? 1 : 0;
+                    if (keep == 0) continue;
+                    TensorMap min_in, min_out;
+                    if (keep == r_count) {
+                        min_in["x"] = x;
+                        min_in["rows"] = rows;
+                    } else {
+                        Dims xs = x.shape();
+                        xs[0] = keep;
+                        const int64_t width = x.numel() / r_count;
+                        HostTensor mx(DType::F32, xs);
+                        HostTensor mr(DType::I32, {keep});
+                        int64_t dst = 0;
+                        for (int64_t r = 0; r < r_count; ++r) {
+                            if (idx[r] < 0) continue;
+                            std::copy_n(x.data<float>() + r * width, width, mx.data<float>() + dst * width);
+                            mr.data<int32_t>()[dst++] = idx[r];
+                        }
+                        min_in["x"] = std::move(mx);
+                        min_in["rows"] = std::move(mr);
+                    }
+                    sessions_[m.target_device]->run(m.program, min_in, min_out, {});
+                }
                 for (auto& [name, t] : out) {
+                    if (part.mirror_outputs.count(name)) continue;
                     if (std::find(part.hands.begin(), part.hands.end(), name) != part.hands.end()) {
                         handed[name] = std::move(t);
                     } else if (only.empty() || asked_for.count(name)) {
@@ -239,6 +293,7 @@ private:
     std::vector<std::unique_ptr<Session>> sessions_;  // by device
     std::vector<std::vector<Part>> parts_;            // by program, in order
     std::vector<std::vector<Stage>> stages_;          // the graphs the sessions were compiled from
+    std::vector<std::unique_ptr<graph::Graph>> mirror_graphs_;
     std::vector<std::set<std::string>> outputs_;      // by program, the outputs it gives
     size_t last_program_ = 0;                         // the program of the last run (fetch)
 };
@@ -252,6 +307,8 @@ std::unique_ptr<Session> compile(Backend& backend, std::span<const graph::Graph*
     std::vector<std::vector<const graph::Graph*>> graphs(devices);
     std::vector<std::vector<int64_t>> steps(devices);
     std::vector<std::vector<Part>> parts(programs.size());
+    std::vector<std::unique_ptr<graph::Graph>> mirror_graphs;
+    std::map<std::pair<size_t, std::string>, size_t> mirror_prog;  // (target_device, label) -> program index
     for (size_t p = 0; p < stages.size(); ++p) {
         std::set<std::string> handed;  // by the parts before
         for (const Stage& st : stages[p]) {
@@ -259,14 +316,20 @@ std::unique_ptr<Session> compile(Backend& backend, std::span<const graph::Graph*
             part.device = st.device;
             part.program = graphs[st.device].size();
             part.writes = st.writes;
+            part.writes_buffer = st.writes_buffer;
             part.fixed = st.graph.has_fixed_state();
             for (const graph::Value v : st.graph.inputs()) {
                 const std::string& name = std::get<graph::InputAttrs>(st.graph.node(v).attrs).name;
                 (handed.count(name) ? part.fed : part.inputs).push_back(name);
             }
             part.hands = st.hands;
+            for (const BufferMirror& m : st.mirrors) {
+                if (m.x_from_output) part.mirror_outputs.insert(m.x_source);
+                if (m.rows_from_output) part.mirror_outputs.insert(m.rows_source);
+            }
             for (const graph::GraphOutput& o : st.graph.outputs()) {
-                if (std::find(st.hands.begin(), st.hands.end(), o.name) == st.hands.end()) {
+                if (std::find(st.hands.begin(), st.hands.end(), o.name) == st.hands.end() &&
+                    !part.mirror_outputs.count(o.name)) {
                     part.outputs.push_back(o.name);
                 }
             }
@@ -274,6 +337,33 @@ std::unique_ptr<Session> compile(Backend& backend, std::span<const graph::Graph*
             graphs[st.device].push_back(&st.graph);
             steps[st.device].push_back(p < options.max_step_tokens.size() ? options.max_step_tokens[p] : 0);
             parts[p].push_back(std::move(part));
+        }
+    }
+    // Helper scatter programs on target devices that read a row-indexed buffer written on another device.
+    for (size_t p = 0; p < stages.size(); ++p) {
+        const int64_t step = p < options.max_step_tokens.size() ? options.max_step_tokens[p] : 0;
+        for (size_t s = 0; s < stages[p].size(); ++s) {
+            for (const BufferMirror& m : stages[p][s].mirrors) {
+                auto [it, fresh] = mirror_prog.emplace(std::pair{m.target_device, m.label},
+                                                       graphs[m.target_device].size());
+                if (fresh) {
+                    auto mg = std::make_unique<graph::Graph>();
+                    Dims x_shape = m.shape;
+                    x_shape[0] = graph::kT;
+                    const graph::Value mx = mg->input("x", DType::F32, x_shape);
+                    const graph::Value mr = mg->input("rows", DType::I32, {graph::kT});
+                    mg->output("written", mg->buffer_scatter(m.label, m.shape, mx, mr));
+                    mg->validate();
+                    graphs[m.target_device].push_back(mg.get());
+                    steps[m.target_device].push_back(std::min(step, m.shape[0]));
+                    mirror_graphs.push_back(std::move(mg));
+                } else {
+                    steps[m.target_device][it->second] =
+                        std::max(steps[m.target_device][it->second], std::min(step, m.shape[0]));
+                }
+                parts[p][s].mirrors.push_back(
+                    {m.target_device, it->second, m.x_source, m.rows_source, m.x_from_output, m.rows_from_output});
+            }
         }
     }
     std::vector<std::unique_ptr<Session>> sessions;
@@ -287,7 +377,8 @@ std::unique_ptr<Session> compile(Backend& backend, std::span<const graph::Graph*
         log::info("split: compiled ", graphs[d].size(), " stages on ", plan.devices[d], " in ",
                   static_cast<int>(timer.elapsed_ms()), " ms");
     }
-    return std::make_unique<SplitSession>(std::move(sessions), std::move(parts), std::move(stages));
+    return std::make_unique<SplitSession>(std::move(sessions), std::move(parts), std::move(stages),
+                                          std::move(mirror_graphs));
 }
 
 }  // namespace xs::split

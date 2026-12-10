@@ -47,6 +47,43 @@ TEST_SUITE("device programs" * doctest::skip(!dev::enabled())) {
     TEST_CASE("buffers: rows a run writes, windows a later run of another program reads; freed with the scratch") {
         xs::test::session::buffers(device_env());
     }
+    TEST_CASE("row-indexed buffers: exact f32 scatter/gather, drops, segments, survives release_scratch") {
+        xs::test::session::row_buffers(device_env());
+    }
+    TEST_CASE("row-indexed buffers: billed and allocated at reserve, kept across release_scratch") {
+        xs::graph::Graph g;
+        const xs::Dims shape{4096, 1024};  // 16 MiB f32
+        const xs::graph::Value x = g.input("x", xs::DType::F32, {xs::graph::kT, 1024});
+        const xs::graph::Value r = g.input("rows", xs::DType::I32, {xs::graph::kT});
+        g.buffer_scatter("billed", shape, x, r);
+        g.output("y", g.buffer_gather("billed", shape, r));
+        const xs::graph::Graph* programs[] = {&g};
+        xs::SessionOptions o = dev::options(64);
+        o.max_step_tokens = {8};
+        const auto s = dev::backend().compile(programs, xs::test::MemoryWeights{}, o);
+        const int64_t free_after_reserve = s->free_device_bytes();
+        CHECK(free_after_reserve > 0);
+        // Running a step allocates nothing new (buffer was already allocated in reserve).
+        xs::TensorMap in, out;
+        in["x"] = xs::HostTensor::from_vector(xs::DType::F32, {2, 1024}, std::vector<float>(2048, 1.25f));
+        in["rows"] = xs::HostTensor::from_vector(xs::DType::I32, {2}, std::vector<int32_t>{10, 2000});
+        s->run(0, in, out);
+        CHECK(s->free_device_bytes() == free_after_reserve);
+        CHECK(out.at("y").data<float>()[0] == 1.25f);
+        // release_scratch frees workspace/arena but keeps the billed row buffer alive.
+        s->release_scratch();
+        CHECK(s->free_device_bytes() >= free_after_reserve);
+        // A second session requesting an impossibly huge row buffer is refused at compile time.
+        xs::graph::Graph huge;
+        const xs::Dims huge_shape{int64_t{1} << 22, 4096};  // 64 GiB f32
+        const xs::graph::Value hx = huge.input("x", xs::DType::F32, {xs::graph::kT, 4096});
+        const xs::graph::Value hr = huge.input("rows", xs::DType::I32, {xs::graph::kT});
+        huge.buffer_scatter("huge", huge_shape, hx, hr);
+        huge.output("y", huge.buffer_gather("huge", huge_shape, hr));
+        const xs::graph::Graph* huge_programs[] = {&huge};
+        CHECK_THROWS_WITH_AS(dev::backend().compile(huge_programs, xs::test::MemoryWeights{}, o),
+                             doctest::Contains("row buffers"), xs::Error);
+    }
     TEST_CASE("attention after a cache: a prefix keyed once, read with each step's own keys, over two sequences") {
         xs::test::session::after_cache(device_env());
         xs::test::session::after_cache(device_env(), 128);

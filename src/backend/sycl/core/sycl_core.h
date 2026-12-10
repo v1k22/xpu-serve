@@ -100,6 +100,12 @@ void buffer_read_rows(sycl::queue& q, const B* buf, float* out, int64_t outer, i
 template <typename B>
 void buffer_write_rows(sycl::queue& q, const float* x, B* buf, int64_t outer, int64_t n, int64_t dim, int64_t inner,
                        const int32_t* place);
+// Row-indexed exact buffers (BufferScatter / BufferGather): x [r_count, width] <-> buf [dim, width] (f32),
+// row r addressed by rows[r] (scatter drops rows[r] < 0; out-of-range gather reads 0).
+void buffer_scatter_rows(sycl::queue& q, const float* x, float* buf, int64_t r_count, int64_t dim, int64_t width,
+                         const int32_t* rows);
+void buffer_gather_rows(sycl::queue& q, const float* buf, float* out, int64_t r_count, int64_t dim, int64_t width,
+                        const int32_t* rows);
 
 // Concat as one copy kernel: `outer` rows, each the parts' rows (part k: bytes[k] from src[k] + o * bytes[k]) laid end
 // to end in `out`. Up to kConcatParts parts.

@@ -99,6 +99,9 @@ enum class OpKind : uint8_t {
     BufferWrite, // (x, place [3] i32) -> [1] i32 (nothing in it): x's rows [place[0], place[0] + place[1]) along
                  // BufferAttrs::axis into the session's buffer from its row place[2]; see below
     BufferRead,  // (at [1] i32) -> the buffer's BufferAttrs::rows rows along its axis from row at[0], f32; see below
+    BufferScatter, // (x [R, ...], rows [R] i32) -> [1] i32 (nothing in it): row r of x into row rows[r] of the
+                   // session's exact buffer (rows[r] < 0 dropped); R may be kT; see below
+    BufferGather,  // (rows [R] i32) -> [R, ...] f32: row r from row rows[r] of the session's exact buffer; R may be kT
     Snake,       // (x, alpha [C], beta [C]) -> x + beta[c] sin(alpha[c] x)^2, c the index along AxisAttrs::axis (of
                  // static size C): DAC's Snake activation (beta = 1 / (alpha + 1e-9) there), f32
     Sample,      // (logits [R, N] f32, draws [R, 4] f32) -> [R] i32: a token of each row drawn as the host's Sampler
@@ -154,6 +157,13 @@ enum class OpKind : uint8_t {
 // through the host (an image decoder's stages, a window of rows a run). A new buffer holds zeros; rows a write leaves
 // out keep what they held. The rows a node names (from the run's i32 inputs) must lie inside the buffer and the
 // value. Every node of a label agrees on its shape and axis.
+//
+// Row-indexed buffers (BufferScatter, BufferGather): the same session-wide tensor of BufferAttrs::shape (rows along
+// axis 0), addressed row by row through an i32 vector `rows [R]` (R static > 0 or kT). BufferScatter writes row r of x
+// into buffer row rows[r] (rows[r] < 0 is dropped; distinct rows in one scatter target distinct buffer rows);
+// BufferGather reads row rows[r] into output row r. Stored in the exact value dtype (f32), kept across
+// Session::release_scratch, billed with the session's reservation, and allowed in graphs of segments when R is kT
+// (each row is independent). A label is either slice-addressed (Write/Read) or row-indexed (Scatter/Gather), not both.
 
 // Conv2d (torch.nn.functional.conv2d: cross-correlation, NCHW): with x zero-padded by Conv2dAttrs::pad,
 // out[n, o, i, j] = b[o] + sum over c in o's group, u < KH, v < KW of
@@ -444,6 +454,10 @@ public:
     // buffer's first row); and `rows` rows from at [1] i32.
     Value buffer_write(const std::string& label, Dims shape, int axis, Value x, Value place);
     Value buffer_read(const std::string& label, Dims shape, int axis, int64_t rows, Value at);
+    // Row-indexed exact buffers (axis 0, kept across release_scratch, allowed in segmented graphs when R is kT):
+    // x [R, ...] f32 and rows [R] i32 (rows[r] < 0 dropped).
+    Value buffer_scatter(const std::string& label, Dims shape, Value x, Value rows);
+    Value buffer_gather(const std::string& label, Dims shape, Value rows);
     Value div(Value a, Value b);
     Value softmax(Value x);
     std::pair<Value, Value> topk(Value x, int64_t k);  // (values, indices)

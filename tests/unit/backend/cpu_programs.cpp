@@ -42,6 +42,9 @@ TEST_SUITE("cpu-ref programs") {
     TEST_CASE("buffers: rows a run writes, windows a later run of another program reads; freed with the scratch") {
         xs::test::session::buffers(cpu_env());
     }
+    TEST_CASE("row-indexed buffers: exact f32 scatter/gather, drops, segments, survives release_scratch") {
+        xs::test::session::row_buffers(cpu_env());
+    }
     TEST_CASE("attention after a cache: a prefix keyed once, read with each step's own keys, over two sequences") {
         xs::test::session::after_cache(cpu_env());
         xs::test::session::after_cache(cpu_env(), 128);

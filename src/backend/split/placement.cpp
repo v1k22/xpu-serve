@@ -94,6 +94,8 @@ std::string state_key(const Graph& g, const Node& n) {
                    g.recurrent_slots()[static_cast<size_t>(std::get<graph::StateAttrs>(n.attrs).slot)].label;
         case OpKind::BufferWrite:
         case OpKind::BufferRead:
+        case OpKind::BufferScatter:
+        case OpKind::BufferGather:
             return "buffer:" + std::get<graph::BufferAttrs>(n.attrs).label;
         default:
             return {};
@@ -152,6 +154,8 @@ bool writes_state(OpKind k) {
     return k == OpKind::KvCache || k == OpKind::CausalConv || k == OpKind::DynamicConv || k == OpKind::GatedDelta;
 }
 
+bool writes_buffer(OpKind k) { return k == OpKind::BufferWrite || k == OpKind::BufferScatter; }
+
 bool reads_cache(const Graph& g, Value v) {  // a value of a KV cache's length: the cache itself, or made from it
     const Dims& shape = g.type(v).shape;
     return std::find(shape.begin(), shape.end(), graph::kL) != shape.end();
@@ -170,7 +174,23 @@ std::vector<std::vector<Stage>> place(std::span<const Graph* const> programs, co
     XS_CHECK(plan.head < plan.devices.size() && plan.encoders < plan.devices.size(), "split: no device ", plan.head,
              " for the head or ", plan.encoders, " for the encoders");
     const std::vector<std::vector<int>> owner = owners(programs, plan);
-    std::map<std::string, size_t> state_device;  // every slot and buffer on one device
+    std::map<std::string, std::set<size_t>> buffer_readers;  // row-indexed buffer label -> devices reading it
+    std::map<std::string, Dims> buffer_shapes;
+    for (size_t p = 0; p < programs.size(); ++p) {
+        const Graph& g = *programs[p];
+        for (size_t i = 0; i < g.nodes().size(); ++i) {
+            const Node& n = g.nodes()[i];
+            if (n.kind != OpKind::BufferScatter && n.kind != OpKind::BufferGather) continue;
+            const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+            const auto [it, fresh] = buffer_shapes.emplace(b.label, b.shape);
+            XS_CHECK(fresh || it->second == b.shape, "split: buffer '", b.label, "' has shape ",
+                     dims_to_string(it->second), " and ", dims_to_string(b.shape));
+            if (n.kind == OpKind::BufferGather && owner[p][i] >= 0) {
+                buffer_readers[b.label].insert(static_cast<size_t>(owner[p][i]));
+            }
+        }
+    }
+    std::map<std::string, size_t> state_device;  // every slot and slice buffer on one device
     std::vector<std::vector<Stage>> out(programs.size());
     for (size_t p = 0; p < programs.size(); ++p) {
         const Graph& g = *programs[p];
@@ -188,7 +208,10 @@ std::vector<std::vector<Stage>> place(std::span<const Graph* const> programs, co
             }
             members.back().push_back(static_cast<int32_t>(i));
             stage_of[i] = static_cast<int>(members.size() - 1);
-            if (const std::string key = state_key(g, nodes[i]); !key.empty() && nodes[i].kind != OpKind::KvRead) {
+            const OpKind kind = nodes[i].kind;
+            if (const std::string key = state_key(g, nodes[i]);
+                !key.empty() && kind != OpKind::KvRead && kind != OpKind::BufferScatter &&
+                kind != OpKind::BufferGather) {
                 const auto [it, fresh] = state_device.emplace(key, device.back());
                 if (!fresh && it->second != device.back()) {
                     fail("split: state '", key, "' would be on ", plan.devices[it->second], " and on ",
@@ -201,7 +224,9 @@ std::vector<std::vector<Stage>> place(std::span<const Graph* const> programs, co
         std::vector<std::vector<graph::GraphOutput>> gives(members.size());
         std::vector<std::vector<std::string>> hands(members.size());
         std::vector<std::set<std::pair<int32_t, int32_t>>> handed(members.size());
+        std::vector<std::vector<BufferMirror>> mirrors(members.size());
         for (size_t s = 0; s < members.size(); ++s) {
+            std::set<std::string> mirror_outs;
             for (const int32_t i : members[s]) {
                 for (const Value& in : nodes[static_cast<size_t>(i)].inputs) {
                     const int from = stage_of[static_cast<size_t>(in.node)];
@@ -218,6 +243,37 @@ std::vector<std::vector<Stage>> place(std::span<const Graph* const> programs, co
                         hands[static_cast<size_t>(from)].push_back(Graph::cut_input(in));
                     }
                 }
+                const Node& n = nodes[static_cast<size_t>(i)];
+                if (n.kind != OpKind::BufferScatter) continue;
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                const auto rit = buffer_readers.find(b.label);
+                if (rit == buffer_readers.end()) continue;
+                const auto resolve = [&](Value v, std::string suffix, bool& from_output) -> std::string {
+                    const Node& vn = nodes[static_cast<size_t>(v.node)];
+                    if (vn.kind == OpKind::Input) {
+                        from_output = false;
+                        return std::get<graph::InputAttrs>(vn.attrs).name;
+                    }
+                    const int from = stage_of[static_cast<size_t>(v.node)];
+                    if (from >= 0 && from != static_cast<int>(s)) {
+                        from_output = false;
+                        return Graph::cut_input(v);
+                    }
+                    from_output = true;
+                    const std::string name = str_cat("__mirror.", i, ".", suffix);
+                    if (mirror_outs.insert(name).second) gives[s].push_back({name, v});
+                    return name;
+                };
+                for (const size_t d2 : rit->second) {
+                    if (d2 == device[s]) continue;
+                    BufferMirror m;
+                    m.label = b.label;
+                    m.shape = b.shape;
+                    m.target_device = d2;
+                    m.x_source = resolve(n.inputs[0], "x", m.x_from_output);
+                    m.rows_source = resolve(n.inputs[1], "rows", m.rows_from_output);
+                    mirrors[s].push_back(std::move(m));
+                }
             }
         }
         for (const graph::GraphOutput& o : g.outputs()) {
@@ -231,9 +287,12 @@ std::vector<std::vector<Stage>> place(std::span<const Graph* const> programs, co
             st.device = device[s];
             st.graph = g.part(members[s], gives[s]);
             st.hands = std::move(hands[s]);
+            st.mirrors = std::move(mirrors[s]);
             st.graph.validate();
             st.writes = std::any_of(st.graph.nodes().begin(), st.graph.nodes().end(),
                                     [](const Node& n) { return writes_state(n.kind); });
+            st.writes_buffer = std::any_of(st.graph.nodes().begin(), st.graph.nodes().end(),
+                                           [](const Node& n) { return writes_buffer(n.kind); });
             out[p].push_back(std::move(st));
         }
     }

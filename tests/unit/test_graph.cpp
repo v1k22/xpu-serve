@@ -425,6 +425,44 @@ TEST_CASE("buffers: a static shape and axis a label, the rows read inside it; no
     CHECK_THROWS_WITH_AS(seg.validate(), doctest::Contains("keeps no buffer"), xs::Error);
 }
 
+TEST_CASE("row-indexed buffers: scatter and gather with static or kT rows, allowed in segments when kT") {
+    const Dims shape{16, 8};
+    Graph g;
+    const Value x = g.input("x", DType::F32, {kT, 8});
+    const Value rows = g.input("rows", DType::I32, {kT});
+    const Value one = g.input("one", DType::I32, {1});
+    const Value gathered = g.buffer_gather("mtp.rows", shape, rows);
+    CHECK(g.type(gathered).shape == Dims{kT, 8});
+    CHECK(g.type(g.buffer_scatter("mtp.rows", shape, x, rows)).dtype == DType::I32);
+    CHECK(g.type(g.buffer_gather("mtp.rows", shape, one)).shape == Dims{1, 8});
+    CHECK_THROWS_AS(g.buffer_scatter("mtp.rows", shape, x, one), xs::Error);        // R mismatch
+    CHECK_THROWS_AS(g.buffer_scatter("mtp.rows", {16, 4}, x, rows), xs::Error);     // width mismatch
+    CHECK_THROWS_AS(g.buffer_gather("mtp.rows", {kT, 8}, rows), xs::Error);         // symbolic buffer shape
+    CHECK_THROWS_AS(g.buffer_gather("mtp.rows", shape, x), xs::Error);              // non-i32 rows
+    g.output("y", gathered);
+    g.validate();
+
+    // Mixing slice-addressed and row-indexed ops on one label is refused.
+    g.output("bad", g.buffer_read("mtp.rows", shape, 0, 2, one));
+    CHECK_THROWS_WITH_AS(g.validate(), doctest::Contains("buffer 'mtp.rows'"), xs::Error);
+
+    // Allowed in segmented graphs when R is kT.
+    Graph seg;
+    seg.allow_segments();
+    const Value sx = seg.input("x", DType::F32, {kT, 8});
+    const Value srows = seg.input("rows", DType::I32, {kT});
+    seg.buffer_scatter("ring", shape, sx, srows);
+    seg.output("y", seg.buffer_gather("ring", shape, srows));
+    seg.validate();
+
+    // Static R in a segmented graph is refused.
+    Graph bad_seg;
+    bad_seg.allow_segments();
+    const Value fixed = bad_seg.constant(HostTensor::from_vector(DType::I32, {1}, std::vector<int32_t>{0}));
+    bad_seg.output("y", bad_seg.buffer_gather("ring", shape, fixed));
+    CHECK_THROWS_WITH_AS(bad_seg.validate(), doctest::Contains("one row per token"), xs::Error);
+}
+
 TEST_CASE("min_tokens: at least 1, kept by rewritten and extracted") {
     Graph g;
     const Value x = g.input("x", DType::F32, {kT, 4});

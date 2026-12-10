@@ -108,8 +108,13 @@ struct FixedSlotState {  // a conv or recurrent slot
 struct SharedState {
     std::vector<KvSlotState> kv;
     std::vector<FixedSlotState> fixed;
-    std::map<std::string, HostTensor> buffers;  // graph.h's buffers, by label (f32)
 };
+struct SessionBuffer {
+    HostTensor data;
+    int axis = 0;
+    bool persistent = false;
+};
+using BufferMap = std::map<std::string, SessionBuffer>;
 
 // Rows of a [outer, rows, inner] view: `count` from `from` of x to `to` of y.
 void copy_axis_rows(const HostTensor& x, int64_t from, HostTensor& y, int64_t to, int64_t count, size_t axis) {
@@ -134,12 +139,14 @@ void copy_axis_rows(const HostTensor& x, int64_t from, HostTensor& y, int64_t to
 class CpuProgram {
   public:
     CpuProgram(graph::Graph graph, std::vector<HostTensor> leaves, std::shared_ptr<cpu_ref::ThreadPool> pool,
-               SharedState& shared, int64_t max_context, quant::KvFormats kv, int64_t rewind_tokens)
+               SharedState& shared, BufferMap& buffers, int64_t max_context, quant::KvFormats kv,
+               int64_t rewind_tokens)
         : graph_(std::move(graph)),
           leaves_(std::move(leaves)),
           last_use_(graph_.nodes().size(), 0),
           pool_(std::move(pool)),
           shared_(shared),
+          buffers_(buffers),
           max_context_(max_context),
           kv_format_(kv),
           rewind_tokens_(rewind_tokens) {
@@ -454,21 +461,26 @@ class CpuProgram {
             return values[static_cast<size_t>(v.node)][static_cast<size_t>(v.index)];
         };
         const auto f32 = [&](size_t k) { return as_f32(in(k)); };
-        const auto buffer = [&](const graph::BufferAttrs& b) -> HostTensor& {
-            auto [it, fresh] = shared_.buffers.try_emplace(b.label);
+        const auto buffer = [&](const graph::BufferAttrs& b, bool persistent) -> HostTensor& {
+            auto [it, fresh] = buffers_.try_emplace(b.label);
             if (fresh) {
-                it->second = HostTensor(DType::F32, b.shape);
-                std::fill_n(it->second.data<float>(), it->second.numel(), 0.0f);
+                it->second.data = HostTensor(DType::F32, b.shape);
+                it->second.axis = b.axis;
+                it->second.persistent = persistent;
+                std::fill_n(it->second.data.data<float>(), it->second.data.numel(), 0.0f);
             }
-            XS_CHECK(it->second.shape() == b.shape, "cpu-ref: buffer '", b.label, "' is ",
-                     dims_to_string(it->second.shape()), ", node ", i, " takes it as ", dims_to_string(b.shape));
-            return it->second;
+            XS_CHECK(it->second.data.shape() == b.shape && it->second.axis == b.axis &&
+                         it->second.persistent == persistent,
+                     "cpu-ref: buffer '", b.label, "' is ", dims_to_string(it->second.data.shape()),
+                     " along axis ", it->second.axis, ", node ", i, " takes it as ", dims_to_string(b.shape),
+                     " along axis ", b.axis);
+            return it->second.data;
         };
         switch (n.kind) {
             case OpKind::BufferWrite: {
                 const auto& b = std::get<graph::BufferAttrs>(n.attrs);
                 const int32_t* p = in(1).data<int32_t>();
-                copy_axis_rows(f32(0), p[0], buffer(b), p[2], p[1], static_cast<size_t>(b.axis));
+                copy_axis_rows(f32(0), p[0], buffer(b, false), p[2], p[1], static_cast<size_t>(b.axis));
                 return {HostTensor::from_vector(DType::I32, {1}, std::vector<int32_t>{0})};
             }
             case OpKind::BufferRead: {
@@ -476,7 +488,37 @@ class CpuProgram {
                 Dims shape = b.shape;
                 shape[static_cast<size_t>(b.axis)] = b.rows;
                 HostTensor out(DType::F32, shape);
-                copy_axis_rows(buffer(b), in(0).data<int32_t>()[0], out, 0, b.rows, static_cast<size_t>(b.axis));
+                copy_axis_rows(buffer(b, false), in(0).data<int32_t>()[0], out, 0, b.rows, static_cast<size_t>(b.axis));
+                return {out};
+            }
+            case OpKind::BufferScatter: {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                const HostTensor x = f32(0);
+                const HostTensor& rows = in(1);
+                HostTensor& buf = buffer(b, true);
+                const int64_t r_count = x.dim(0), dim = b.shape[0], width = buf.numel() / dim;
+                const int32_t* idx = rows.data<int32_t>();
+                for (int64_t r = 0; r < r_count; ++r) {
+                    if (idx[r] < 0) continue;
+                    XS_CHECK(idx[r] < dim, "cpu-ref: buffer_scatter '", b.label, "' row ", idx[r], " of ", dim);
+                    std::copy_n(x.data<float>() + r * width, width, buf.data<float>() + idx[r] * width);
+                }
+                return {HostTensor::from_vector(DType::I32, {1}, std::vector<int32_t>{0})};
+            }
+            case OpKind::BufferGather: {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                const HostTensor& rows = in(0);
+                const HostTensor& buf = buffer(b, true);
+                const int64_t r_count = rows.dim(0), dim = b.shape[0], width = buf.numel() / dim;
+                Dims shape = b.shape;
+                shape[0] = r_count;
+                HostTensor out(DType::F32, shape);
+                const int32_t* idx = rows.data<int32_t>();
+                for (int64_t r = 0; r < r_count; ++r) {
+                    XS_CHECK(idx[r] >= 0 && idx[r] < dim, "cpu-ref: buffer_gather '", b.label, "' row ", idx[r],
+                             " of ", dim);
+                    std::copy_n(buf.data<float>() + idx[r] * width, width, out.data<float>() + r * width);
+                }
                 return {out};
             }
             case OpKind::Input:
@@ -710,6 +752,7 @@ class CpuProgram {
     std::vector<size_t> last_use_;          // index of the last node reading each node; outputs live to the end
     const std::shared_ptr<cpu_ref::ThreadPool> pool_;
     SharedState& shared_;
+    BufferMap& buffers_;
     const int64_t max_context_;
     const quant::KvFormats kv_format_;  // the cache holds each appended row as the value its format stores
     const int64_t rewind_tokens_;
@@ -723,6 +766,7 @@ class CpuSession final : public Session {
 
     void add(std::unique_ptr<CpuProgram> program) { programs_.push_back(std::move(program)); }
     SharedState& shared() { return shared_; }
+    BufferMap& buffers() { return buffers_; }
 
     void run(size_t program, const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) override {
         held_.clear();  // cpu-ref computes every output: the ones not asked for are kept for fetch
@@ -755,7 +799,11 @@ class CpuSession final : public Session {
         at(program).copy_prefix(stored_[static_cast<size_t>(from)], tokens);
     }
     int64_t current_sequence() const override { return current_; }
-    void release_scratch() override { shared_.buffers.clear(); }
+    void release_scratch() override {
+        for (auto it = buffers_.begin(); it != buffers_.end();) {
+            it = it->second.persistent ? std::next(it) : buffers_.erase(it);
+        }
+    }
     // A step over several sequences runs their segments one after another: the definition of such a step.
     void run_segments(size_t program, std::span<const Segment> segments, const TensorMap& inputs, TensorMap& outputs,
                       std::span<const std::string> only) override {
@@ -783,6 +831,7 @@ class CpuSession final : public Session {
     }
 
     SharedState shared_;  // the current sequence's; before the programs, which refer to it
+    BufferMap buffers_;   // session-wide buffers, by label (never swapped on use())
     std::vector<SharedState> stored_;  // by sequence; the current one's moved into shared_
     int64_t current_ = 0;
     std::vector<std::unique_ptr<CpuProgram>> programs_;
@@ -821,7 +870,7 @@ class CpuBackend final : public Backend {
                 }
             }
             session->add(std::make_unique<CpuProgram>(*graph, std::move(leaves), pool_, session->shared(),
-                                                      options.max_context, options.kv,
+                                                      session->buffers(), options.max_context, options.kv,
                                                       options.rewind_tokens));
         }
         session->hold_sequences(options.sequences);

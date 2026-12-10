@@ -43,14 +43,28 @@ struct Plan {
     std::string describe() const;
 };
 
+// A BufferScatter on a stage whose rows a BufferGather on another device reads: the host forwards the scattered rows
+// to a helper scatter program on `target_device` after the writing stage runs.
+struct BufferMirror {
+    std::string label;
+    Dims shape;
+    size_t target_device = 0;
+    std::string x_source;
+    std::string rows_source;
+    bool x_from_output = false;
+    bool rows_from_output = false;
+};
+
 // A device's part of a program between two hand-overs: its nodes as a program of their own (Graph::part), fed the
 // values earlier parts computed (inputs named Graph::cut_input), giving those later parts read and the program's
 // outputs it computes.
 struct Stage {
     size_t device = 0;
     graph::Graph graph;
-    std::vector<std::string> hands;  // its outputs that later stages are fed
-    bool writes = false;             // appends to state slots (KvCache, CausalConv, DynamicConv, GatedDelta)
+    std::vector<std::string> hands;     // its outputs that later stages are fed
+    std::vector<BufferMirror> mirrors;  // BufferScatters forwarded to readers on other devices
+    bool writes = false;                // appends to state slots (KvCache, CausalConv, DynamicConv, GatedDelta)
+    bool writes_buffer = false;         // writes a session buffer (BufferWrite, BufferScatter)
 };
 
 // Each program as its stages under `plan`, in order. Refuses by name what cannot be split there: a value of a KV

@@ -61,6 +61,8 @@ struct Holdings {
     int64_t layers = 0;
     std::map<std::string, std::set<int64_t>> weights;          // a weight's name -> the keys that read it
     std::map<std::string, std::pair<int64_t, int64_t>> state;  // a slot -> (its key, bytes of every sequence)
+    // Persistent row-indexed buffers (BufferScatter / BufferGather): label -> (keys touching it, f32 bytes).
+    std::map<std::string, std::pair<std::set<int64_t>, int64_t>> buffers;
     std::set<std::pair<int64_t, int64_t>> cache_edges;         // (key, key): a KV cache's value read under another key
     std::set<std::string> encoder_weights;
 };
@@ -156,6 +158,12 @@ Holdings holdings(std::span<const Graph* const> programs, std::span<const Graph*
             if (const int64_t b = state_bytes(g, n, options, largest_step); b > 0) {
                 h.state.emplace(state_key(g, n), std::pair{key[i], b});
             }
+            if (n.kind == OpKind::BufferScatter || n.kind == OpKind::BufferGather) {
+                const auto& b = std::get<graph::BufferAttrs>(n.attrs);
+                auto& entry = h.buffers[b.label];
+                entry.first.insert(key[i]);
+                entry.second = numel(b.shape) * static_cast<int64_t>(sizeof(float));
+            }
         }
     }
     for (const Graph* g : encoders) {
@@ -179,6 +187,11 @@ std::vector<DeviceBill> bill(const Holdings& h, const WeightStore& weights, DTyp
     }
     for (const auto& [label, at] : h.state)
         out[device(at.first)].state += at.second;
+    for (const auto& [label, info] : h.buffers) {
+        std::set<size_t> on;
+        for (const int64_t k : info.first) on.insert(device(k));
+        for (const size_t d : on) out[d].state += info.second;
+    }
     for (const std::string& name : h.encoder_weights) {
         out[plan.encoders].weights += device_bytes(weights.get(name), precision);
     }
@@ -390,6 +403,9 @@ Plan plan(std::span<const Graph* const> programs, std::span<const Graph* const> 
                 }
                 for (const auto& [label, at] : h.state) {
                     if (at.first >= h.layers) fixed[head] += at.second;
+                }
+                for (const auto& [label, info] : h.buffers) {
+                    if (info.first.count(h.layers) > 0) fixed[head] += info.second;
                 }
                 for (const std::string& name : h.encoder_weights) {
                     fixed[enc] += device_bytes(weights.get(name), options.precision);

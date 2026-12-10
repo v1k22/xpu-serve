@@ -71,6 +71,8 @@ std::string_view op_name(OpKind kind) {
         case OpKind::DynamicConv: return "DynamicConv";
         case OpKind::BufferWrite: return "BufferWrite";
         case OpKind::BufferRead: return "BufferRead";
+        case OpKind::BufferScatter: return "BufferScatter";
+        case OpKind::BufferGather: return "BufferGather";
         case OpKind::Snake: return "Snake";
         case OpKind::Sample: return "Sample";
         case OpKind::Candidates: return "Candidates";
@@ -266,6 +268,8 @@ std::vector<char> Graph::weight_only() const {
             case OpKind::GatedDelta:
             case OpKind::BufferWrite:
             case OpKind::BufferRead:
+            case OpKind::BufferScatter:
+            case OpKind::BufferGather:
                 continue;
             default:
                 fixed[i] = std::all_of(n.inputs.begin(), n.inputs.end(),
@@ -642,6 +646,34 @@ Value Graph::buffer_read(const std::string& label, Dims shape, int axis, int64_t
     out[static_cast<size_t>(axis)] = rows;
     return add_node(OpKind::BufferRead, {at}, BufferAttrs{label, std::move(shape), axis, rows},
                     {TensorType{DType::F32, out}}, "buffer_read");
+}
+
+Value Graph::buffer_scatter(const std::string& label, Dims shape, Value x, Value rows) {
+    check_buffer(label, shape, 0);
+    const TensorType& xt = type(x);
+    const TensorType& rt = type(rows);
+    const int64_t r = xt.shape.empty() ? -3 : xt.shape[0];
+    Dims expect = shape;
+    expect[0] = r;
+    XS_CHECK(xt.dtype == DType::F32 && xt.shape == expect && (r > 0 || r == kT) && rt.dtype == DType::I32 &&
+                 rt.shape == Dims{r},
+             "buffer_scatter '", label, "' of ", shape_to_string(shape), ": x f32 [R, ...] (",
+             shape_to_string(xt.shape), ") and rows [R] i32 (", where(rows), ")");
+    return add_node(OpKind::BufferScatter, {x, rows}, BufferAttrs{label, std::move(shape), 0, 0},
+                    {TensorType{DType::I32, {1}}}, "buffer_scatter");
+}
+
+Value Graph::buffer_gather(const std::string& label, Dims shape, Value rows) {
+    check_buffer(label, shape, 0);
+    const TensorType& rt = type(rows);
+    const int64_t r = rt.shape.size() == 1 ? rt.shape[0] : -3;
+    XS_CHECK(rt.dtype == DType::I32 && (r > 0 || r == kT), "buffer_gather '", label, "' of ", shape_to_string(shape),
+             ": rows [R] i32 (R > 0 or kT), got ", dtype_name(rt.dtype), shape_to_string(rt.shape), " (", where(rows),
+             ")");
+    Dims out = shape;
+    out[0] = r;
+    return add_node(OpKind::BufferGather, {rows}, BufferAttrs{label, std::move(shape), 0, 0},
+                    {TensorType{DType::F32, out}}, "buffer_gather");
 }
 
 Value Graph::l2_clip(Value x, float threshold, float eps) {
@@ -1196,14 +1228,19 @@ void Graph::validate() const {
         }
         if (n.kind == OpKind::GatedDelta) ++recurrents[static_cast<size_t>(std::get<StateAttrs>(n.attrs).slot)];
     }
-    std::map<std::string, const BufferAttrs*> buffers;  // a label's shape and axis, as its first node names them
+    // A label's shape, axis and kind (slice-addressed Write/Read vs row-indexed Scatter/Gather).
+    std::map<std::string, std::pair<const BufferAttrs*, bool>> buffers;
     for (const Node& n : nodes_) {
-        if (n.kind != OpKind::BufferWrite && n.kind != OpKind::BufferRead) continue;
+        const bool slice = n.kind == OpKind::BufferWrite || n.kind == OpKind::BufferRead;
+        const bool row = n.kind == OpKind::BufferScatter || n.kind == OpKind::BufferGather;
+        if (!slice && !row) continue;
         const auto& b = std::get<BufferAttrs>(n.attrs);
-        const auto [it, fresh] = buffers.emplace(b.label, &b);
-        XS_CHECK(fresh || (it->second->shape == b.shape && it->second->axis == b.axis), "buffer '", b.label,
-                 "' is ", shape_to_string(it->second->shape), " along axis ", it->second->axis, " and ",
-                 shape_to_string(b.shape), " along axis ", b.axis);
+        const auto [it, fresh] = buffers.emplace(b.label, std::pair{&b, row});
+        XS_CHECK(fresh || (it->second.first->shape == b.shape && it->second.first->axis == b.axis &&
+                           it->second.second == row),
+                 "buffer '", b.label, "' is ", shape_to_string(it->second.first->shape), " along axis ",
+                 it->second.first->axis, it->second.second ? " (row-indexed)" : "", " and ", shape_to_string(b.shape),
+                 " along axis ", b.axis, row ? " (row-indexed)" : "");
     }
     for (size_t s = 0; s < appended.size(); ++s) {
         XS_CHECK(appended[s] == 1, "kv slot ", s, " (", kv_slots_[s].label, ") is used ", appended[s],
@@ -1260,6 +1297,14 @@ void Graph::validate_segments() const {
             case OpKind::BufferWrite:
             case OpKind::BufferRead:
                 refuse(i, "keeps no buffer: a buffer is the session's, not a sequence's");
+                break;
+            case OpKind::BufferScatter:
+                if (!rows_first(in(0)) || !rows_first(in(1))) {
+                    refuse(i, "scatters only one row per token (kT)");
+                }
+                break;
+            case OpKind::BufferGather:
+                if (!rows_first(in(0))) refuse(i, "gathers only one row per token (kT)");
                 break;
             case OpKind::PrevRow:
             case OpKind::KvRead:

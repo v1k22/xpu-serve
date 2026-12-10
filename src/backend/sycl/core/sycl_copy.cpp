@@ -75,6 +75,58 @@ template void buffer_write_rows<half>(sycl::queue&, const float*, half*, int64_t
 
 namespace {
 
+template <typename V>
+void buffer_scatter_t(sycl::queue& q, const V* x, V* buf, int64_t r_count, int64_t dim, int64_t cols,
+                      const int32_t* rows) {
+    if (r_count <= 0 || cols <= 0) return;
+    const sycl::range<2> range(static_cast<size_t>(r_count), static_cast<size_t>(cols));
+    syclex::parallel_for(q, range, [=](sycl::item<2> it) {
+        const auto r = static_cast<int64_t>(it[0]);
+        const auto c = static_cast<int64_t>(it[1]);
+        const int64_t dst = rows[r];
+        if (dst >= 0 && dst < dim) buf[dst * cols + c] = x[r * cols + c];
+    });
+}
+
+template <typename V>
+void buffer_gather_t(sycl::queue& q, const V* buf, V* out, int64_t r_count, int64_t dim, int64_t cols,
+                     const int32_t* rows) {
+    if (r_count <= 0 || cols <= 0) return;
+    const sycl::range<2> range(static_cast<size_t>(r_count), static_cast<size_t>(cols));
+    syclex::parallel_for(q, range, [=](sycl::item<2> it) {
+        const auto r = static_cast<int64_t>(it[0]);
+        const auto c = static_cast<int64_t>(it[1]);
+        const int64_t src = rows[r];
+        out[r * cols + c] = src >= 0 && src < dim ? buf[src * cols + c] : V{0};
+    });
+}
+
+}  // namespace
+
+void buffer_scatter_rows(sycl::queue& q, const float* x, float* buf, int64_t r_count, int64_t dim, int64_t width,
+                         const int32_t* rows) {
+    const size_t align = reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(buf);
+    if (width % 4 == 0 && align % 16 == 0) {
+        buffer_scatter_t(q, reinterpret_cast<const sycl::vec<float, 4>*>(x),
+                         reinterpret_cast<sycl::vec<float, 4>*>(buf), r_count, dim, width / 4, rows);
+        return;
+    }
+    buffer_scatter_t(q, x, buf, r_count, dim, width, rows);
+}
+
+void buffer_gather_rows(sycl::queue& q, const float* buf, float* out, int64_t r_count, int64_t dim, int64_t width,
+                        const int32_t* rows) {
+    const size_t align = reinterpret_cast<uintptr_t>(buf) | reinterpret_cast<uintptr_t>(out);
+    if (width % 4 == 0 && align % 16 == 0) {
+        buffer_gather_t(q, reinterpret_cast<const sycl::vec<float, 4>*>(buf),
+                        reinterpret_cast<sycl::vec<float, 4>*>(out), r_count, dim, width / 4, rows);
+        return;
+    }
+    buffer_gather_t(q, buf, out, r_count, dim, width, rows);
+}
+
+namespace {
+
 // One work-item per unit U of the output; the part is found by its byte range.
 template <typename U>
 void concat_t(sycl::queue& q, const ConcatParts& parts, void* out, int64_t outer) {
