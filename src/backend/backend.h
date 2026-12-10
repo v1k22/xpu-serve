@@ -95,6 +95,11 @@ public:
     // implementation runs the segments one after another; a backend that runs them as one step overrides it.
     virtual void run_segments(size_t program, std::span<const Segment> segments, const TensorMap& inputs,
                               TensorMap& outputs, std::span<const std::string> only);
+    // Brings back outputs of the last run (run or run_segments) that it computed but did not bring back (outputs `only`
+    // left out that those it named read: a row's logits under its candidates), into `outputs`; only before anything
+    // else runs on the session's device. Throws for an output the run did not compute. This implementation gives the
+    // ones its run_segments kept (held_); a backend that runs a step as one overrides it.
+    virtual void fetch(std::span<const std::string> names, TensorMap& outputs);
 
     // Tokens in the slots `program` writes (L of its last run, 0 after reset or for a program writing none).
     virtual int64_t num_cached(size_t program) const = 0;
@@ -138,6 +143,10 @@ public:
     }
     // The device memory this process can still take on the session's device; -1 when the backend knows no bound.
     virtual int64_t free_device_bytes() const { return -1; }
+
+protected:
+    // The outputs of the last run that it did not bring back, for fetch(): this class's run_segments keeps them.
+    TensorMap held_;
 };
 
 class Backend {

@@ -59,6 +59,12 @@ bool topk_wide(int64_t rows, int64_t width) {
     return width >= kTopkWideWidth && rows <= 64 && width < std::numeric_limits<int32_t>::max();
 }
 
+// Very wide rows and up to a candidates' k: the candidates' selection (sycl_candidates.cpp), a work-group a row whose
+// cost hardly grows with k, where picking one after another costs a pass over the block bests each.
+bool topk_selects(int64_t rows, int64_t width, int64_t k) {
+    return topk_wide(rows, width) && k >= 8 && candidates_fit(width, k);
+}
+
 void topk_wide_rows(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width,
                     int64_t k, void* scratch) {
     const int64_t per = topk_blocks_per_lane(width);
@@ -307,8 +313,9 @@ void topk_lanes(sycl::queue& q, const float* x, float* values, int32_t* indices,
     return topk_lanes_t<64>(q, x, values, indices, rows, width, k);
 }
 
-size_t topk_scratch(int64_t rows, int64_t width) {
+size_t topk_scratch(int64_t rows, int64_t width, int64_t k) {
     if (!topk_wide(rows, width)) return 0;
+    if (topk_selects(rows, width, k)) return candidates_scratch(rows, width);
     return static_cast<size_t>(rows * topk_blocks_per_lane(width) * kSubGroup) * (sizeof(float) + sizeof(int32_t));
 }
 
@@ -424,6 +431,7 @@ void topk(sycl::queue& q, const float* x, float* values, int32_t* indices, int64
           void* scratch) {
     if (topk_wide(rows, width)) {
         XS_CHECK(scratch != nullptr && reinterpret_cast<uintptr_t>(scratch) % 64 == 0, "sycl topk: no scratch");
+        if (topk_selects(rows, width, k)) return topk_select(q, x, values, indices, rows, width, k, scratch);
         topk_wide_rows(q, x, values, indices, rows, width, k, scratch);
         return;
     }

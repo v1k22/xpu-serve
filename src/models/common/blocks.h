@@ -92,6 +92,11 @@ Shortlist shortlist_head_rows(Graph& g, Value x, Value head, const quant::SignSk
 // offers beside "logits", so that greedy decoding never brings the logits back from the device.
 Value argmax_rows(Graph& g, Value logits);
 
+// What a language model's target program outputs of its logits [rows, vocab]: "logits", "argmax" (argmax_rows), and
+// with `candidates` > 0 each row's candidates (Graph::candidates over the input "draws" [rows, 4]: the outputs
+// kCandidateOutputs, models/model.h), which the engine's sampler reads in place of a row.
+void head_outputs(Graph& g, Value logits, int64_t candidates);
+
 // ---- Media rows in a decoder's input
 
 // The embedded step with media rows in place of their soft tokens' embeddings, from the inputs "media" [T, width]

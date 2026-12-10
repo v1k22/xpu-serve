@@ -251,7 +251,13 @@ struct LoadOptions {
     // The longest sequence the model's sessions will hold (0: unknown). A model may build simpler programs that are
     // exact within it: Qwen4's sparse attention is causal attention until a query may pick past its budget.
     int64_t max_context = 0;
+    // A target program's rows also give this many candidates each (blocks::head_outputs: their largest logits, their
+    // sums and a draw, from the input "draws"), what the engine's sampler reads in place of a row; 0: none.
+    int64_t candidates = 0;
 };
+
+// The outputs of a target program's candidates (LoadOptions::candidates; graph.h Candidates' four, in order).
+inline constexpr const char* kCandidateOutputs[] = {"head_values", "head_ids", "head_sums", "head_drawn"};
 
 // Reads <dir>/config.json and dispatches on model_type. Throws xs::Error naming unsupported architectures.
 std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOptions& options = {});

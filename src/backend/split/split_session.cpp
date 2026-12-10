@@ -39,12 +39,26 @@ public:
     }
 
     void run(size_t program, const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) override {
+        last_program_ = program;
         step(program, {}, inputs, outputs, only);
     }
     void run_segments(size_t program, std::span<const Segment> segments, const TensorMap& inputs, TensorMap& outputs,
                       std::span<const std::string> only) override {
         XS_CHECK(!segments.empty(), "split: a step of no segment");
+        last_program_ = program;
         step(program, segments, inputs, outputs, only);
+    }
+    // From the device of the part that gives each output: the last part of the step on it.
+    void fetch(std::span<const std::string> names, TensorMap& outputs) override {
+        for (const std::string& name : names) {
+            const std::vector<Part>& parts = at(last_program_);
+            const auto part = std::find_if(parts.begin(), parts.end(), [&](const Part& p) {
+                return std::find(p.outputs.begin(), p.outputs.end(), name) != p.outputs.end();
+            });
+            XS_CHECK(part != parts.end(), "split: program ", last_program_, " has no output '", name, "'");
+            const std::string one[] = {name};
+            sessions_[part->device]->fetch(one, outputs);
+        }
     }
 
     int64_t num_cached(size_t program) const override {
@@ -226,6 +240,7 @@ private:
     std::vector<std::vector<Part>> parts_;            // by program, in order
     std::vector<std::vector<Stage>> stages_;          // the graphs the sessions were compiled from
     std::vector<std::set<std::string>> outputs_;      // by program, the outputs it gives
+    size_t last_program_ = 0;                         // the program of the last run (fetch)
 };
 
 }  // namespace

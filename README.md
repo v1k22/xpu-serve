@@ -758,6 +758,9 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   tokens up 4 to 8 % (10 % with MTP). Then its GDN decode core: a Gated DeltaNet layer's short step in one launch
   (`src/backend/sycl/linear_attention/sycl_gdn_core.cpp`, from `gdn_core.hpp`), with the idea of its residual add and
   RMSNorm in one launch: decode up 4 to 5 % for Qwen4-35B-A3B and Qwen3.5-4B, 1 % for Qwen3.8-27B on two cards.
+  Then an idea of its head, with no code taken: a sampled row's candidates and sums on the card in place of the row
+  (its `head_cand_tiles` and `logprob_stats`), so a sampled token costs about a greedy one (docs/decisions/0047,
+  round 2).
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

@@ -7,7 +7,8 @@ the chunked scan at prefill and a speculative step's cut replayed at the next st
 the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs and outputs through pinned host
 memory (2026-12-09), and Qwen4's sparse attention at decode and verify: the selection in their layout and select over
 our exact intervals, a decode attention kernel (2026-12-09), and a Gated DeltaNet layer's short steps in one launch,
-their decode core (2026-12-09); the other families to follow, each with its own measurement
+their decode core (2026-12-09), and the head of a step: sampling on the device from a row's candidates (2026-12-10);
+the other families to follow, each with its own measurement
 
 ## Context
 
@@ -557,6 +558,53 @@ oneMKL past them. The comparison measured the tiled kernel still ahead at 1,024 
 17408 x 5120 6.1 against 6.8 ms, 2048 x 4096 0.90 against 1.07; at K = 2,048 the GEMM wins), and a prefill chunk is
 1,024 tokens by default: `QuantMatmulPlan::tiled_rows_long_k` takes it up to 1,024 rows for K of 4,096 or more
 (`kTiledLongKRows`; `--backend-opt tiled_rows=N` sets both bounds). A discrete card is unchanged.
+
+### The head of a step (round 2): sampling on the device from a row's candidates (ideas)
+
+After the decode launches a greedy Qwen4 q4 token was 9.6 ms on one Arc Pro B60, but most requests sample. Measured
+inside the engine first (round 2's table below): a sampled row came back whole, 248,320 logits (1 MiB), in 0.43 ms
+once the device was done, and the host's Sampler took 0.17 ms over it at top-k 40 and 1.0 ms at temperature 1 over
+the whole row or with top-p (an exp pass in f64); log-probabilities another 0.8 to 1.0 ms (an exp pass and a heap). A
+sampled Qwen4 token was 10.1 to 11.8 ms where a greedy one was 9.6. Their engine keeps that work on the card
+(`head_cand_tiles`: the 32 best 16-column tiles' values; `logprob_stats`: a record of the max, the sum of exp and the
+top 20). No code was taken; their observation that a row's k best lie in its k best tiles, and records in place of
+rows, are the ideas.
+
+**Candidates** (a graph op, `graph.h`): a row's k largest logits (TopK's, ties to the lower index), its sums of
+exp(l - max) and exp((l - max) / t) in f64, and a draw from the whole row in index order (a uniform the Sampler drew
+ahead, `t` its temperature, one token left out: a residual draw of rejection sampling). blocks::head_outputs gives a
+target program these outputs beside logits and argmax (`LoadOptions::candidates`, the service's `--candidates`, 256:
+over Qwen4's chat text at temperature 1 the top-p 0.95 nucleus held at most 128 tokens, at 0.7 at most 16), reading
+an input `draws` the engine fills. The engine asks a run for what its rows' requests read (`RowRead`: the argmax,
+the candidates, or the logits for penalties and constraints). The Sampler reads a row's candidates wherever they tell
+its token and gives the token the whole row gives:
+
+- top-k up to their count, with any top-p and min-p: the same candidates in the same order, their weights summed in
+  the same order: the same bits (the sort by logit now breaks ties by id, as the candidates do; the order of equal
+  logits was the sort's before);
+- top-p over the whole row when its cut falls among them (the row's sum at the temperature from the device, in f64 in
+  chunk order where the host summed in its sort's order); min-p over the whole row when the last candidate is below it;
+- the whole row at a temperature (vLLM's default): the device's draw, which walks the chunks' sums and then the chunk's
+  weights in f64 with the uniform the Sampler takes next; in a verify, each row's residual draw leaving its draft out
+  with the uniform after the accept test's (`Sampler::candidate_draw` peeks the stream, its uniforms consumed in order
+  whichever path uses them, so a row read whole after all draws from the same stream);
+- log-probabilities from the sum at 1 and the candidates (up to 20 the API asks for; the drawn token's logit and the
+  draft's come with the draw).
+
+Where the candidates do not tell (a cut past them), the run's logits come back after it: `Session::fetch`, an output
+the run computed but did not bring back, in the arena until the workspace's next use (cpu-ref and the default
+`run_segments` keep theirs). The sums' order is not the host's, so a draw or a cut within f64 rounding of a boundary
+(about 1e-13 of the sum) could take a neighbour; the gates' seeded text never did.
+
+On the SYCL backend (`head/sycl_candidates.cpp`) two launches: a work-group a (row, chunk of 2,048 columns) keeps each
+16-column tile's best as a 64-bit key (the value's order-preserving bits over the inverted index) and the chunk's
+largest logit and sums of exp in f64 (an f64 exp over a row: about 10 us on the B60); then a work-group a row: its
+sums in chunk order, a histogram of the tiles' bests below the row's largest (bins of log2(1 + 8 d)) whose first bin
+reaching k tiles is an edge every one of the row's k best lies above, those tiles' elements above it gathered into
+local memory and sorted (bitonic; values tied over many tiles: the k-th key by a radix select instead), and the draw:
+the chunk by the chunks' sums, its token by an exclusive scan of its weights in f64. Integer atomics count and place,
+the sort orders: the same bits every run. 0.09 to 0.11 ms a row. TopK of rows of 16,384 or more with 8 or more picks
+takes the same selection: an MTP head's shortlist (64 of 248,320 sketch scores) took 0.31 ms a draft and takes 0.06.
 
 ## Measured
 

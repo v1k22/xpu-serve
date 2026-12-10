@@ -164,7 +164,8 @@ class CpuProgram {
             last_use_[static_cast<size_t>(out.value.node)] = nodes.size();
     }
 
-    void run(const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) {
+    // The outputs named in `only` (all when it is empty) into `outputs`, the others into `held` when not null.
+    void run(const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only, TensorMap* held) {
         const Step step = check_inputs(inputs);
         XS_CHECK(step.kv_len <= max_context_, "cpu-ref: ", step.kv_len, " tokens exceed max_context ", max_context_);
         for (const std::string& name : only) {
@@ -211,9 +212,11 @@ class CpuProgram {
         commit(conv_, conv_state, conv_inputs);
         commit(recurrent_, recurrent_state, recurrent_inputs);
         for (const auto& out : graph_.outputs()) {
-            if (!only.empty() && std::find(only.begin(), only.end(), out.name) == only.end()) continue;
+            const bool asked = only.empty() || std::find(only.begin(), only.end(), out.name) != only.end();
+            if (!asked && held == nullptr) continue;
             const HostTensor& t = values[static_cast<size_t>(out.value.node)][static_cast<size_t>(out.value.index)];
-            outputs[out.name] = is_leaf(nodes[static_cast<size_t>(out.value.node)].kind) ? t.clone() : t;
+            (asked ? outputs : *held)[out.name] =
+                is_leaf(nodes[static_cast<size_t>(out.value.node)].kind) ? t.clone() : t;
         }
     }
 
@@ -637,6 +640,8 @@ class CpuProgram {
             }
             case OpKind::Sample:
                 return {cpu_ref::sample(f32(0), f32(1))};
+            case OpKind::Candidates:
+                return cpu_ref::candidates(f32(0), f32(1), std::get<graph::TopKAttrs>(n.attrs).k);
             case OpKind::ReduceSum:
                 return {cpu_ref::reduce_sum(f32(0), std::get<graph::AxisAttrs>(n.attrs).axis)};
             case OpKind::ExpertMatMul:
@@ -720,7 +725,8 @@ class CpuSession final : public Session {
     SharedState& shared() { return shared_; }
 
     void run(size_t program, const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) override {
-        at(program).run(inputs, outputs, only);
+        held_.clear();  // cpu-ref computes every output: the ones not asked for are kept for fetch
+        at(program).run(inputs, outputs, only, &held_);
     }
     int64_t num_cached(size_t program) const override {
         XS_CHECK(program < programs_.size(), "cpu-ref: no program ", program);

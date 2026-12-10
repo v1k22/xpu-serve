@@ -66,7 +66,8 @@ public:
         : cfg_(std::move(cfg)),
           info_(std::move(info)),
           weights_(std::move(weights)),
-          dec_(cfg_, *weights_, vision.has_value()) {
+          dec_(cfg_, *weights_, vision.has_value()),
+          candidates_(options.candidates) {
         if (vision) {
             vision_ = qwen3_vision::make_encoder(vision->config, vision->processor, *weights_, vision->prefix,
                                                  vision->image_token);
@@ -248,9 +249,7 @@ private:
         if (head == Head::LastLogits || head == Head::AllLogits) {
             Graph::Scope scope(g, "head");
             const Value rows = head == Head::AllLogits ? h : g.slice(h, 0, -1);
-            const Value logits = g.matmul(dec_.final_norm(g, rows), dec_.lm_head(g));
-            g.output("logits", logits);
-            g.output("argmax", blocks::argmax_rows(g, logits));
+            blocks::head_outputs(g, g.matmul(dec_.final_norm(g, rows), dec_.lm_head(g)), candidates_);
         } else {
             const bool all = head == Head::AllLogitsAllHidden;
             // The MTP head reads the state after the final norm, or Qwen4's streams before their final mix, which
@@ -269,9 +268,7 @@ private:
             Graph::Scope scope(g, "head");
             const Value rows = streams ? dec_.final_norm(g, all ? h : g.slice(h, 0, -1))
                                        : (all ? hidden : g.slice(hidden, 0, -1));
-            const Value logits = g.matmul(rows, dec_.lm_head(g));
-            g.output("logits", logits);
-            g.output("argmax", blocks::argmax_rows(g, logits));
+            blocks::head_outputs(g, g.matmul(rows, dec_.lm_head(g)), candidates_);
             if (block_ == nullptr) {  // what the MTP head takes
                 g.output("hidden", streams ? g.reshape(h, {kT, mtp_width()}) : hidden);
             }
@@ -335,6 +332,7 @@ private:
     graph::Graph step_, batch_, prefill_, verify_, draft_, draft_batch_;
     std::optional<quant::SignSketch> sketch_;  // of the head, which an MTP head's shortlist scores rows with
     bool batched_ = false;
+    int64_t candidates_ = 0;  // LoadOptions::candidates
     bool has_mtp_ = false;
     std::unique_ptr<dflash::Drafter> block_;  // a block drafter instead of the MTP head
     std::unique_ptr<VisionEncoder> vision_;

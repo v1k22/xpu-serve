@@ -5,6 +5,7 @@
 #include <numbers>
 #include <tuple>
 
+#include "models/model.h"
 #include "util/error.h"
 #include "util/half.h"
 
@@ -46,6 +47,17 @@ Shortlist shortlist_head_rows(Graph& g, Value x, Value head, const quant::SignSk
 
 Value argmax_rows(Graph& g, Value logits) {
     return g.reshape(g.topk(logits, 1).second, {g.type(logits).shape[0]});
+}
+
+void head_outputs(Graph& g, Value logits, int64_t candidates) {
+    g.output("logits", logits);
+    g.output("argmax", argmax_rows(g, logits));
+    if (candidates <= 0) return;
+    const int64_t rows = g.type(logits).shape[0];
+    const Value draws = g.input("draws", DType::F32, {rows, 4});
+    const Graph::CandidateValues c = g.candidates(logits, draws, std::min(candidates, g.type(logits).shape[1]));
+    const Value parts[] = {c.values, c.indices, c.sums, c.drawn};
+    for (size_t i = 0; i < std::size(parts); ++i) g.output(kCandidateOutputs[i], parts[i]);
 }
 
 Value moe(Graph& g, Value x, const MoeSpec& s, const MoeParts& p) {

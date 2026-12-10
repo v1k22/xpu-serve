@@ -489,13 +489,22 @@ public:
     }
 
     // Held by a session for whatever it does with the workspace: a run, a cut that replays a step, a reservation.
-    std::unique_lock<std::mutex> lock() { return std::unique_lock<std::mutex>(mutex_); }
+    // Each is a use (uses()): what a run left in the arena stands until the next use.
+    std::unique_lock<std::mutex> lock() {
+        std::unique_lock<std::mutex> held(mutex_);
+        ++uses_;
+        return held;
+    }
+    // Held to read what the last use left (a run's outputs it did not bring back): not a use.
+    std::unique_lock<std::mutex> lock_reading() { return std::unique_lock<std::mutex>(mutex_); }
+    uint64_t uses() const { return uses_; }
 
 private:
     sycl::queue q_;
     DeviceBuffer arena_;
     DeviceBuffer scratch_;
     std::mutex mutex_;
+    uint64_t uses_ = 0;
 };
 
 // A run's inputs and outputs of up to these many bytes go through the session's pinned staging (HostStaging); larger
@@ -832,7 +841,9 @@ public:
             }
             if (log::level() <= log::Level::Debug) log_submitted(step, submit_start, 1);
             download_outputs(plan, step, only, outputs_at, outputs);
+            last_ = LastRun{&plan, step, live, outputs_at, shared_.workspace->uses()};
         } catch (...) {
+            last_ = LastRun{};
             try {
                 q_.wait();
             } catch (...) {
@@ -840,6 +851,22 @@ public:
             throw;
         }
         commit(step);
+    }
+
+    // Outputs of the last run it computed but did not bring back (Session::fetch): in the arena until the workspace's
+    // next use, every graph output's memory live to the end of its step (build_plan).
+    void fetch(std::span<const std::string> names, TensorMap& outputs) {
+        XS_CHECK(last_.plan != nullptr && last_.use == shared_.workspace->uses(), "sycl: no run's outputs to fetch (",
+                 "another run, or anything else on the device, came after it)");
+        for (const std::string& name : names) {
+            const auto out = std::find_if(graph_.outputs().begin(), graph_.outputs().end(),
+                                          [&](const auto& o) { return o.name == name; });
+            XS_CHECK(out != graph_.outputs().end(), "sycl: the program has no output '", name, "'");
+            const auto node = static_cast<size_t>(out->value.node);
+            XS_CHECK(graph_.nodes()[node].kind != OpKind::Input && (last_.live == nullptr || (*last_.live)[node] != 0),
+                     "sycl: the last run did not compute output '", name, "'");
+        }
+        download_outputs(*last_.plan, last_.step, names, last_.staged_at, outputs);
     }
 
     // One step over the segments of several sequences (Session::run_segments): every op once over all the rows, but
@@ -919,7 +946,9 @@ public:
             }
             if (log::level() <= log::Level::Debug) log_submitted(step, submit_start, segments.size());
             download_outputs(plan, step, only, outputs_at, outputs);
+            last_ = LastRun{&plan, step, live, outputs_at, shared_.workspace->uses()};
         } catch (...) {
+            last_ = LastRun{};
             rows_ = nullptr;
             seg_state_ = nullptr;
             seg_kv_ = nullptr;
@@ -1364,6 +1393,13 @@ public:
                 most = std::max(most, sycl_be::expert_matmul_bank_scratch(
                                           leaf_quant_[static_cast<size_t>(n.inputs[1].node)], is[0] * is[1], ws[0],
                                           ws[1], ws[2], quant_));
+            } else if (n.kind == OpKind::Candidates) {
+                const Dims& ls = shape(n.inputs[0]);
+                most = std::max(most, sycl_be::candidates_scratch(ls[0], ls[1]));
+            } else if (n.kind == OpKind::TopK) {
+                const Dims& xs = shape(n.inputs[0]);
+                most = std::max(most, sycl_be::topk_scratch(numel(xs) / xs.back(), xs.back(),
+                                                            std::get<graph::TopKAttrs>(n.attrs).k));
             } else if (n.kind == OpKind::SparseAttention) {
                 most = std::max(most, sparse_attention_scratch(i, tokens, context).total());
                 const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
@@ -1967,6 +2003,9 @@ private:
                 case OpKind::Sample:
                     dtype_[i][0] = DType::I32;
                     break;
+                case OpKind::Candidates:
+                    dtype_[i][1] = dtype_[i][3] = DType::I32;
+                    break;
                 case OpKind::BufferWrite:  // its output holds nothing: a value for the node
                     dtype_[i][0] = DType::I32;
                     break;
@@ -2119,6 +2158,16 @@ private:
                     const int64_t width = graph_.type(n.inputs[0]).shape[1];
                     XS_CHECK(width <= sycl_be::kSampleMaxWidth, where(i), ": rows of ", width, " logits; the device ",
                              "samples rows of at most ", sycl_be::kSampleMaxWidth);
+                    break;
+                }
+                case OpKind::Candidates: {
+                    need(0, is_f32(0), "f32");
+                    need(1, is_f32(1), "f32");
+                    const int64_t width = graph_.type(n.inputs[0]).shape[1];
+                    const int64_t k = std::get<graph::TopKAttrs>(n.attrs).k;
+                    XS_CHECK(sycl_be::candidates_fit(width, k), where(i), ": ", k, " candidates of rows of ", width,
+                             " logits; the device takes up to ", sycl_be::kCandidatesMaxK,
+                             " of rows of up to 2,097,152");
                     break;
                 }
                 case OpKind::GatedDelta: {
@@ -4282,6 +4331,19 @@ private:
                      graph::shape_to_string(graph_.type(v).shape), " (T=", step.tokens, ", L=", step.kv_len, ")");
             }
         }
+        // A candidates' draw reads the logit of the token it leaves out: check it here, where it is host data.
+        for (const Node& n : graph_.nodes()) {
+            if (n.kind != OpKind::Candidates || graph_.node(n.inputs[1]).kind != OpKind::Input) continue;
+            const HostTensor& draws = inputs.at(input_name(n.inputs[1]));
+            const int64_t width = graph_.type(n.inputs[0]).shape[1];
+            for (int64_t r = 0; r < draws.dim(0); ++r) {
+                const float x = draws.data<float>()[r * 4 + 3];
+                const bool token = x >= -1.0f && x < static_cast<float>(width);
+                if (!token || x != static_cast<float>(static_cast<int64_t>(x))) {
+                    fail("input '", input_name(n.inputs[1]), "': row ", r, " leaves out token ", x, " of ", width);
+                }
+            }
+        }
         // Gather ids index device memory: check them here, where they are host data.
         for (const Node& n : graph_.nodes()) {
             if (n.kind != OpKind::Gather || graph_.node(n.inputs[1]).kind != OpKind::Input) continue;
@@ -5307,13 +5369,22 @@ private:
                 const int64_t k = std::get<graph::TopKAttrs>(n.attrs).k;
                 auto* indices = reinterpret_cast<int32_t*>(ptr(p, Value{static_cast<int32_t>(i), 1}));
                 const int64_t rows = numel(in_shape(0)) / width;
-                const size_t scratch = sycl_be::topk_scratch(rows, width);
+                const size_t scratch = sycl_be::topk_scratch(rows, width, k);
                 sycl_be::topk(q_, in_f32(0), out, indices, rows, width, k, scratch > 0 ? get(scratch) : nullptr);
                 return;
             }
             case OpKind::Sample: {
                 const Dims& ls = in_shape(0);
                 sycl_be::sample(q_, in_f32(0), in_f32(1), reinterpret_cast<int32_t*>(out_raw), ls[0], ls[1]);
+                return;
+            }
+            case OpKind::Candidates: {
+                const Dims& ls = in_shape(0);
+                const auto output = [&](int j) { return at(Value{static_cast<int32_t>(i), j}); };
+                sycl_be::candidates(q_, in_f32(0), in_f32(1), out, reinterpret_cast<int32_t*>(output(1)),
+                                    reinterpret_cast<float*>(output(2)), reinterpret_cast<int32_t*>(output(3)), ls[0],
+                                    ls[1], std::get<graph::TopKAttrs>(n.attrs).k,
+                                    get(sycl_be::candidates_scratch(ls[0], ls[1])));
                 return;
             }
             case OpKind::ReduceSum: {
@@ -6226,6 +6297,16 @@ private:
     std::vector<sycl_be::AttentionSegment> seg_attn_host_;
     std::vector<int64_t> seg_state_at_, seg_kv_at_, seg_attn_at_;
     std::map<std::tuple<int64_t, int64_t, bool>, Plan> plans_;
+    // The last run, for fetch: its plan, step, the nodes it launched (null: all), where its outputs' part of the
+    // staging starts, and the workspace's use it was.
+    struct LastRun {
+        const Plan* plan = nullptr;
+        Step step;
+        const std::vector<char>* live = nullptr;
+        size_t staged_at = 0;
+        uint64_t use = 0;
+    };
+    LastRun last_;
     Profile decode_profile_, prefill_profile_;  // XS_SYCL_PROFILE=1: steps of a few tokens, longer ones
     std::set<int64_t> profiled_shapes_;         // step token counts seen (their first run is not profiled)
 };
@@ -6371,7 +6452,12 @@ public:
 
     void run(size_t program, const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) override {
         const auto lock = shared_->workspace->lock();
+        last_program_ = program;
         at(program).run(inputs, outputs, only);
+    }
+    void fetch(std::span<const std::string> names, TensorMap& outputs) override {
+        const auto lock = shared_->workspace->lock_reading();
+        at(last_program_).fetch(names, outputs);
     }
     int64_t num_cached(size_t program) const override {
         XS_CHECK(program < programs_.size(), "sycl: no program ", program);
@@ -6411,6 +6497,7 @@ public:
         }
         XS_CHECK(!segments.empty(), "sycl: a step of no segment");
         const auto lock = shared_->workspace->lock();
+        last_program_ = program;
         at(program).run_segments(segments, inputs, outputs, only);
     }
 
@@ -6463,6 +6550,7 @@ private:
 
     std::unique_ptr<SyclShared> shared_;  // outlives the programs, which refer to it
     std::vector<std::unique_ptr<SyclProgram>> programs_;
+    size_t last_program_ = 0;  // the program of the last run (fetch)
 };
 
 class SyclBackend final : public Backend {

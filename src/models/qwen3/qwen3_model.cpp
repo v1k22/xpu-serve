@@ -19,9 +19,10 @@ using graph::Value;
 
 class Qwen3Model final : public Model {
 public:
-    // `batch`: build batch_graph().
-    Qwen3Model(ModelInfo info, std::unique_ptr<SafetensorsWeights> weights, Decoder decoder, bool batch)
-        : info_(std::move(info)), weights_(std::move(weights)), dec_(std::move(decoder)) {
+    // `batch`: build batch_graph(). `candidates`: LoadOptions::candidates.
+    Qwen3Model(ModelInfo info, std::unique_ptr<SafetensorsWeights> weights, Decoder decoder, bool batch,
+               int64_t candidates)
+        : info_(std::move(info)), weights_(std::move(weights)), dec_(std::move(decoder)), candidates_(candidates) {
         build(step_, false);
         if (batch) build(batch_, true);
         batched_ = batch;
@@ -46,9 +47,7 @@ private:
         const Value h = dec_.layers(g, dec_.embed(g, in.ids), in.pos);
         Graph::Scope scope(g, "head");
         const Value rows = dec_.final_norm(g, all_rows ? h : g.slice(h, 0, -1));
-        const Value logits = g.matmul(rows, dec_.lm_head(g));
-        g.output("logits", logits);
-        g.output("argmax", blocks::argmax_rows(g, logits));
+        blocks::head_outputs(g, g.matmul(rows, dec_.lm_head(g)), candidates_);
         g.validate();
         log::debug("qwen3: graph has ", g.nodes().size(), " nodes, ", g.kv_slots().size(), " kv slots");
     }
@@ -56,6 +55,7 @@ private:
     ModelInfo info_;
     std::unique_ptr<SafetensorsWeights> weights_;
     Decoder dec_;
+    int64_t candidates_ = 0;
     graph::Graph step_, batch_;
     bool batched_ = false;
 };
@@ -96,7 +96,8 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
         join_expert_banks(*weights, experts, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size);
     }
     Decoder decoder(cfg, *weights, "model.", head);
-    return std::make_unique<Qwen3Model>(std::move(info), std::move(weights), std::move(decoder), options.batch);
+    return std::make_unique<Qwen3Model>(std::move(info), std::move(weights), std::move(decoder), options.batch,
+                                        options.candidates);
 }
 
 }  // namespace xs::qwen3

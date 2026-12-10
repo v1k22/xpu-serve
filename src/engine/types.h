@@ -115,6 +115,9 @@ struct GenerateStats {
     // mask them and accept the tokens chosen.
     int constrained_rows = 0;
     double constraint_ms = 0.0;
+    // Rows of its steps whose candidates (blocks::head_outputs) did not tell its token, so the run's logits were read
+    // (a top-p or min-p cut past them).
+    int rows_read_whole = 0;
     double prefill_tok_per_s() const { return prefill_ms > 0 ? (prompt_tokens - cached_tokens) * 1000.0 / prefill_ms : 0; }
     double decode_tok_per_s() const {
         return decode_ms > 0 && generated_tokens > 1 ? (generated_tokens - 1) * 1000.0 / decode_ms : 0;

@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "backend/backend.h"
+#include "engine/sampler.h"
 #include "engine/spec/draft_length.h"
 #include "engine/spec/drafter.h"
 #include "engine/spec/ngram_drafter.h"
@@ -17,8 +18,6 @@
 #include "models/model.h"
 
 namespace xs {
-
-class Sampler;
 
 struct EngineOptions {
     int64_t max_context = 8192;  // tokens per sequence (prompt + generated)
@@ -99,6 +98,17 @@ private:
     // What a cached position holds: the token id, or for a media item's soft token the item's hash and the row.
     using PositionKey = uint64_t;
     struct Generation;
+    // What a request's token reads of its row of a target run, the least first: the row's argmax, its candidates
+    // (blocks::head_outputs: its largest logits, their sums, a draw from the whole row), or its logits.
+    enum class RowRead : uint8_t { Argmax, Candidates, Logits };
+    // A row of a target run's head: the request whose token it gives (null: none, as an early prefill chunk's), the
+    // draft it checks (-1: it samples), and the uniform of the request's stream a draw from the whole row would take
+    // there (Sampler::candidate_draw).
+    struct HeadRow {
+        Generation* g = nullptr;
+        int32_t draft = -1;
+        size_t ahead = 0;
+    };
     // What a sequence of the session holds between requests.
     struct Sequence {
         std::vector<PositionKey> cached;          // positions whose KV the session holds, in order
@@ -139,21 +149,34 @@ private:
     void release(Generation& g);
     void fail_generation(Generation& g, const std::exception& e);
 
-    // Runs a target program over `tokens` (appended after the cached ones); the outputs the round reads are in
-    // outputs_: each row's logits, or with argmax_only_ its argmax alone, and the hidden rows a drafter takes.
+    // Runs a target program over `tokens` (appended after the cached ones), whose head rows are `head`; the outputs
+    // the round reads are in outputs_: what its rows' requests read of them (read_head), and the hidden rows a drafter
+    // takes.
     void run_target(size_t program, std::span<const int32_t> tokens, std::span<const PositionKey> keys,
-                    std::span<const RotaryPosition> positions, std::span<const float* const> embeddings);
-    // Feeds `tokens` (appended after the cached ones); target_token(sampler, 0, ...) is then the token after them.
+                    std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
+                    std::span<const HeadRow> head);
+    // Feeds `tokens` (appended after the cached ones); target_token(sampler, 0, ...) is then the token after them, with
+    // `g` the request it gives a token of (null: none).
     void forward(std::span<const int32_t> tokens, std::span<const PositionKey> keys,
-                 std::span<const RotaryPosition> positions, std::span<const float* const> embeddings);
+                 std::span<const RotaryPosition> positions, std::span<const float* const> embeddings, Generation* g);
+    // The head rows of a run of `g` over `fed`: its last row, or speculating (`verifying`), a row a token, each but the
+    // last checking the next one.
+    static void head_rows(Generation* g, std::span<const int32_t> fed, bool verifying, std::vector<HeadRow>& rows);
+    // What a run whose head rows are `head` asks for of them (the most any row's request reads), into reading_; with
+    // candidates, the input "draws" a row each (into inputs_). Appends the outputs to `wanted`.
+    void read_head(std::span<const HeadRow> head, std::vector<std::string>& wanted);
+    // After such a run: the logits of its rows as well (Session::fetch) when a row's candidates do not tell its token.
+    void settle_head(std::span<const HeadRow> head);
+    // Row `row` of the last run as its candidates.
+    RowCandidates row_candidates(int64_t row) const;
     // The rotary positions of `count` text tokens from cached position `index` of sequence `q` on, past the prompt.
     static std::vector<RotaryPosition> text_positions(const Sequence& q, int64_t index, size_t count);
     // Width of the rows a media item's encoder runs give (ModelInfo::media_width, or the hidden size).
     int64_t media_width() const;
     // The token of `g` after row `row` of the last run, its output so far `generated` (a round's tokens included):
     // sampled from the row's logits as its constraint allows them (checked against `draft` when there is one,
-    // Sampler::verify), or the row's argmax when that is all its sampler reads (argmax_only_). The constraint accepts
-    // the token.
+    // Sampler::verify), or from its candidates, which tell the same, or the row's argmax when that is all its sampler
+    // reads (reading_). The constraint accepts the token.
     int32_t target_token(Generation& g, int64_t row, std::span<const int32_t> generated, const int32_t* draft);
     // The row's logits as `g`'s constraint allows them: its mask, and the stop tokens only where the output may end.
     void constrain(Generation& g, std::span<float> logits);
@@ -211,7 +234,9 @@ private:
     spec::DraftLength draft_length_{1};
     spec::Acceptance acceptance_;
     bool has_argmax_ = false;   // every target program outputs "argmax" beside "logits"
-    bool argmax_only_ = false;  // the running request's sampler reads no more than a row's argmax, and programs give it
+    // Every target program outputs this many candidates a row (blocks::head_outputs) and reads "draws"; 0: none.
+    int64_t candidates_ = 0;
+    RowRead reading_ = RowRead::Logits;  // what the last target run brought back of its rows
 };
 
 }  // namespace xs

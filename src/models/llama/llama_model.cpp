@@ -19,9 +19,9 @@ using graph::Value;
 
 class LlamaModel final : public Model {
 public:
-    // `batch`: build batch_graph().
-    LlamaModel(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, bool batch)
-        : cfg_(std::move(cfg)), info_(std::move(info)), weights_(std::move(weights)) {
+    // `batch`: build batch_graph(). `candidates`: LoadOptions::candidates.
+    LlamaModel(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, bool batch, int64_t candidates)
+        : cfg_(std::move(cfg)), info_(std::move(info)), weights_(std::move(weights)), candidates_(candidates) {
         XS_CHECK(weights_->contains("model.embed_tokens.weight"), "llama: no model.embed_tokens.weight");
         head_ = cfg_.tie_word_embeddings ? "model.embed_tokens.weight" : "lm_head.weight";
         XS_CHECK(weights_->contains(head_), "llama: no output layer ", head_);
@@ -95,9 +95,7 @@ private:
         }
         Graph::Scope scope(g, "head");
         const Value rows = norm(g, all_rows ? h : g.slice(h, 0, -1), "model.norm.weight");
-        const Value logits = g.matmul(rows, weight(g, head_));
-        g.output("logits", logits);
-        g.output("argmax", blocks::argmax_rows(g, logits));
+        blocks::head_outputs(g, g.matmul(rows, weight(g, head_)), candidates_);
         g.validate();
         log::debug("llama: graph has ", g.nodes().size(), " nodes, ", g.kv_slots().size(), " kv slots");
     }
@@ -105,6 +103,7 @@ private:
     Config cfg_;
     ModelInfo info_;
     std::unique_ptr<WeightStore> weights_;
+    int64_t candidates_ = 0;
     std::string head_;
     graph::Graph step_, batch_;
     bool batched_ = false;
@@ -140,7 +139,7 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     info.stop_token_ids = std::move(stops);
 
     return std::make_unique<LlamaModel>(std::move(cfg), std::move(info), SafetensorsWeights::open_dir(dir),
-                                        options.batch);
+                                        options.batch, options.candidates);
 }
 
 }  // namespace xs::llama

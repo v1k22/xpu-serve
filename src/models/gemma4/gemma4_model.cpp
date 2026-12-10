@@ -65,12 +65,14 @@ class Gemma4Model final : public Model, public Speculation, public ChainDrafting
 public:
     // `vision`: the vision config when the encoder should be loaded (the checkpoint has one and it was asked for).
     // `assistant`: the drafter's config and weights (under "assistant." in weights()), built when `speculation`.
-    // `batch`: build batch_graph().
+    // `batch`: build batch_graph(). `candidates`: LoadOptions::candidates.
     Gemma4Model(Config cfg, ModelInfo info, std::unique_ptr<SafetensorsWeights> target, int32_t pad_token_id,
                 const std::optional<VisionConfig>& vision, const std::optional<AudioConfig>& audio,
                 std::optional<AssistantConfig> assistant,
-                std::unique_ptr<SafetensorsWeights> assistant_weights, bool batch, std::vector<int32_t> suppress)
-        : cfg_(std::move(cfg)),
+                std::unique_ptr<SafetensorsWeights> assistant_weights, bool batch, std::vector<int32_t> suppress,
+                int64_t candidates)
+        : candidates_(candidates),
+          cfg_(std::move(cfg)),
           info_(std::move(info)),
           prefix_(probe_prefix(*target)),
           pad_token_id_(pad_token_id),
@@ -350,14 +352,11 @@ private:
         Graph::Scope scope(g, "head");
         if (head == Head::LastLogits || head == Head::AllLogits) {
             const Value rows = head == Head::AllLogits ? h : g.slice(h, 0, -1);
-            const Value logits = lm_logits(g, g.rms_norm(rows, weight(g, w("norm.weight")), eps()));
-            g.output("logits", logits);
-            g.output("argmax", blocks::argmax_rows(g, logits));
+            blocks::head_outputs(g, lm_logits(g, g.rms_norm(rows, weight(g, w("norm.weight")), eps())), candidates_);
         } else {
             const Value hidden = g.rms_norm(h, weight(g, w("norm.weight")), eps());
-            const Value logits = lm_logits(g, head == Head::AllLogitsAllHidden ? hidden : g.slice(hidden, 0, -1));
-            g.output("logits", logits);
-            g.output("argmax", blocks::argmax_rows(g, logits));
+            blocks::head_outputs(g, lm_logits(g, head == Head::AllLogitsAllHidden ? hidden : g.slice(hidden, 0, -1)),
+                                 candidates_);
             g.output("hidden", hidden);
         }
         g.validate();
@@ -551,6 +550,7 @@ private:
         return out;
     }
 
+    int64_t candidates_ = 0;
     Config cfg_;
     ModelInfo info_;
     std::unique_ptr<WeightStore> weights_;
@@ -631,7 +631,7 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     return std::make_unique<Gemma4Model>(std::move(cfg), std::move(info), std::move(weights), pad_token_id, vision,
                                          audio,
                                          std::move(assistant), std::move(assistant_weights), options.batch,
-                                         suppress_tokens(dir));
+                                         suppress_tokens(dir), options.candidates);
 }
 
 }  // namespace xs::gemma4

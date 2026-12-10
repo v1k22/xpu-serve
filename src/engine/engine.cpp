@@ -90,6 +90,24 @@ Engine::Engine(std::unique_ptr<Model> model, std::unique_ptr<Session> session, E
         XS_CHECK(batch != nullptr, "model ", model_->info().id, " was loaded without a batch graph");
         has_argmax_ = has_argmax_ && offers_argmax(*batch);
     }
+    // Candidates (blocks::head_outputs): every target program offers them, or none does (LoadOptions::candidates).
+    const auto candidates = [](const graph::Graph& g) -> int64_t {
+        for (const auto& o : g.outputs()) {
+            if (o.name == kCandidateOutputs[0]) return g.type(o.value).shape.back();
+        }
+        return 0;
+    };
+    candidates_ = candidates(model_->graph());
+    std::vector<const graph::Graph*> targets;
+    if (options_.ngram || (options_.batch && options_.spec_k == 0)) targets.push_back(model_->batch_graph());
+    if (options_.spec_k > 0 && !options_.ngram) {
+        targets.push_back(&model_->speculation()->prefill_graph());
+        targets.push_back(&model_->speculation()->verify_graph());
+    }
+    for (const graph::Graph* g : targets) {
+        XS_CHECK(g == nullptr || candidates(*g) == candidates_, "model ", model_->info().id,
+                 "'s target programs disagree on their candidates");
+    }
 }
 
 Engine::~Engine() = default;
@@ -109,7 +127,7 @@ struct Engine::Generation {
     std::vector<std::shared_ptr<const HostTensor>> encoded;  // by media item, once encoded
     std::unique_ptr<Sampler> sampler;
     std::unique_ptr<TokenConstraint> constraint;  // the request's, when it has one
-    bool argmax_only = false;
+    RowRead read = RowRead::Logits;               // what its tokens read of a row
     size_t fed = 0;  // prompt positions the sequence holds
     bool decoding = false;
     int64_t max_new = 0;
@@ -164,7 +182,8 @@ void Engine::set_prefill_chunk(int64_t tokens) {
 }
 
 void Engine::run_target(size_t program, std::span<const int32_t> tokens, std::span<const PositionKey> keys,
-                        std::span<const RotaryPosition> positions, std::span<const float* const> embeddings) {
+                        std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
+                        std::span<const HeadRow> head) {
     XS_CHECK(!tokens.empty() && keys.size() == tokens.size() && positions.size() == tokens.size(),
              "forward without tokens");
     std::vector<PositionKey>& cached = seq().cached;
@@ -174,21 +193,103 @@ void Engine::run_target(size_t program, std::span<const int32_t> tokens, std::sp
     inputs_.clear();
     model_->prepare_step_inputs(history_of(cached, model_->token_history()), tokens, start, positions, embeddings,
                                 inputs_);
-    std::vector<std::string> wanted{argmax_only_ ? "argmax" : "logits"};
+    std::vector<std::string> wanted;
+    read_head(head, wanted);
     const std::unique_ptr<spec::Drafter>& drafter = seq().drafter;
     if (drafter) wanted.insert(wanted.end(), drafter->target_outputs().begin(), drafter->target_outputs().end());
     outputs_.clear();
     session_->run(program, inputs_, outputs_, wanted);
+    settle_head(head);
     cached.insert(cached.end(), keys.begin(), keys.end());
     XS_CHECK(session_->num_cached() == static_cast<int64_t>(cached.size()), "backend holds ", session_->num_cached(),
              " cached tokens, engine expected ", cached.size());
 }
 
+void Engine::head_rows(Generation* g, std::span<const int32_t> fed, bool verifying, std::vector<HeadRow>& rows) {
+    if (!verifying) {
+        rows.push_back({g, -1, 0});
+        return;
+    }
+    // Row i checks draft fed[i + 1]: the request's i-th next uniform decides it, the (i + 1)-th draws in its place;
+    // the last row draws with the uniform after every draft's.
+    for (size_t i = 0; i < fed.size(); ++i) {
+        const bool last = i + 1 == fed.size();
+        rows.push_back({g, last ? -1 : fed[i + 1], last ? i : i + 1});
+    }
+}
+
+void Engine::read_head(std::span<const HeadRow> head, std::vector<std::string>& wanted) {
+    reading_ = RowRead::Argmax;
+    for (const HeadRow& r : head) {
+        if (r.g != nullptr) reading_ = std::max(reading_, r.g->read);
+    }
+    if (reading_ == RowRead::Argmax && !has_argmax_) reading_ = RowRead::Logits;
+    if (candidates_ > 0) {  // every row's draw, which the device makes only for the rows whose candidates are read
+        const int64_t vocab = model_->info().vocab_size;
+        HostTensor draws(DType::F32, {static_cast<int64_t>(head.size()), 4});
+        for (size_t i = 0; i < head.size(); ++i) {
+            const HeadRow& r = head[i];
+            const bool reads = r.g != nullptr && r.g->read == RowRead::Candidates && reading_ == RowRead::Candidates;
+            const std::array<float, 4> d =
+                reads ? r.g->sampler->candidate_draw(vocab, r.ahead, r.draft) : std::array<float, 4>{-1, 0, 0, -1};
+            std::copy(d.begin(), d.end(), draws.data<float>() + i * 4);
+        }
+        inputs_["draws"] = std::move(draws);
+    }
+    switch (reading_) {
+        case RowRead::Argmax: wanted.emplace_back("argmax"); break;
+        case RowRead::Candidates: wanted.insert(wanted.end(), std::begin(kCandidateOutputs),
+                                                std::end(kCandidateOutputs)); break;
+        case RowRead::Logits: wanted.emplace_back("logits"); break;
+    }
+}
+
+void Engine::settle_head(std::span<const HeadRow> head) {
+    if (reading_ != RowRead::Candidates) return;
+    for (size_t i = 0; i < head.size(); ++i) {
+        const HeadRow& r = head[i];
+        if (r.g == nullptr || r.g->read != RowRead::Candidates) continue;
+        if (r.g->sampler->determined(row_candidates(static_cast<int64_t>(i)), r.draft >= 0 ? &r.draft : nullptr)) {
+            continue;
+        }
+        const std::string logits[] = {"logits"};
+        session_->fetch(logits, outputs_);
+        ++r.g->result.stats.rows_read_whole;
+        return;
+    }
+}
+
+RowCandidates Engine::row_candidates(int64_t row) const {
+    const HostTensor& values = outputs_.at(kCandidateOutputs[0]);
+    const HostTensor& ids = outputs_.at(kCandidateOutputs[1]);
+    const HostTensor& sums = outputs_.at(kCandidateOutputs[2]);
+    const HostTensor& drawn = outputs_.at(kCandidateOutputs[3]);
+    const int64_t k = values.dim(1);
+    XS_CHECK(values.dtype() == DType::F32 && ids.dtype() == DType::I32 && row < values.dim(0) && sums.dim(1) == 6,
+             "candidates output is ", dims_to_string(values.shape()), ", row ", row, " asked");
+    const float* s = sums.data<float>() + row * 6;
+    const auto pair = [](const float* p) { return static_cast<double>(p[0]) + static_cast<double>(p[1]); };
+    RowCandidates c;
+    c.values = std::span<const float>(values.data<float>() + row * k, static_cast<size_t>(k));
+    c.ids = std::span<const int32_t>(ids.data<int32_t>() + row * k, static_cast<size_t>(k));
+    c.vocab = model_->info().vocab_size;
+    c.sum = pair(s);
+    c.sum_drawn = pair(s + 2);
+    c.excluded = static_cast<int32_t>(inputs_.at("draws").data<float>()[row * 4 + 3]);
+    c.excluded_logit = s[4];
+    c.drawn = drawn.data<int32_t>()[row];
+    c.drawn_logit = s[5];
+    return c;
+}
+
 void Engine::forward(std::span<const int32_t> tokens, std::span<const PositionKey> keys,
-                     std::span<const RotaryPosition> positions, std::span<const float* const> embeddings) {
+                     std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
+                     Generation* g) {
     const auto start = static_cast<int64_t>(seq().cached.size());
     const std::unique_ptr<spec::Drafter>& drafter = seq().drafter;
-    run_target(drafter ? prefill_program_ : spec::kStep, tokens, keys, positions, embeddings);
+    std::vector<HeadRow> head;
+    head_rows(g, tokens, /*verifying=*/false, head);
+    run_target(drafter ? prefill_program_ : spec::kStep, tokens, keys, positions, embeddings, head);
     if (drafter) {
         drafter->add(outputs_, static_cast<int64_t>(tokens.size()), spec::Fed{start, tokens, positions, embeddings,
                                                                              media_width()});
@@ -198,7 +299,15 @@ void Engine::forward(std::span<const int32_t> tokens, std::span<const PositionKe
 
 int32_t Engine::target_token(Generation& g, int64_t row, std::span<const int32_t> generated, const int32_t* draft) {
     const int64_t vocab = model_->info().vocab_size;
-    if (argmax_only_) {
+    if (reading_ == RowRead::Candidates && outputs_.count("logits") == 0) {  // no row's logits fetched (settle_head)
+        XS_CHECK(g.constraint == nullptr && g.read != RowRead::Logits, "a request that reads its rows' logits read ",
+                 "their candidates");
+        const RowCandidates c = row_candidates(row);
+        const int32_t t = draft != nullptr ? g.sampler->verify(c, *draft) : g.sampler->sample(c);
+        if (g.request.logprobs >= 0) g.logprobs.push_back(token_logprobs(c, t, g.request.logprobs));
+        return t;
+    }
+    if (reading_ == RowRead::Argmax) {
         XS_CHECK(g.constraint == nullptr, "a constrained request's step read its rows' argmax, not their logits");
         const HostTensor& top = outputs_.at("argmax");
         XS_CHECK(top.dtype() == DType::I32 && row < top.numel(), "argmax output is ", dtype_name(top.dtype()),
@@ -345,7 +454,9 @@ std::vector<int32_t> Engine::spec_round(Generation& g, int k) {
     std::transform(fed.begin(), fed.end(), keys.begin(), text_key);
     const auto start = static_cast<int64_t>(seq().cached.size());
     Timer timer;
-    run_target(verify_program_, fed, keys, text_positions(seq(), start, fed.size()), {});
+    std::vector<HeadRow> head;
+    head_rows(&g, fed, /*verifying=*/true, head);
+    run_target(verify_program_, fed, keys, text_positions(seq(), start, fed.size()), {}, head);
     const double verify_ms = timer.elapsed_ms();
     GenerateStats& stats = g.result.stats;
     stats.spec_draft_ms += draft_ms;
@@ -612,8 +723,18 @@ std::optional<Engine::Handle> Engine::start(const GenerateRequest& request, Toke
         g.sampler = std::make_unique<Sampler>(g.request.sampling);
         g.acceptance = acceptance_;  // what the requests before it showed, until its own rounds show otherwise
         if (g.request.constraint) g.constraint = g.request.constraint->start();
-        g.argmax_only = has_argmax_ && !g.sampler->needs_logits() && !g.constraint && g.request.logprobs < 0;
-        argmax_only_ = g.argmax_only;
+        // A constraint's mask and the penalties change the row, and so does a cut past the candidates; else the row's
+        // candidates tell what the row would (settle_head reads the row where they do not).
+        const int64_t vocab = model_->info().vocab_size;
+        if (g.constraint || g.sampler->penalizes() ||
+            (!g.sampler->greedy() && !g.sampler->candidates_serve(candidates_, vocab)) ||
+            (g.request.logprobs >= 0 && g.request.logprobs > candidates_)) {
+            g.read = RowRead::Logits;
+        } else if (g.sampler->greedy() && g.request.logprobs < 0 && has_argmax_) {
+            g.read = RowRead::Argmax;
+        } else {
+            g.read = candidates_ > 0 ? RowRead::Candidates : RowRead::Logits;
+        }
         Timer timer;
         take_prefix(g.keys);
         const int64_t cached = reuse_prefix(g.keys);
@@ -634,7 +755,6 @@ bool Engine::advance(Handle h) {
     if (g.done) return true;
     try {
         select(g.sequence);
-        argmax_only_ = g.argmax_only;
         if (!g.decoding) {
             prefill_chunk(g);
         } else {
@@ -716,9 +836,11 @@ void Engine::prefill_chunk(Generation& g) {
         rows[j] = e->data<float>() + g.media_row[pos + j] * width;
         any_rows = true;
     }
+    // The last chunk's last row gives the first token (begin_decode); the chunks before it, nothing.
     forward(std::span<const int32_t>(prompt).subspan(pos, len), std::span<const PositionKey>(g.keys).subspan(pos, len),
             std::span<const RotaryPosition>(g.positions).subspan(pos, len),
-            any_rows ? std::span<const float* const>(rows) : std::span<const float* const>());
+            any_rows ? std::span<const float* const>(rows) : std::span<const float* const>(),
+            pos + len == n ? &g : nullptr);
     g.fed += len;
     if (snapshot_prefix_ && g.fed == snapshot_at) {
         Timer saving;
@@ -780,7 +902,7 @@ void Engine::decode_step(Generation& g) {
     } else if (g.ready.empty()) {
         const int32_t fed[] = {g.token};
         const PositionKey fed_key[] = {text_key(g.token)};
-        forward(fed, fed_key, text_positions(seq(), static_cast<int64_t>(seq().cached.size()), 1), {});
+        forward(fed, fed_key, text_positions(seq(), static_cast<int64_t>(seq().cached.size()), 1), {}, &g);
         g.ready.push_back(target_token(g, 0, g.result.tokens, nullptr));
     }
     g.token = g.ready.front();
@@ -839,7 +961,7 @@ void Engine::decode_together(std::span<Generation* const> gs) {
     std::vector<double> draft_ms(gs.size(), 0.0);
     std::vector<Segment> segments;
     std::map<std::string, std::vector<HostTensor>> rows;
-    bool logits = false;
+    std::vector<HeadRow> head;  // every row's: the batch graph's and the verify graph's heads read all of them
     std::vector<int> ks(gs.size(), 0);
     for (size_t i = 0; i < gs.size() && speculating; ++i) ks[i] = std::min(round_drafts(*gs[i]), share);
     std::vector<std::vector<int32_t>> together;  // the drafts of all, one run a depth
@@ -865,12 +987,13 @@ void Engine::decode_together(std::span<Generation* const> gs) {
                                     text_positions(seq(), at, fed[i].size()), {}, in);
         for (auto& [name, t] : in) rows[name].push_back(std::move(t));
         segments.push_back({static_cast<int64_t>(g.sequence), n});
-        logits = logits || !g.argmax_only;
+        head_rows(&g, fed[i], speculating, head);
     }
     inputs_.clear();
     for (auto& [name, list] : rows) inputs_[name] = concat_rows(list);
     outputs_.clear();
-    std::vector<std::string> wanted{logits ? "logits" : "argmax"};
+    std::vector<std::string> wanted;
+    read_head(head, wanted);
     std::span<const std::string> drafter_outputs;
     if (speculating) {
         drafter_outputs = sequences_[gs[0]->sequence].drafter->target_outputs();
@@ -878,8 +1001,8 @@ void Engine::decode_together(std::span<Generation* const> gs) {
     }
     Timer timer;
     session_->run_segments(speculating ? verify_program_ : kBatchProgram, segments, inputs_, outputs_, wanted);
+    settle_head(head);
     const double verify_ms = timer.elapsed_ms();
-    argmax_only_ = !logits;
     int64_t row = 0;
     for (size_t i = 0; i < gs.size(); ++i) {
         Generation& g = *gs[i];

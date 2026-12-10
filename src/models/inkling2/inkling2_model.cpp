@@ -392,7 +392,7 @@ public:
     // `drafter`: the checkpoint's drafter, its weights in `weights` under kDrafterPrefix. `vision`: its tower.
     Inkling2Model(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, const LoadOptions& options,
                   std::optional<dspark::Config> drafter, const std::optional<VisionConfig>& vision)
-        : cfg_(std::move(cfg)), info_(std::move(info)), weights_(std::move(weights)) {
+        : cfg_(std::move(cfg)), info_(std::move(info)), weights_(std::move(weights)), candidates_(options.candidates) {
         if (vision) vision_ = make_vision(*vision, *weights_);
         if (drafter) {
             block_ = std::make_unique<dspark::Drafter>(std::move(*drafter), *weights_, kDrafterPrefix, options.drafts);
@@ -479,8 +479,7 @@ private:
             logits = b.logits(all ? normed : g.slice(normed, 0, -1));
             g.output(dspark::kContextRow, all ? context : g.slice(context, 0, -1));
         }
-        g.output("logits", logits);
-        g.output("argmax", blocks::argmax_rows(g, logits));
+        blocks::head_outputs(g, logits, candidates_);
         g.validate();
     }
 
@@ -497,6 +496,7 @@ private:
     Config cfg_;
     ModelInfo info_;
     std::unique_ptr<WeightStore> weights_;
+    int64_t candidates_ = 0;  // LoadOptions::candidates
     graph::Graph step_, batch_, prefill_, verify_, draft_;
     bool batched_ = false;
     std::unique_ptr<dspark::Drafter> block_;

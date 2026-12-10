@@ -73,6 +73,7 @@ std::string_view op_name(OpKind kind) {
         case OpKind::BufferRead: return "BufferRead";
         case OpKind::Snake: return "Snake";
         case OpKind::Sample: return "Sample";
+        case OpKind::Candidates: return "Candidates";
         case OpKind::SparseAttention: return "SparseAttention";
         case OpKind::GatedStreamRead: return "GatedStreamRead";
         case OpKind::GatedStreamWrite: return "GatedStreamWrite";
@@ -591,6 +592,20 @@ Value Graph::sample(Value logits, Value draws) {
              "sample takes logits [R, N] and draws [R, 4] f32, both static; got ", shape_to_string(ls), " and ",
              shape_to_string(ds), " at ", where(logits));
     return add_node(OpKind::Sample, {logits, draws}, {}, {TensorType{DType::I32, {ls[0]}}}, "sample");
+}
+
+Graph::CandidateValues Graph::candidates(Value logits, Value draws, int64_t k) {
+    const Dims& ls = type(logits).shape;
+    const Dims& ds = type(draws).shape;
+    XS_CHECK(ls.size() == 2 && !is_symbol(ls[1]) && k >= 1 && k <= ls[1] && ds == (Dims{ls[0], 4}) &&
+                 type(logits).dtype == DType::F32 && type(draws).dtype == DType::F32,
+             "candidates take logits [R, N] f32 (N static, at least k = ", k, ") and draws [R, 4] f32; got ",
+             shape_to_string(ls), " and ", shape_to_string(ds), " at ", where(logits));
+    const Value v = add_node(OpKind::Candidates, {logits, draws}, TopKAttrs{k},
+                             {TensorType{DType::F32, {ls[0], k}}, TensorType{DType::I32, {ls[0], k}},
+                              TensorType{DType::F32, {ls[0], 6}}, TensorType{DType::I32, {ls[0]}}},
+                             "candidates");
+    return {v, Value{v.node, 1}, Value{v.node, 2}, Value{v.node, 3}};
 }
 
 namespace {
@@ -1264,6 +1279,7 @@ void Graph::validate_segments() const {
             case OpKind::Softmax:
             case OpKind::TopK:
             case OpKind::Sample:
+            case OpKind::Candidates:
             case OpKind::LayerNorm:
             case OpKind::L2Clip:
             case OpKind::MhcRoute:

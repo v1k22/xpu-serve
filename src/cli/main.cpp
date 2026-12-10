@@ -171,6 +171,10 @@ void add_engine_options(Args& a) {
                "speculative decoding: an MTP head picks among this many tokens, chosen by a one-bit "
                "sketch of the output layer and re-scored exactly (0: it reads the whole layer)",
                "64")
+        .value("candidates",
+               "sampling: a row's largest logits the device hands the sampler in place of the row, beside the row's "
+               "sums and a draw from all of it (0: every sampled row comes back whole)",
+               "256")
         .value("lora",
                "a LoRA adapter in llama.cpp's GGUF form, added to the weights it changes as the programs read them "
                "(the weights stay as stored)")
@@ -261,6 +265,8 @@ ServiceOptions service_options(const Args& a) {
     if (o.drafter.empty() && (spec == "dflash" || spec == "dspine")) fail("--spec ", spec, " needs --drafter <its checkpoint>");
     o.draft_shortlist = a.get_int("draft-shortlist");
     if (o.draft_shortlist < 0) fail("--draft-shortlist must be 0 or more, got ", o.draft_shortlist);
+    o.candidates = a.get_int("candidates");
+    if (o.candidates < 0) fail("--candidates must be 0 or more, got ", o.candidates);
     o.lora = a.get("lora");
     o.lora_scale = static_cast<float>(a.get_double("lora-scale"));
     if (o.lora.empty() && a.get("lora-scale") != "1") fail("--lora-scale scales --lora <adapter.gguf>");

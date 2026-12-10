@@ -15,9 +15,13 @@ using graph::Value;
 
 class Lfm3Model final : public Model {
 public:
-    // `batch`: build batch_graph().
-    Lfm3Model(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, bool batch)
-        : cfg_(std::move(cfg)), info_(std::move(info)), weights_(std::move(weights)), dec_(cfg_, *weights_) {
+    // `batch`: build batch_graph(). `candidates`: LoadOptions::candidates.
+    Lfm3Model(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, bool batch, int64_t candidates)
+        : cfg_(std::move(cfg)),
+          info_(std::move(info)),
+          weights_(std::move(weights)),
+          dec_(cfg_, *weights_),
+          candidates_(candidates) {
         build(step_, false);
         if (batch) build(batch_, true);
         batched_ = batch;
@@ -41,9 +45,7 @@ private:
         const Value h = dec_.layers(g, dec_.inputs(g));
         Graph::Scope scope(g, "head");
         const Value rows = dec_.final_norm(g, all_rows ? h : g.slice(h, 0, -1));
-        const Value logits = g.matmul(rows, dec_.embedding(g));  // the head is the embedding table
-        g.output("logits", logits);
-        g.output("argmax", blocks::argmax_rows(g, logits));
+        blocks::head_outputs(g, g.matmul(rows, dec_.embedding(g)), candidates_);  // the head is the embedding table
         g.validate();
         log::debug("lfm3: graph has ", g.nodes().size(), " nodes, ", g.kv_slots().size(), " kv and ",
                    g.conv_slots().size(), " conv slots");
@@ -53,6 +55,7 @@ private:
     ModelInfo info_;
     std::unique_ptr<WeightStore> weights_;
     Decoder dec_;
+    int64_t candidates_ = 0;
     graph::Graph step_, batch_;
     bool batched_ = false;
 };
@@ -84,7 +87,7 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     info.stop_token_ids = std::move(stops);
 
     return std::make_unique<Lfm3Model>(std::move(cfg), std::move(info), SafetensorsWeights::open_dir(dir),
-                                       options.batch);
+                                       options.batch, options.candidates);
 }
 
 }  // namespace xs::lfm3

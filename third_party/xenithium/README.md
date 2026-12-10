@@ -39,3 +39,7 @@ Ideas taken without their code:
 - Their QSA decode attention over short tiles of a row's selection, a work-group each (`qsa.cpp` `attn`): several
   work-groups a row, each a short run of blocks with its values loaded beside its keys (`sycl_qsa.cpp`
   `AttnDecodeKernel`).
+- Their sampler's candidates and log-probability records (`src/kernels/head/head.cpp` `head_cand_tiles`,
+  `src/kernels/head/logprob.cpp` `logprob_stats`): a row's k best lie in its k best 16-column tiles, and a small
+  record leaves the card in place of the row: `sycl_candidates.cpp` (the Candidates op: the k largest, the sums of
+  exp in f64 and a draw from the whole row, for the host's Sampler), also TopK of wide rows.

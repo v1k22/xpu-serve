@@ -22,10 +22,11 @@ int64_t media_width(const Config& cfg) {
 
 class Qwen3OmniModel final : public Model {
 public:
-    // `batch`: build batch_graph().
+    // `batch`: build batch_graph(). `candidates`: LoadOptions::candidates.
     Qwen3OmniModel(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, audio::MelParams mel,
-                   std::optional<qwen3_vision::Processor> processor, bool batch)
-        : cfg_(std::move(cfg)),
+                   std::optional<qwen3_vision::Processor> processor, bool batch, int64_t candidates)
+        : candidates_(candidates),
+          cfg_(std::move(cfg)),
           info_(std::move(info)),
           weights_(std::move(weights)),
           decoder_(cfg_.text, *weights_, kDecoder, "thinker.lm_head.weight", /*three_axes=*/true),
@@ -83,12 +84,11 @@ private:
         });
         Graph::Scope scope(g, "head");
         const Value normed = decoder_.final_norm(g, all_rows ? h : g.slice(h, 0, -1));
-        const Value logits = g.matmul(normed, decoder_.lm_head(g));
-        g.output("logits", logits);
-        g.output("argmax", blocks::argmax_rows(g, logits));
+        blocks::head_outputs(g, g.matmul(normed, decoder_.lm_head(g)), candidates_);
         g.validate();
     }
 
+    int64_t candidates_ = 0;
     Config cfg_;
     ModelInfo info_;
     std::unique_ptr<WeightStore> weights_;
@@ -131,7 +131,7 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     std::optional<qwen3_vision::Processor> processor;
     if (cfg.vision) processor = qwen3_vision::processor_spec(dir, *cfg.vision, options.image_max_pixels);
     return std::make_unique<Qwen3OmniModel>(std::move(cfg), std::move(info), std::move(weights), mel, processor,
-                                            options.batch);
+                                            options.batch, options.candidates);
 }
 
 }  // namespace xs::qwen3_omni

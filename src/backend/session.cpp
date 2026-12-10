@@ -1,5 +1,6 @@
 #include "backend/backend.h"
 
+#include <algorithm>
 #include <map>
 #include <set>
 
@@ -30,7 +31,7 @@ void Session::run_segments(size_t program, std::span<const Segment> segments, co
             TensorMap in, out;
             for (const auto& [name, t] : inputs) in[name] = rows_of(t, first, s.tokens);
             const int64_t before = num_cached(program);
-            run(program, in, out, only);
+            run(program, in, out, {});  // every output: the ones not asked for are kept for fetch
             done.emplace_back(s.sequence, before);
             for (auto& [name, t] : out) parts[name].push_back(std::move(t));
             first += s.tokens;
@@ -44,7 +45,19 @@ void Session::run_segments(size_t program, std::span<const Segment> segments, co
         throw;
     }
     use(current);
-    for (auto& [name, list] : parts) outputs[name] = concat_rows(list);
+    held_.clear();
+    for (auto& [name, list] : parts) {
+        const bool asked = only.empty() || std::find(only.begin(), only.end(), name) != only.end();
+        (asked ? outputs : held_)[name] = concat_rows(list);
+    }
+}
+
+void Session::fetch(std::span<const std::string> names, TensorMap& outputs) {
+    for (const std::string& name : names) {
+        const auto it = held_.find(name);
+        XS_CHECK(it != held_.end(), "the last run kept no output '", name, "' to fetch");
+        outputs[name] = it->second;
+    }
 }
 
 }  // namespace xs

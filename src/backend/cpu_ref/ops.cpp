@@ -905,6 +905,63 @@ HostTensor sample(const HostTensor& logits, const HostTensor& draws) {
     return out;
 }
 
+std::vector<HostTensor> candidates(const HostTensor& logits, const HostTensor& draws, int64_t k) {
+    check_f32(logits, "candidates logits");
+    check_f32(draws, "candidates draws");
+    XS_CHECK(logits.rank() == 2 && draws.shape() == (Dims{logits.dim(0), 4}) && k >= 1 && k <= logits.dim(1),
+             "candidates ", k, " of logits ", dims_to_string(logits.shape()), " with draws ",
+             dims_to_string(draws.shape()));
+    const int64_t rows = logits.dim(0), n = logits.dim(1);
+    auto [values, indices] = topk(logits, k);
+    HostTensor sums(DType::F32, {rows, 6});
+    HostTensor drawn(DType::I32, {rows});
+    const auto pair = [](double v, float* out) {
+        out[0] = static_cast<float>(v);
+        out[1] = static_cast<float>(v - static_cast<double>(out[0]));
+    };
+    for (int64_t r = 0; r < rows; ++r) {
+        const float* l = logits.data<float>() + r * n;
+        const float* d = draws.data<float>() + r * 4;
+        float* out = sums.data<float>() + r * 6;
+        const double u = static_cast<double>(d[0]) + static_cast<double>(d[1]);
+        const auto temperature = static_cast<double>(d[2]);
+        const auto x = static_cast<int64_t>(d[3]);
+        XS_CHECK(x >= -1 && x < n, "candidates: row ", r, "'s draw excludes token ", x, " of ", n);
+        const double m = *std::max_element(l, l + n);
+        double s = 0.0, st = 0.0;
+        for (int64_t i = 0; i < n; ++i)
+            s += std::exp(static_cast<double>(l[i]) - m);
+        const auto weight = [&](int64_t i) { return std::exp((static_cast<double>(l[i]) - m) / temperature); };
+        if (temperature > 0.0) {
+            for (int64_t i = 0; i < n; ++i)
+                st += weight(i);
+        }
+        pair(s, out);
+        pair(st, out + 2);
+        out[4] = x >= 0 ? l[x] : 0.0f;
+        out[5] = 0.0f;
+        int32_t& token = drawn.data<int32_t>()[r];
+        token = -1;
+        if (d[0] < 0.0f || temperature <= 0.0) continue;
+        // Sampler::draw over the row in index order without x: the first token whose weight the draw falls within.
+        double left = u * (st - (x >= 0 ? weight(x) : 0.0));
+        for (int64_t i = 0; i < n; ++i) {
+            const double w = i == x ? 0.0 : weight(i);
+            if (w <= 0.0) continue;
+            token = static_cast<int32_t>(i);
+            if (left < w) break;
+            left -= w;
+        }
+        out[5] = token >= 0 ? l[token] : 0.0f;
+    }
+    std::vector<HostTensor> out;
+    out.push_back(std::move(values));
+    out.push_back(std::move(indices));
+    out.push_back(std::move(sums));
+    out.push_back(std::move(drawn));
+    return out;
+}
+
 HostTensor reduce_sum(const HostTensor& x, int axis) {
     check_f32(x, "reduce_sum x");
     const int64_t dim = x.dim(static_cast<size_t>(axis));

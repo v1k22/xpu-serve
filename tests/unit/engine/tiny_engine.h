@@ -45,8 +45,10 @@ public:
     // `batch`: a batch graph too (Model::batch_graph), and a verify graph that allows segments.
     // `sliding`: the target is its attention layer alone, over a sliding window of kWindow tokens (no conv or
     // recurrent state: a model such as Gemma 4).
-    explicit TinySpecModel(bool argmax = false, bool block = false, bool batch = false, bool sliding = false)
-        : argmax_(argmax), block_(block), batch_(batch), sliding_(sliding) {
+    // `candidates`: the target programs' rows give that many candidates each (blocks::head_outputs), "argmax" too.
+    explicit TinySpecModel(bool argmax = false, bool block = false, bool batch = false, bool sliding = false,
+                           int64_t candidates = 0)
+        : argmax_(argmax), block_(block), batch_(batch), sliding_(sliding), candidates_(candidates) {
         test::TensorRng rng(7);
         const HostTensor embed = rng.uniform(DType::F32, {kVocab, kHidden});
         HostTensor head(DType::F32, {kVocab, kHidden}), draft_head(DType::F32, {kVocab, kHidden});
@@ -183,8 +185,12 @@ private:
     void finish_target(Graph& g, Value h, Value pos, bool all_logits, bool hidden_out) const {
         const Value hidden = g.rms_norm(h, 1e-6f);
         const Value logits = g.matmul(all_logits ? hidden : g.slice(hidden, 0, -1), g.weight(weights_, "lm_head"));
-        g.output("logits", logits);
-        if (argmax_) g.output("argmax", blocks::argmax_rows(g, logits));
+        if (candidates_ > 0) {
+            blocks::head_outputs(g, logits, candidates_);
+        } else {
+            g.output("logits", logits);
+            if (argmax_) g.output("argmax", blocks::argmax_rows(g, logits));
+        }
         if (hidden_out && !block_) g.output("hidden", hidden);
         if (hidden_out && block_) {  // the block drafter's context: a key and a value per token, in its own slot
             const auto row = [&](const char* w) {
@@ -220,6 +226,7 @@ private:
     bool block_ = false;
     bool batch_ = false;
     bool sliding_ = false;
+    int64_t candidates_ = 0;
     test::MemoryWeights weights_;
     ModelInfo info_;
     Graph step_, batch_graph_, prefill_, verify_, draft_, draft_batch_;
@@ -231,11 +238,13 @@ private:
 // `sliding`: the model's target is attention alone over a sliding window (TinySpecModel), its session keeping only
 // that window when `window_kv` (EngineOptions::window_kv; cpu-ref keeps every key, and the engine reuses a prefix as
 // if it did not).
+// `candidates`: the target's rows give that many candidates each (TinySpecModel), which sampled requests read.
 inline std::unique_ptr<Engine> make_engine(int spec_k, int64_t prefill_chunk, bool argmax = false, bool block = false,
                                            int64_t sequences = 1, bool batch = false, int64_t verify_rows = 64,
-                                           bool adaptive_k = false, bool sliding = false, bool window_kv = false) {
+                                           bool adaptive_k = false, bool sliding = false, bool window_kv = false,
+                                           int64_t candidates = 0) {
     static const auto backend = make_cpu_ref_backend();
-    auto model = std::make_unique<TinySpecModel>(argmax, block, batch, sliding);
+    auto model = std::make_unique<TinySpecModel>(argmax, block, batch, sliding, candidates);
     std::vector<const Graph*> programs{&model->graph()};
     if (batch && spec_k == 0) programs.push_back(model->batch_graph());
     SessionOptions options;
@@ -267,9 +276,10 @@ inline std::unique_ptr<Engine> make_engine(int spec_k, int64_t prefill_chunk, bo
 // the rounds of the sequences in flight verify as one step of up to `verify_rows` rows.
 inline std::unique_ptr<Engine> make_lookup_engine(int spec_k, int64_t prefill_chunk, spec::NgramOptions n,
                                                   bool argmax = false, int64_t sequences = 1, bool batch = false,
-                                                  int64_t verify_rows = 64, bool adaptive_k = false) {
+                                                  int64_t verify_rows = 64, bool adaptive_k = false,
+                                                  int64_t candidates = 0) {
     static const auto backend = make_cpu_ref_backend();
-    auto model = std::make_unique<TinySpecModel>(argmax, false, /*batch=*/true);
+    auto model = std::make_unique<TinySpecModel>(argmax, false, /*batch=*/true, false, candidates);
     const std::vector<const Graph*> programs{&model->graph(), model->batch_graph()};
     SessionOptions options;
     options.precision = DType::F32;

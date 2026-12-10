@@ -110,6 +110,9 @@ enum class OpKind : uint8_t {
                       // (A = GatedStreamAttrs), f32: Qwen4's gated residual reading its streams
     GatedStreamWrite, // (r [..., S, D], v [..., S], y [..., D]) -> [..., S, D]: r[..., s, :] + A.gain
                       // sigmoid(A.scale v[..., s]) y[..., :], f32: a branch's output added into each stream by its gate
+    Candidates,  // (logits [R, N] f32, draws [R, 4] f32) -> (values [R, k] f32, indices [R, k] i32, sums [R, 6] f32,
+                 //  drawn [R] i32): what the host's Sampler reads of each row in place of the row (TopKAttrs::k); see
+                 //  below
 };
 
 // SparseAttention (A = SparseAttentionAttrs): the step's T queries are the last T of the L keys, query t at position
@@ -132,6 +135,17 @@ enum class OpKind : uint8_t {
 // total. A token weighs exp((logit - largest) / temperature); the one drawn is the first candidate whose running
 // weight passes u times the candidates' total. Computed in f32 on a device (the host's Sampler in f64), so a draw
 // within rounding of a boundary may land on its neighbour.
+
+// Candidates (k = TopKAttrs::k): values and indices are TopK's, the row's k largest logits (larger first, equal ones
+// the lower index first). Row r's draw is draws[r] = (u_hi, u_lo, t, x): u = u_hi + u_lo in [0, 1) a uniform draw of
+// the host's Sampler (Sampler::candidate_draw), or u_hi < 0 for none; t a temperature (<= 0: none); x a token, or -1.
+// With m the row's largest logit and w_n = exp((l_n - m) / t), sums[r] = (s hi, s lo, st hi, st lo, l_x, l_drawn): s =
+// sum_n exp(l_n - m) and, when t > 0, st = sum_n w_n (else 0), each computed in f64 and given as two f32 whose sum is
+// the value (hi the value rounded to f32, lo the rest); l_x the logit at x (0 when x < 0). With a draw (u_hi >= 0,
+// t > 0), drawn[r] is the first n != x in index order whose running sum of w passes u (st - w_x) (w_x = 0 when x < 0;
+// the last n with w_n > 0 when rounding leaves the sum below it), the token the host's Sampler draws from the whole
+// row, and l_drawn its logit; else drawn[r] = -1 and l_drawn 0. The sums' order is the backend's (cpu-ref's is index
+// order, the host Sampler's): a draw within f64 rounding of a boundary may take its neighbour.
 
 // Buffers (BufferWrite, BufferRead): a tensor of BufferAttrs::shape that the session keeps on its device between
 // runs under BufferAttrs::label, for all of its programs (not a sequence's: no reset, truncate or snapshot touches
@@ -446,6 +460,11 @@ public:
     Value snake(Value x, Value alpha, Value beta, int axis);
     // A token of each row of logits [R, N], draws [R, 4] (see Sample).
     Value sample(Value logits, Value draws);
+    // Each row's candidates of logits [R, N] (R may be kT), draws [R, 4] (see Candidates).
+    struct CandidateValues {
+        Value values, indices, sums, drawn;
+    };
+    CandidateValues candidates(Value logits, Value draws, int64_t k);
     // Qwen Sparse Attention over a KV slot's keys and values and the indexer keys of another slot (see above); with
     // `at` (a slot of the rows' rotary positions) and `pair_axes`, the group keys rotate at positions on several axes.
     Value sparse_attention(Value q, Value k_all, Value v_all, Value iq, Value ik, Value iv, Value key_norm,
