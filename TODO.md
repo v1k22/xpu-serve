@@ -546,7 +546,12 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       the calling thread (the table's pages mapped at load), a run's inputs and outputs through pinned host memory the
       session owns. One B60: Qwen4 decode +16 to +22 %, with MTP +22 to +27 %; Qwen3.5-4B decode +5 to +6 %
 - [ ] An MTP prefill's hidden rows stay on the device for the drafter (today 32 MiB down and up again a 1,024-token
-      Qwen4 chunk, 22 ms of its 360); the pool's fan-out wakes only the workers a call uses
+      Qwen4 chunk, 22 ms of its 360): buffers addressed by row, `ChainDrafting::prepare_draft` taking where the rows
+      are (docs/decisions/0047, round 2: proposed, an interface change held for a decision)
+- [x] The host side's leftovers (docs/decisions/0047, round 2): a parallel call wakes only the pool's workers it uses
+      (2 threads of 192: 200 to 270 us to 16.5), Qwen4's n-gram table mapped at load only where the host's memory can
+      keep it, `XS_SYCL_TIMELINE` over the legacy Level Zero adapter (the V2 adapter lost the device), a failed
+      generation's error kept when its sequence cannot reset, segment tables from pinned memory
 - [x] Qwen4 q4 on one B60 at `--ctx 67584 --kv-dtype i8 --spec mtp --spec-k 2`: a generation reaching 65,538 tokens
       failed with "out of device memory: 33 MiB more" (3 of 300 hard-100 answers). The session reserved the draft
       program with a step of 0, so the MTP head's own KV slot was never reserved at load and grew by doubling; its

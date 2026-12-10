@@ -8,7 +8,11 @@ the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs
 memory (2026-12-09), and Qwen4's sparse attention at decode and verify: the selection in their layout and select over
 our exact intervals, a decode attention kernel (2026-12-09), and a Gated DeltaNet layer's short steps in one launch,
 their decode core (2026-12-09), and the head of a step: sampling on the device from a row's candidates, a q8 head's
-argmax in two stages (2026-12-10); the other families to follow, each with its own measurement
+argmax in two stages (2026-12-10); the other families to follow, each with its own measurement. Round 2's host
+leftovers are ours (2026-12-10): a parallel call wakes only the pool's workers it uses, the n-gram table is mapped at
+load only where the host's memory can keep it, timelines run over the legacy Level Zero adapter, segment tables go up
+from pinned memory. The MTP drafter's rows handed over on the device (their engine's way) are proposed, not built: an
+interface change, held for a decision
 
 ## Context
 
@@ -433,7 +437,9 @@ What changed:
   into the staging. No input is f16 on the device today (the n-gram rows feed matmuls that read them in f32), so
   nothing goes up in f16.
 
-The rest the measurement showed, each above 50 us a step or a chunk, and why it stays:
+The rest the measurement showed, each above 50 us a step or a chunk, and why it stays (the pool, the segment tables
+and the two cards' uploads were taken up later in round 2, the host side's leftovers below; the hidden rows'
+hand-off is proposed there):
 
 - An MTP prefill sends every row's hidden streams to the host for the drafter's pairs and back up into the draft
   program: 32 MiB each way a 1,024-token Qwen4 chunk, 18.5 ms down and 3.9 ms up of the 360 ms it takes. A hand-off that
@@ -622,6 +628,63 @@ with a per-row or a whole-head bound certified none: the bound has to be per gro
 where it leaves 1 GiB of the device beside the session's reservation (backend option `two_stage_head=auto|on|off`):
 contexts are reserved first and never shrink for it. Not taken: a verify of 3 or more rows (the q8 head on the
 matrix-engine GEMV, whose rounding the rescore would have to follow), Qwen4's q4 head (nothing to rescore).
+
+### The MTP drafter's rows handed over on the device (round 2): proposed, not built
+
+Their engine keeps the target's rows on the device for its MTP head. Ours sends them to the host and back: the
+prefill and verify programs output `hidden` (a row a token: Qwen4's four streams, 32 KiB), the chain drafter keeps it
+in host memory until it runs the pairs, and the draft program takes it as an input; each draft's own row goes down
+and up again for the next. A 1,024-token Qwen4 chunk moves 32 MiB each way (18.5 ms down, 3.9 ms up, of about 360 ms),
+and on the B60 pinned memory does not make a large copy faster, so only not copying helps.
+
+The design that fits the graphs: buffers addressed by row. The graph's buffers already hand a value from one program
+to another without the host (an image decoder's stages), but as a contiguous run of a static row count, in f16 at f16
+precision, outside graphs of segments, and freed by `release_scratch`. The hand-off needs a buffer row per row of a
+value, given by an i32 input (a scatter and a gather, allowed in graphs of segments since each row stands alone),
+the value's own dtype (the draft must read the bits it reads today), the buffer kept and billed with the reservation,
+and on a split the written rows copied to a reader on another device. The prefill and verify programs would scatter
+`hidden` into a ring per sequence, the draft programs gather their pairs' rows from it and scatter their own next row
+into it; the chain drafter keeps tokens, positions and image rows as now and addresses the ring, every target run
+taking its rows' places from it. That changes `ChainDrafting::prepare_draft` (where the rows are, not their values),
+adds a `LoadOptions` field (the ring's rows: the model builds the buffer's shape at load) and a drafter input to every
+target run, and touches every test that drives a draft program with host rows. A slot kind of its own (per sequence,
+cut back like KV) was the other candidate: more IR, and a chained draft's row is no target position. Held for a
+decision on the interface; nothing of it is in the tree.
+
+### The host side's leftovers (round 2): the pool's wake, the n-gram table at load, timelines, segment tables: ours
+
+What round 2's host measurement left (above), measured again and fixed where it was cheap. No idea or code of theirs.
+
+- **The pool** (`util/parallel.cpp`): its workers slept on one condition variable and every parallel call woke all of
+  them (`notify_all`), however few it used: on the B60 host's 192 threads a call on 2 threads took 200 to 270 us, on
+  all of them 435. Each worker now sleeps on a semaphore of its own and a call wakes the ones it uses (participant i
+  is worker i): 16.5 us on 2 threads, 60 on 32, 290 on all 192. Waking them as a tree (each woken worker waking two
+  more) was slower up to 32 threads, each level a wake-up's latency, and is not kept. No decode step calls the pool;
+  a Qwen4 prefill chunk's n-gram rows (32 threads) and an image's resize do.
+- **The n-gram table at load**: `populate` reads Qwen4's 21.8 GB table into the page cache at load, of no use where
+  the cache cannot keep it. It now runs only when the table is at most half the host's memory (`host_memory_bytes`:
+  the physical memory, or the memory cgroup's limit when smaller); otherwise the rows fault in as steps read them,
+  as before round 2, and the load says so. The B60 host (499 GiB) populates; ptl-86 (30 GiB) would not. Populating a
+  part of it was not chosen: the rows fall at random, so a part spares the rest none of their faults.
+- **Timelines** (`XS_SYCL_TIMELINE`): no growing event list and no host step quadratic in the run: a launch on a timed
+  queue costs 22 us to submit against 4 untimed, flat over 64,000 launches with an event taken for each
+  (`ext_oneapi_get_last_event`). The hang was a lost device. Qwen3.8-27B Q8_0 on two B60s lost it
+  (UR_RESULT_ERROR_DEVICE_LOST) within the first few timed decode steps in every run at main (7 of 7, with or without
+  `XS_SYCL_SYNC`, either card first), the kernel driver resetting the engine of the card that ran the first stage.
+  The process then tore its sessions down and spun in the driver's free of its pinned memory (`zeMemFree` waiting on
+  a lost device: the 100 % CPU), and the error never showed: the engine's reset of the failed sequence threw as well
+  and took its place. Over the legacy Level Zero adapter (`SYCL_UR_USE_LEVEL_ZERO_V2=0`) the same runs complete, so
+  the backend selects it when a timeline is asked for, unless the environment names an adapter; and the engine now
+  logs a failed generation's error first and forgets the sequence's cache when its reset fails too. (Qwen3.5-4B on one
+  card had hung once in eleven timed runs at main, at teardown.)
+- **Segment tables** (`segment_tables`): a step of several sequences copied its three tables up from pageable vectors;
+  now one copy from pinned memory the program owns, reused once the run before has waited.
+- **Two cards' uploads** (about 150 us a stage of a Qwen3.8-27B decode step, one card's 11): the time is the first
+  copy a run submits, whichever input it is (the rest take 4 us), and it is the card waking: a card idles while the
+  other runs its stage (about 35 ms), and after 20 ms or more of idle the first command a queue takes costs 150 to 200
+  us to submit, against 7 to 13 us after 5 ms (a two-context microbenchmark of a stage's copies and kernels, with the
+  host waiting between runs). No change: nothing in the session makes the card idle, and keeping it busy would cost
+  more than it saves.
 
 ## Measured
 
@@ -1400,6 +1463,85 @@ with top-p 0.95, and at the models' defaults (Qwen4's temperature 1, top-k 20, t
 (`top_logprobs` 5, greedy and sampled, 20 requests) the same tokens and values as main's within 7.3e-12. KL of the
 Qwen4 q4 pack from fp32 0.10094, as main.
 
+### Round 2: the host side's leftovers (2026-12-10)
+
+**The pool's wake**, a parallel call with an empty task each, median of 300 calls with the workers asleep between
+them, us, main 87ed42e / now (two runs each; the B60's host has 192 threads, ptl-86's 16):
+
+| threads a call | B60 host | ptl-86 |
+|---|---|---|
+| 2 | 201 to 266 / 16.5 | 13.7 to 14.5 / 5.2 |
+| 4 | 214 to 279 / 19.2 to 19.9 | 17.2 to 18.7 / 5.2 |
+| 8 | 247 to 300 / 25 to 26 | 20.5 to 20.9 / 10 to 12 |
+| 16 | 299 to 316 / 37 to 39 | 24.5 to 24.9 / 24 to 30 (all of them) |
+| 32 | 318 to 324 / 60 to 63 | |
+| all 192 | 435 to 445 / 290 to 297 | |
+
+**The MTP hand-off today**, Qwen4 q4 with MTP k = 2 on one B60, timers around a run's copies: a 1,024-token prefill
+chunk's downloads 19.3 ms (the hidden rows; the argmax alone 15 us) and the draft run's upload of the same rows 4 to 5
+ms. MTP's whole cost to prefill (end to end below, main): 16K-token prompts 3,436 tok/s plain against 2,764 with MTP, 72
+ms more a 1,024-token chunk, a third of it the hand-off. In decode the rows are about 0.1 ms of a 15.2 ms round (a
+verify's three rows down, each draft's row down and up).
+
+**Segment tables**, Qwen4 q4 over the chat prompts with `--sequences 2`, a step's host time before its uploads
+(checks, tables, plan), us, two runs each: a two-sequence decode step 59.9 and 60.3 at main, 50.9 and 48.0 now; a
+two-sequence MTP verify 69.2 and 74.2, 61.4 and 60.5.
+
+**Two cards' uploads**, Qwen3.8-27B Q8_0, a decode step's stage: 150.4 and 154.8 us at main, 148.1 now; per input,
+the run's first copy 148 us (token ids on the first card, the handed state on the second), the others 4.4. The
+microbenchmark (a context and queue per card, a stage's three copies, 200 kernels and a download, the host waiting
+between runs): the first copy after 0, 1 or 5 ms of idle 6 to 13 us, after 20 or 35 ms 149 to 200 us; the stage's
+200 small kernels then took 2.6 ms against 0.5.
+
+**Timelines**, Qwen3.8-27B Q8_0 on two B60s, `bench` with `XS_SYCL_TIMELINE`, 512-token prompt: main lost the device
+in the first timed steps in 7 runs of 7 (V2 adapter), the legacy adapter by environment 1 of 1 complete; this
+branch (the legacy adapter chosen by the backend) 2 of 2 complete (16 and 32 tokens), and Qwen3.5-4B 2 of 2, Qwen4
+with MTP k = 2 over the chat prompts 1 of 1.
+
+End to end on one B60 (Qwen3.8-27B: both), main 87ed42e against this branch in one session as main, this, main,
+this, through the script of round 1 with MTP over 2,048- and 16,384-token prompts and Qwen3.5-4B's MTP over the chat
+prompts added; each cell the mean of the two runs, each run the median of its warm runs 1 and 2 (of 3); prefill tok/s
+/ decode tok/s (tokens per verify):
+
+| case | main | now | prefill | decode |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 | 3,294 / 104.3 | 3,302 / 104.5 | +0.3 % | +0.1 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 3,778 / 97.8 | 3,784 / 97.8 | +0.2 % | 0.0 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 3,436 / 97.0 | 3,440 / 97.0 | +0.1 % | -0.1 % |
+| Qwen4-35B-A3B q4, prompt 2,048, MTP k = 2 | 3,023 / 174.9 | 3,040 / 175.1 | +0.5 % | +0.1 % |
+| Qwen4-35B-A3B q4, prompt 16,384, MTP k = 2 | 2,764 / 171.9 | 2,777 / 171.9 | +0.5 % | 0.0 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 1,088 / 104.7 | 1,090 / 104.6 | +0.2 % | 0.0 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 986 / 140.3 (2.12) | 994 / 140.5 (2.12) | +0.8 % | +0.1 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 2,619 / 133.5 (2.15) | 2,612 / 133.5 (2.15) | -0.3 % | 0.0 % |
+| Qwen3.5-4B q4, prompt 512 | 5,114 / 122.2 | 5,121 / 122.2 | +0.1 % | 0.0 % |
+| Qwen3.5-4B q4, prompt 2,048 | 5,782 / 120.4 | 5,782 / 120.5 | 0.0 % | 0.0 % |
+| Qwen3.5-4B q4, prompt 16,384 | 5,083 / 106.5 | 5,084 / 106.5 | 0.0 % | 0.0 % |
+| Qwen3.5-4B q4, prompt 2,048, MTP k = 2 | 5,166 / 256.4 | 5,146 / 256.4 | -0.4 % | 0.0 % |
+| Qwen3.5-4B q4, prompt 16,384, MTP k = 2 | 4,592 / 229.4 | 4,570 / 229.4 | -0.5 % | 0.0 % |
+| Qwen3.5-4B q4, six chat prompts, plain | 1,774 / 121.7 | 1,773 / 121.7 | 0.0 % | 0.0 % |
+| Qwen3.5-4B q4, six chat prompts, MTP k = 2 | 1,642 / 210.5 (2.38) | 1,648 / 210.7 (2.38) | +0.3 % | +0.1 % |
+| Qwen3.5-4B q4, six chat prompts, prompt lookup | 1,773 / 123.7 (1.03) | 1,772 / 123.7 (1.03) | -0.1 % | 0.0 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 512 | 844 / 14.3 | 844 / 14.4 | -0.1 % | +0.3 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 2,048 | 1,028 / 14.3 | 1,018 / 14.3 | -1.0 % | 0.0 % |
+
+The two-card 2,048-token prefill moves run to run (1,013 to 1,028 tok/s): two more pairs gave main 1,019 and
+this branch 1,021 and 1,027.
+
+Qwen3.5-4B's MTP prefill: main's first run was the high one (5,190 and 4,620); its second gave 5,143 and 4,565,
+this branch's 5,143 to 5,150 and 4,565 to 4,574.
+
+Nothing moved beyond the runs' spread; none of this round's leftovers is on a step's device path.
+Gates: the CPU suite 838 / 838 (834 and four new); the device suites 151 / 151 at f16 and at f32 on the B60. Text as
+main's (each run's timings aside) and the same tokens per verify: Qwen4 q4 greedy plain and with MTP k = 2 and
+Qwen3.5-4B q4 with MTP k = 2 over the six chat prompts of 128 tokens; seeded (temperature 0.8, top-k 40) with MTP for
+both over three; an image prompt on Qwen4 with `--image-max-pixels 200704` and MTP over two; two sequences through
+`serve --sequences 2` with MTP (six requests in pairs: the same messages and the same rounds, drafts and accepted
+drafts); Qwen3.8-27B Q8_0 on two cards with MTP k = 2, prompts of 64 tokens: the same text and tokens per verify on the
+two prompts both binaries completed (3.00 and 2.52); that setup lost the device at load or in its first steps
+in most runs of this session, main's binary as well (alternated on one prompt: main 0 of 2, this branch 1 of 2;
+main completed the third prompt once, at 2.86, this branch in none of four tries), the kernel driver logging
+`VM worker error: -16` on the first card each time, while the same two cards ran every plain case above.
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -1490,6 +1632,16 @@ Qwen4 q4 pack from fp32 0.10094, as main.
   the stream's order by whichever path samples: code that draws from a request's Sampler goes through `next_uniform`.
 - `Session::fetch` gives an output of the last run only until the next use of the session's device: the engine calls
   it right after its run, before a drafter or another sequence runs.
+- A parallel call wakes the pool's workers it uses, worker i as participant i, each on a semaphore of its own: code
+  that wants a call on many threads to start faster than one wake-up after another would wake them as a tree (slower
+  up to 32 threads on the B60's host when tried).
+- Loading Qwen4 maps its n-gram table only on a host with twice its size in memory (the cgroup's limit counts): a
+  smaller one pays a page fault the first time a step reads each of its pages.
+- `XS_SYCL_TIMELINE` switches the process to the legacy Level Zero adapter (`SYCL_UR_USE_LEVEL_ZERO_V2=0`) unless the
+  environment names one: a timeline's speed is the legacy adapter's (Qwen3.5-4B's timed decode 73 tok/s against 76
+  to 80 over V2). Once the V2 adapter keeps the device through timed runs, the choice can go.
+- A failed generation logs its error before its sequence is reset; a reset that fails (a lost device) is logged too
+  and the engine forgets the sequence's cache.
 - A q8 head with a two-stage copy holds it on the device (Qwen3.5-4B: 399 MiB, made only where 1 GiB stays free). Its
   rescore reads the q8 rows with gemv_quant_t's row loop (`quant_rows_dot`): a change to how that loop computes a row
   must keep the rescore's bits the q8 head's (the device test `a q8 head's argmax in two stages` compares them).
