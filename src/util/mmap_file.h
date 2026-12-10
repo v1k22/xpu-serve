@@ -32,4 +32,8 @@ private:
 // that is not mapped is left alone.
 void populate(const void* data, size_t bytes);
 
+// The host memory this process can hold in its page cache: the machine's physical memory, or a smaller limit of the
+// process's memory cgroup (a container's). 0 when unknown.
+size_t host_memory_bytes();
+
 }  // namespace xs

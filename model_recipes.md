@@ -988,7 +988,9 @@ xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
 ```
 
 - **The n-gram table stays in host memory**: 21.8 GB at q8 in a pack (the release's is 41 GB of BF16), 16 rows of 128
-  read a token, as llama.cpp keeps it. Give the host that much free memory beside the pack's files.
+  read a token, as llama.cpp keeps it. Give the host that much free memory beside the pack's files. A host with at
+  least twice the table's size in memory maps its pages at load (0.4 to 0.8 s from the page cache); a smaller one
+  reads them as steps need them (a page fault the first time each is read), and its load says so.
 - **Context**: sparse attention lets a token attend to the 2,048 tokens its indexer picks (512 groups of 4) and its
   own unfinished group. Up to 2,051 tokens that is every earlier token, so `--ctx 2051` or less builds plain causal
   attention (exact, and the fastest decode); a longer `--ctx` builds the sparse kernels. The model's positions go to

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 #include "quant/quant.h"
 #include "util/error.h"
@@ -128,20 +129,27 @@ NgramTable::NgramTable(const Ngram& cfg, int64_t vocab_size, const WeightStore& 
         shards_.push_back(t);
     }
     // The table's pages mapped now: a step's rows fall on pages at random, each a page fault the first time it is read.
-    Timer timer;
+    // A table of more than half the host's memory is left to fault its pages in as rows need them: the page cache
+    // would not keep it, and reading it whole at load would only push out what the cache holds.
+    std::vector<std::pair<const void*, size_t>> parts;
     size_t bytes = 0;
-    const auto map = [&](const void* data, size_t n) {
-        populate(data, n);
-        bytes += n;
-    };
     for (const TensorView* t : shards_) {
-        map(t->data, t->nbytes());
+        parts.emplace_back(t->data, t->nbytes());
         if (is_quantized(t->dtype)) {
             const auto group_bytes = static_cast<size_t>(t->numel() / t->quant.group) * sizeof(uint16_t);
-            map(t->quant.scales, group_bytes);
-            if (t->quant.biases != nullptr) map(t->quant.biases, group_bytes);
+            parts.emplace_back(t->quant.scales, group_bytes);
+            if (t->quant.biases != nullptr) parts.emplace_back(t->quant.biases, group_bytes);
         }
     }
+    for (const auto& part : parts) bytes += part.second;
+    const size_t memory = host_memory_bytes();
+    if (memory > 0 && bytes > memory / 2) {
+        log::info("qwen4: the n-gram table's ", bytes >> 20, " MiB are more than half the host's ", memory >> 20,
+                  " MiB of memory: its pages are read as steps need them, not at load");
+        return;
+    }
+    Timer timer;
+    for (const auto& [data, n] : parts) populate(data, n);
     log::debug("qwen4: the n-gram table's ", bytes >> 20, " MiB mapped in ", static_cast<int>(timer.elapsed_ms()),
                " ms");
 }

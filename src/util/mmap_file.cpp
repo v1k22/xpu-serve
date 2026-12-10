@@ -7,6 +7,7 @@
 
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 
@@ -64,6 +65,32 @@ void populate(const void* data, size_t bytes) {
     if (::madvise(reinterpret_cast<void*>(first), end - first, MADV_POPULATE_READ) != 0 && errno == EINVAL) {
         ::madvise(reinterpret_cast<void*>(first), end - first, MADV_WILLNEED);
     }
+}
+
+namespace {
+
+// A cgroup's memory limit from its file ("max", or bytes); 0 when the file is absent or holds no limit.
+size_t cgroup_limit(const char* path) {
+    std::FILE* f = std::fopen(path, "r");
+    if (f == nullptr) return 0;
+    unsigned long long v = 0;
+    const bool read = std::fscanf(f, "%llu", &v) == 1;
+    std::fclose(f);
+    return read ? static_cast<size_t>(v) : 0;
+}
+
+}  // namespace
+
+size_t host_memory_bytes() {
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long page = ::sysconf(_SC_PAGESIZE);
+    size_t bytes = pages > 0 && page > 0 ? static_cast<size_t>(pages) * static_cast<size_t>(page) : 0;
+    // cgroup v2, then v1 (whose "no limit" is a number near the largest page-aligned 64-bit value)
+    for (const char* path : {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"}) {
+        const size_t limit = cgroup_limit(path);
+        if (limit > 0 && (bytes == 0 || limit < bytes)) bytes = limit;
+    }
+    return bytes;
 }
 
 void MappedFile::release() noexcept {
