@@ -165,6 +165,12 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       scratch for the expert matmuls and sparse attention; other scratch that grows with a kernel's needs is not
       billed)
 - [x] Sampling: temperature, top-k, top-p, min-p, penalties, seed; device-side argmax / top-k
+- [x] A sampled row's candidates on the device (graph.h Candidates: the k largest, the sums of exp in f64, a draw from
+      the whole row) in place of the row, the row fetched where they do not tell; log-probabilities from them
+      (docs/decisions/0047, round 2)
+- [x] A q8 head's argmax in two stages over a q4 copy, certified, at 1 or 2 rows (decision 0047, round 2)
+- [ ] The two-stage head at 3 rows or more (a verify on the matrix-engine GEMV); the candidates' selection faster
+      (0.1 ms a row; a scan-placed gather on 1,024 work-items measured slower); penalties served from the candidates
 - [x] OpenAI API: `/v1/chat/completions` (stream + non-stream, tools, reasoning), `/v1/completions`, `/v1/models`,
       `/health`
 - [ ] `/metrics` (Prometheus): requests, tokens, latency, speculative acceptance

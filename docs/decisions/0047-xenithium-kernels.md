@@ -1311,6 +1311,95 @@ six the same and four take a near synonym after 72 to 522 characters ("Filter ou
 new cases), 148 / 148 on the Arc B390 (the case that reserves the most memory the driver reports free left out, as
 before); the CPU suite 828 / 828.
 
+### Round 2: the head of a step (2026-12-10)
+
+Inside the engine first, on one Arc Pro B60 (main 7455985 with bench's sampling flags, a probe build with timers
+around a step's parts and a wait for the device before its downloads), the median a decode token over six chat
+prompts (128 tokens), us; the q4 packs; a row's download once the device is done, the host Sampler's time over it,
+and token_logprobs':
+
+| step | the step | download | Sampler | log-probabilities |
+|---|---|---|---|---|
+| Qwen4 greedy | 9,582 | 9 (the argmax) | | |
+| Qwen4 greedy, top_logprobs 5 | 11,078 | 429 | 72 | 1,034 |
+| Qwen4 temperature 0.8, top-k 40 | 10,145 | 430 | 168 | |
+| Qwen4 temperature 1, the whole vocabulary | 10,985 | 431 | 1,007 | |
+| Qwen4 temperature 1, logprobs | 11,806 | 480 | 1,002 | 769 |
+| Qwen4 temperature 1, top-p 0.95 | 11,046 | 431 | 1,066 | |
+| Qwen4 temperature 1, top-k 20, top-p 0.95 (its defaults) | 10,143 | 429 | 161 | |
+| Qwen4 MTP k = 2 at temperature 1: a verify of 3 rows, a round | 19,200 a round | 1,517 | 1,010 a row | |
+| Qwen3.5-4B greedy | 8,632 | 7 | | |
+| Qwen3.5-4B temperature 0.8, top-k 40 | 9,260 | 475 | 177 | |
+| Qwen3.5-4B temperature 1, the whole vocabulary | 10,104 | 481 | 1,011 | |
+
+Over the same text at temperature 1 (1,316 rows of Qwen4) the top-p 0.95 nucleus held at most 128 tokens (3.1 on
+average), at 0.7 at most 16; the sampled token ranked first 1,192 times and below 16 always; the mass outside the 256
+largest was 5.5e-4 on average (0.8e-6 the median).
+
+On the device, `XS_SYCL_PROFILE` (each kind's launches replayed back to back): the Candidates op 0.108 ms a Qwen4 row
+at 256 candidates and temperature 1 (0.096 at 64; 0.098 at top-k 40, no draw); the MTP head's shortlist, TopK of 64 of
+248,320, 0.309 to 0.061 ms a draft; Qwen3.5-4B's head (its q8 MatMul and TopK(1)) 1.566 to 1.108 ms a decode step in
+two stages (`TwoStageHead`), its copy certifying 1,312 of 1,374 rows over chat prompts (95.5 %) and 694 of 728 on the
+Arc B390. The selection is what the op costs: a bench of the two launches outside the repo (the same source)
+took 61 / 96 us for 64 / 256 picks of a row without sums, 81 / 116 with them, 89 / 125 with the draw; placing the
+gathered elements by a scan of the work-items' counts on 1,024 work-items in place of one counter measured slower in
+the profile (0.120 ms), and was dropped.
+
+End to end on one B60, `bench` (the greedy cases through round 1's `e2e.sh`; the sampled ones over the six chat
+prompts, 128 tokens, a seed), main 7455985 and this branch alternated as main, this, main, this; each cell the mean of
+the two runs' warm runs 1 and 2, every pair of runs within 0.2 tok/s but main's at temperature 1 (89.6, 90.7). decode
+tok/s (tokens a verify), main / now:
+
+| case | main | now | decode |
+|---|---|---|---|
+| Qwen4 q4, prompt 512 | 104.1 | 104.5 | +0.4 % |
+| Qwen4 q4, prompt 16,384 | 96.8 | 97.0 | +0.2 % |
+| Qwen4 q4, chat, plain | 104.4 | 104.7 | +0.2 % |
+| Qwen4 q4, chat, MTP k = 2 | 135.9 (2.12) | 140.4 (2.12) | +3.3 % |
+| Qwen4 q4, 16K prompts, MTP k = 2 | 129.3 (2.15) | 133.4 (2.15) | +3.2 % |
+| Qwen4 q4, chat, temperature 0.8, top-k 40 | 98.6 | 103.8 | +5.3 % |
+| Qwen4 q4, chat, temperature 1 | 90.2 | 103.8 | +15.1 % |
+| Qwen4 q4, chat, temperature 1, top-p 0.95 | 90.1 | 103.9 | +15.3 % |
+| Qwen4 q4, chat, temperature 1, top_logprobs 5 | 82.6 | 103.8 | +25.6 % |
+| Qwen4 q4, chat, MTP k = 2, temperature 0.8, top-k 40 | 119.3 (2.07) | 136.3 (2.07) | +14.3 % |
+| Qwen4 q4, chat, MTP k = 2, temperature 1 | 110.0 (2.10) | 138.6 (2.10) | +26.0 % |
+| Qwen4 q4, chat, MTP k = 2, top-p 0.95 | 112.0 (2.15) | 140.9 (2.15) | +25.8 % |
+| Qwen4 q4, chat, MTP k = 2, temperature 1, top_logprobs 5 | 99.1 (2.10) | 138.4 (2.10) | +39.6 % |
+| Qwen3.5-4B q4, prompt 512 | 115.4 | 122.2 | +5.8 % |
+| Qwen3.5-4B q4, prompt 2,048 | 113.8 | 120.4 | +5.8 % |
+| Qwen3.5-4B q4, prompt 16,384 | 101.1 | 106.5 | +5.3 % |
+| Qwen3.5-4B q4, chat, plain | 115.8 | 121.7 | +5.0 % |
+| Qwen3.5-4B q4, chat, prompt lookup | 118.0 (1.03) | 123.6 (1.03) | +4.8 % |
+| Qwen3.5-4B q4, chat, temperature 0.8, top-k 40 | 107.8 | 115.3 | +7.0 % |
+| Qwen3.5-4B q4, chat, temperature 1 | 99.1 | 115.2 | +16.3 % |
+| Qwen3.5-4B q4, chat, temperature 1, top-p 0.95 | 98.5 | 115.0 | +16.7 % |
+| Qwen3.5-4B q4, chat, temperature 1, top_logprobs 5 | 89.7 | 115.2 | +28.4 % |
+| Qwen3.5-4B q4, chat, MTP k = 2, temperature 0.8, top-k 40 | 159.8 (2.17) | 190.6 (2.17) | +19.3 % |
+| Qwen3.5-4B q4, chat, MTP k = 2, temperature 1 | 140.6 (2.16) | 190.2 (2.16) | +35.3 % |
+| Qwen3.5-4B q4, chat, MTP k = 2, top-p 0.95 | 140.6 (2.20) | 188.1 (2.20) | +33.8 % |
+| Qwen3.5-4B q4, chat, MTP k = 2, temperature 1, top_logprobs 5 | 122.5 (2.16) | 190.2 (2.16) | +55.3 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 512 | 14.1 | 14.3 | +1.1 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 2,048 | 14.1 | 14.3 | +1.4 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 16,384 | 13.7 | 13.9 | +1.5 % |
+
+Prefill within 1 % (chat prompts 1 to 3 % faster: a prompt's chunks before its last bring back the argmax, not a
+sampled request's logits). A sampled token now costs what a greedy one does; Qwen3.5-4B samples at its decode of
+before the two-stage head, which needs its row's logits only for the argmax.
+
+On the Arc B390 (ptl-86; Qwen3.5-4B's checkpoint, a q4 pack of it rounded to nearest, whose tied head is q8; six chat
+prompts, 64 tokens, main and this alternated twice): greedy 36.0 to 38.5 tok/s (+7 %), temperature 1 34.8 to 35.8
+(+3 %: a row there comes back from memory the host shares), temperature 0.8 top-k 40 35.7 to 35.8.
+
+Gates: the device suites 151 / 151 at f16 and at f32 on the B60 (149 and the two new cases), 150 / 150 on the B390
+(the case that reserves the most memory the driver reports free left out, as before); the CPU suite 834 / 834 (828
+and six new). Greedy text as main's: Qwen4 q4 plain and with MTP k = 2 and Qwen3.5-4B q4 over the six chat prompts of
+128 tokens, Qwen3.8-27B Q8_0 on two cards over three of 64, and on the B390 the 4B's pack over four of 64. Seeded
+sampled text as main's over the same prompts at temperature 1 over the whole vocabulary, at 0.8 with top-k 40, at 1
+with top-p 0.95, and at the models' defaults (Qwen4's temperature 1, top-k 20, top-p 0.95), plain and with MTP k = 2
+(the residual draws of rejection sampling on the device), and on the B390. Log-probabilities through the server
+(`top_logprobs` 5, greedy and sampled, 20 requests) the same tokens and values as main's within 7.3e-12. KL of the
+Qwen4 q4 pack from fp32 0.10094, as main.
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -1394,3 +1483,16 @@ before); the CPU suite 828 / 828.
   positions launch folded into the select, a score and resolve in one launch at one query (the last work-group
   resolves), the score's memory at 64K (20 us cold for 4 MB of group keys: 200 GB/s), and the decode kernel at 3
   queries (it ties the per-unit kernel there, and theirs).
+- A target program's head outputs come from `blocks::head_outputs` (logits, argmax and, with `LoadOptions::candidates`,
+  the Candidates op over the input `draws`): a model that builds its head otherwise reads a sampled row whole (the
+  engine detects the outputs; slower, not wrong). The engine fills `draws` for every run of such a program.
+- A sampled request's uniforms may be drawn ahead (`Sampler::candidate_draw` for the device's draws) and are taken in
+  the stream's order by whichever path samples: code that draws from a request's Sampler goes through `next_uniform`.
+- `Session::fetch` gives an output of the last run only until the next use of the session's device: the engine calls
+  it right after its run, before a drafter or another sequence runs.
+- A q8 head with a two-stage copy holds it on the device (Qwen3.5-4B: 399 MiB, made only where 1 GiB stays free). Its
+  rescore reads the q8 rows with gemv_quant_t's row loop (`quant_rows_dot`): a change to how that loop computes a row
+  must keep the rescore's bits the q8 head's (the device test `a q8 head's argmax in two stages` compares them).
+- Next for the head (each when measured): the Candidates op's selection (0.1 ms a row: its gather and sort), the
+  two-stage head at 3 rows or more (a verify on the matrix-engine GEMV), the argmax at 41 us (theirs 14), penalties
+  from the candidates (a token the history lowers stays among them), and the block drafter's head over a shortlist.

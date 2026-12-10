@@ -630,7 +630,12 @@ pack, `bench`): prefill 5,003 / 5,644 / 4,976 tok/s at prompts of 512 / 2,048 / 
 3,610), decode 103 / 103 / 93 tok/s after them (before 94 / 95 / 77); since a step's outputs go through pinned host
 memory (round 2) 110 / 108 / 97 tok/s, 110 over chat prompts (104); since a Gated DeltaNet layer's short step runs in
 one launch and a residual's add with its norm in another (round 2) 115 / 114 / 101 tok/s, 116 over chat prompts and
-118 with n-gram drafts (112), prefill 1 to 2 % faster.
+118 with n-gram drafts (112), prefill 1 to 2 % faster. Since its q8 head's argmax runs in two stages over a q4 copy
+(round 2; 399 MiB more of the device) and a sampled row's candidates stay on the device: greedy decode 122 / 120 / 107
+tok/s, 122 over chat prompts and 124 with n-gram drafts; over chat prompts sampled at temperature 0.8 and top-k 40 115
+tok/s (108), at temperature 1 over the whole vocabulary 115 (99), with top-p 0.95 115 (99), at temperature 1 with
+`top_logprobs` 5 115 (90); with MTP k = 2 190 tok/s at temperature 1 (141). On the Arc B390, a q4 pack rounded to
+nearest: greedy 38.5 tok/s (36.0).
 
 Reference:
 
@@ -952,7 +957,11 @@ Since a Gated DeltaNet layer's short step runs in one launch (decision 0047, rou
 projections in it): decode 104 / 98 / 97 tok/s after prompts of 512 / 2,048 / 16,384 tokens (99 / 94 / 93 before),
 104 over chat prompts (100); an MTP round 3 % shorter: over 46 prompts MTP k = 2 decodes 149 tok/s (146.5 before)
 at the same acceptance (2.34 / 2.36 tokens a verify), while the six chat prompts alone moved with their text (136
-against 139); prefill within 1 %.
+against 139); prefill within 1 %. Since a sampled row's candidates stay on the device (round 2: the k largest logits,
+the sums and a draw from the whole row): over chat prompts sampled at temperature 0.8 and top-k 40 104 tok/s (99), at
+temperature 1 over the whole vocabulary 104 (90), with top-p 0.95 104 (90), at temperature 1 with `top_logprobs` 5 104
+(83); with MTP k = 2 139 tok/s at temperature 1 (110), and greedy MTP k = 2 140 (136: the drafts' shortlist on the
+same selection, 0.31 to 0.06 ms a draft).
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
@@ -1655,7 +1664,8 @@ an image encoded in 111 ms; `--no-vision` leaves the tower off.
 The Q8_0 file (30 GB) on two Arc Pro B60s (`--devices GPU.0,GPU.1`, the pipeline split) since the kernels adopted from
 Xenithium (docs/decisions/0047): prefill 833 / 1,000 / 932 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before
 758 / 886 / 769), decode 13.9 / 13.8 / 13.4 tok/s (13.6 / 13.5 / 12.6); 14.0 / 14.0 / 13.6 tok/s since the hand-over
-between the cards goes through pinned host memory (round 2).
+between the cards goes through pinned host memory (round 2); 14.3 / 14.3 / 13.9 since its Q8_0 head's argmax runs in
+two stages over a q4 copy (round 2).
 
 Closest to the reference on one card:
 
