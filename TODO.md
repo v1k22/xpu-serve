@@ -292,7 +292,8 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] Tiny + real parity on SYCL: op suites at f32 and f16; Gemma 4 E2B and Qwen3.5-4B match HF (f32 cosine 1.0, greedy exact)
 - [x] Multi-GPU, layer split: a language model's layers across devices in one process (`--devices`, a pipeline: a
       session per device behind one Session; logits bit-identical to one device on two B60s; docs/decisions/0045)
-- [ ] [Later, parked 2026-12-10] Multi-GPU, tensor split (TP2, both cards on every layer; major rework); direct peer copy (one context of
+- [ ] [Later, parked 2026-12-10] Multi-GPU, tensor split (TP2, both cards on every layer; major rework); direct peer
+      copy (one context of
       both cards; through the host it goes by each session's pinned staging, docs/decisions/0047), and its stages
       overlapped across requests
 - [x] End-to-end comparison with OpenVINO 2026.4.1 (docs/decisions/0007); per-op profile with `XS_SYCL_PROFILE=1`
