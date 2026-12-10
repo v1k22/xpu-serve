@@ -117,23 +117,13 @@ TEST_CASE("the drafter matches the reference (MTP head or assistant)" * doctest:
         session->reset();
         drafter.reset();
         xs::TensorMap inputs, outputs;
+        const auto n = static_cast<int64_t>(ids.size());
         model->prepare_inputs(ids, 0, {}, inputs);
+        drafter.target_inputs(0, n, /*prefill=*/true, inputs);
         session->run(xs::spec::kPrefill, inputs, outputs);
-        const xs::HostTensor hidden = std::move(outputs.at("hidden"));
-
-        // The pairs the drafter takes after the prompt: all of them, or (without state) the last alone.
-        std::vector<int32_t> next(ids.begin() + 1, ids.end());
-        next.push_back(first);
-        std::span<const float> rows(hidden.data<float>(), static_cast<size_t>(hidden.numel()));
-        int64_t start = 0;
-        if (!spec->chain()->drafter_keeps_state()) {
-            start = static_cast<int64_t>(ids.size()) - 1;
-            next = {first};
-            rows = rows.last(static_cast<size_t>(hidden.dim(1)));
-        }
+        drafter.add(outputs, n, 0, ids);
         inputs.clear();
-        const auto pairs = static_cast<int64_t>(next.size());
-        spec->chain()->prepare_draft(next, rows, xs::consecutive_positions(start, pairs), {}, 0, inputs);
+        drafter.begin(first, inputs);
         session->run(xs::spec::kDraft, inputs, outputs);
         // Our logits and the reference's over the same tokens: the vocabulary, or the candidates of an ordered head
         // that the reference also scored (a centroid at the top-k boundary can flip on rounding).
@@ -162,10 +152,14 @@ TEST_CASE("the drafter matches the reference (MTP head or assistant)" * doctest:
         const Compare r = compare(ours, ref);
         const int32_t ours_token = token_of[static_cast<size_t>(r.argmax_ours)];
         const auto ref_token = static_cast<int32_t>(std::max_element(ref_all.begin(), ref_all.end()) - ref_all.begin());
-        if (spec->chain()->drafter_keeps_state()) session->truncate(xs::spec::kDraft, 0);
 
-        drafter.add(xs::TensorMap{{"hidden", hidden}}, hidden.dim(0), 0, ids);
-        const std::vector<int32_t> drafts = drafter.propose(first, 3);
+        std::vector<int32_t> drafts{drafter.first(outputs, 0)};
+        for (int depth = 1; depth < 3; ++depth) {
+            drafter.chained(depth, inputs);
+            session->run(xs::spec::kDraft, inputs, outputs);
+            drafts.push_back(drafter.next(outputs, 0));
+        }
+        drafter.end();
         const auto want = c["mtp_drafts"].get<std::vector<int32_t>>();
         MESSAGE(c["name"].get<std::string>(), ": drafter cosine ", r.cosine, ", argmax ", ours_token, " vs ", ref_token,
                 "; drafts ", drafts[0], " ", drafts[1], " ", drafts[2], " vs ", want[0], " ", want[1], " ", want[2]);
@@ -202,21 +196,21 @@ TEST_CASE("an MTP head's shortlist: the whole head's logits over its candidates"
                                               &spec->draft_graph()};
         auto session =
             xs::make_backend(env_or("XS_PARITY_BACKEND", "cpu-ref"))->compile(programs, model->weights(), options);
+        xs::spec::ChainDrafter drafter(*spec, *session);
         std::vector<xs::TensorMap> all;
         for (const auto& c : manifest["cases"]) {
             const auto ids = c["input_ids"].get<std::vector<int32_t>>();
+            const auto n = static_cast<int64_t>(ids.size());
             session->reset();
+            drafter.reset();
             xs::TensorMap inputs, outputs;
             model->prepare_inputs(ids, 0, {}, inputs);
+            drafter.target_inputs(0, n, /*prefill=*/true, inputs);
             session->run(xs::spec::kPrefill, inputs, outputs);
-            const xs::HostTensor hidden = std::move(outputs.at("hidden"));
-            std::vector<int32_t> next(ids.begin() + 1, ids.end());
-            next.push_back(c["greedy"].at(0).get<int32_t>());
+            drafter.add(outputs, n, 0, ids);
             inputs.clear();
             outputs.clear();
-            const std::span<const float> rows(hidden.data<float>(), static_cast<size_t>(hidden.numel()));
-            const auto pairs = static_cast<int64_t>(next.size());
-            spec->chain()->prepare_draft(next, rows, xs::consecutive_positions(0, pairs), {}, 0, inputs);
+            drafter.begin(c["greedy"].at(0).get<int32_t>(), inputs);
             session->run(xs::spec::kDraft, inputs, outputs);
             all.push_back(std::move(outputs));
         }

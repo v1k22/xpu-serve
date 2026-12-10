@@ -47,8 +47,14 @@ public:
     // recurrent state: a model such as Gemma 4).
     // `candidates`: the target programs' rows give that many candidates each (blocks::head_outputs), "argmax" too.
     explicit TinySpecModel(bool argmax = false, bool block = false, bool batch = false, bool sliding = false,
-                           int64_t candidates = 0)
-        : argmax_(argmax), block_(block), batch_(batch), sliding_(sliding), candidates_(candidates) {
+                           int64_t candidates = 0, int64_t sequences = 1, int64_t draft_ring = 32)
+        : argmax_(argmax),
+          block_(block),
+          batch_(batch),
+          sliding_(sliding),
+          candidates_(candidates),
+          sequences_(sequences),
+          ring_(draft_ring) {
         test::TensorRng rng(7);
         const HostTensor embed = rng.uniform(DType::F32, {kVocab, kHidden});
         HostTensor head(DType::F32, {kVocab, kHidden}), draft_head(DType::F32, {kVocab, kHidden});
@@ -134,12 +140,16 @@ public:
         prepare_inputs(ids, position, {}, inputs);
     }
     bool drafter_keeps_state() const override { return true; }
-    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
-                       std::span<const RotaryPosition> positions, std::span<const float* const>, int depth,
-                       TensorMap& inputs) const override {
+    int64_t draft_ring() const override { return ring_; }
+    int64_t draft_sequences() const override { return sequences_; }
+    void prepare_draft(std::span<const int32_t> tokens, std::span<const int32_t> hidden_at,
+                       std::span<const int32_t> next_at, std::span<const RotaryPosition> positions,
+                       std::span<const float* const>, int depth, TensorMap& inputs) const override {
         prepare_inputs(tokens, positions[0][0] + depth, {}, inputs);
-        inputs["hidden"] = HostTensor::from_vector(DType::F32, {static_cast<int64_t>(tokens.size()), kHidden},
-                                                   std::vector<float>(hidden.begin(), hidden.end()));
+        inputs["hidden_at"] = HostTensor::from_vector(DType::I32, {static_cast<int64_t>(hidden_at.size())},
+                                                      std::vector<int32_t>(hidden_at.begin(), hidden_at.end()));
+        inputs["next_at"] = HostTensor::from_vector(DType::I32, {static_cast<int64_t>(next_at.size())},
+                                                    std::vector<int32_t>(next_at.begin(), next_at.end()));
     }
 
 private:
@@ -191,7 +201,10 @@ private:
             g.output("logits", logits);
             if (argmax_) g.output("argmax", blocks::argmax_rows(g, logits));
         }
-        if (hidden_out && !block_) g.output("hidden", hidden);
+        if (hidden_out && !block_) {
+            const Value hidden_at = g.input("hidden_at", DType::I32, {kT});
+            g.buffer_scatter("tiny.rows", {sequences_ * ring_, kHidden}, hidden, hidden_at);
+        }
         if (hidden_out && block_) {  // the block drafter's context: a key and a value per token, in its own slot
             const auto row = [&](const char* w) {
                 return g.reshape(g.matmul(hidden, g.weight(weights_, std::string("draft.") + w)), {kT, 1, kDim});
@@ -213,13 +226,15 @@ private:
     void build_draft(Graph& g, bool every_row) {
         const Value ids = g.input("token_ids", DType::I32, {kT});
         const Value pos = g.input("positions", DType::I32, {kT});
-        const Value hidden = g.input("hidden", DType::F32, {kT, kHidden});
+        const Value hidden_at = g.input("hidden_at", DType::I32, {kT});
+        const Value next_at = g.input("next_at", DType::I32, {every_row ? kT : 1});
+        const Value hidden = g.buffer_gather("tiny.rows", {sequences_ * ring_, kHidden}, hidden_at);
         Value h = g.add(g.gather(g.weight(weights_, "embed"), ids),
                         g.scale(g.matmul(hidden, g.weight(weights_, "draft.hidden")), kDraftMix));
         h = attention(g, "draft.", "draft", h, pos, kDraftMix);
         const Value last = g.rms_norm(every_row ? h : g.slice(h, 0, -1), 1e-6f);
         g.output("logits", g.matmul(last, g.weight(weights_, "draft.head")));
-        g.output("hidden", last);
+        g.buffer_scatter("tiny.rows", {sequences_ * ring_, kHidden}, last, next_at);
     }
 
     bool argmax_ = false;
@@ -227,6 +242,8 @@ private:
     bool batch_ = false;
     bool sliding_ = false;
     int64_t candidates_ = 0;
+    int64_t sequences_ = 1;
+    int64_t ring_ = 32;
     test::MemoryWeights weights_;
     ModelInfo info_;
     Graph step_, batch_graph_, prefill_, verify_, draft_, draft_batch_;
@@ -244,7 +261,8 @@ inline std::unique_ptr<Engine> make_engine(int spec_k, int64_t prefill_chunk, bo
                                            bool adaptive_k = false, bool sliding = false, bool window_kv = false,
                                            int64_t candidates = 0) {
     static const auto backend = make_cpu_ref_backend();
-    auto model = std::make_unique<TinySpecModel>(argmax, block, batch, sliding, candidates);
+    const int64_t ring = std::max<int64_t>({prefill_chunk + 1, spec_k + 2, 16}) + 2;
+    auto model = std::make_unique<TinySpecModel>(argmax, block, batch, sliding, candidates, sequences, ring);
     std::vector<const Graph*> programs{&model->graph()};
     if (batch && spec_k == 0) programs.push_back(model->batch_graph());
     SessionOptions options;

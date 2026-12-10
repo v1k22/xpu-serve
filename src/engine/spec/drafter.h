@@ -39,6 +39,9 @@ public:
     virtual ~Drafter() = default;
     // The outputs of the target's prefill and verify programs the drafter reads, beside the engine's own.
     virtual std::span<const std::string> target_outputs() const = 0;
+    // Extra inputs the drafter adds to a target run feeding `n` tokens from cache position `start` (`prefill`:
+    // true for a prefill chunk, false for a verify step). Default: none.
+    virtual void target_inputs(int64_t /*start*/, int64_t /*n*/, bool /*prefill*/, TensorMap& /*inputs*/) {}
     // The most drafts a round can ask for.
     virtual int max_drafts() const = 0;
     // The target ran `fed` and its first `keep` rows count (a verify keeps the accepted ones); `outputs` holds
@@ -62,8 +65,8 @@ public:
     virtual ChainDrafter* as_chain() { return nullptr; }
 };
 
-// The runner of the model's way of drafting: over `session`, whose programs are in Program order.
-std::unique_ptr<Drafter> make_drafter(const Speculation& spec, Session& session);
+// The runner of the model's way of drafting: over `session`, whose programs are in Program order, for `sequence`.
+std::unique_ptr<Drafter> make_drafter(const Speculation& spec, Session& session, int64_t sequence = 0);
 
 // The most tokens one run of the draft program (kDraft) feeds, what a session reserves for it
 // (SessionOptions::max_step_tokens): a chain drafter that keeps its own KV runs a prefill chunk's pairs at once at the

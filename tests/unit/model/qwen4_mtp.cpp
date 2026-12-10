@@ -30,7 +30,12 @@ const std::vector<int32_t> kPrompt{3,   17, 42, 99, 5,  250, 7,  8,  64, 128, 26
 // `sequences` > 1: requests in flight decode together (their verifies as one step, their drafts as one run).
 std::unique_ptr<Engine> engine(const fs::path& dir, int k, int64_t sequences = 1) {
     const bool batch = sequences > 1;
-    auto model = load_model(dir, LoadOptions{.vision = false, .speculation = k > 0, .batch = batch, .drafts = k});
+    auto model = load_model(dir, LoadOptions{.vision = false,
+                                             .speculation = k > 0,
+                                             .batch = batch,
+                                             .drafts = k,
+                                             .sequences = sequences,
+                                             .prefill_chunk = 16});
     std::vector<const graph::Graph*> programs{&model->graph()};
     EngineOptions eo;
     eo.max_context = 256;

@@ -59,8 +59,11 @@ struct Decoder {
     bool assistant = false;  // the assistant's layers, over the target's KV
 };
 
+constexpr const char* kAssistantBuffer = "assistant.rows";
+
 // The step graph of a Gemma 4 checkpoint and, with an assistant (LoadOptions::drafter), the programs of speculative
-// decoding: the target with "hidden" outputs (prefill, verify) and the assistant reading the target's KV (draft).
+// decoding: the target scattering hidden rows into a session buffer (prefill, verify) and the assistant gathering them
+// and reading the target's KV (draft).
 class Gemma4Model final : public Model, public Speculation, public ChainDrafting {
 public:
     // `vision`: the vision config when the encoder should be loaded (the checkpoint has one and it was asked for).
@@ -70,8 +73,10 @@ public:
                 const std::optional<VisionConfig>& vision, const std::optional<AudioConfig>& audio,
                 std::optional<AssistantConfig> assistant,
                 std::unique_ptr<SafetensorsWeights> assistant_weights, bool batch, std::vector<int32_t> suppress,
-                int64_t candidates)
+                int64_t candidates, int64_t draft_ring, int64_t draft_sequences)
         : candidates_(candidates),
+          draft_ring_(draft_ring),
+          draft_sequences_(draft_sequences),
           cfg_(std::move(cfg)),
           info_(std::move(info)),
           prefix_(probe_prefix(*target)),
@@ -149,21 +154,26 @@ public:
     std::string_view drafter_name() const override { return "assistant"; }
     std::string_view drafter_weights() const override { return "assistant."; }
     bool drafter_keeps_state() const override { return false; }
+    int64_t draft_ring() const override { return draft_ring_; }
+    int64_t draft_sequences() const override { return draft_sequences_; }
 
     // Every draft of a round runs at the position of the token it starts from, the one after the hidden row's (one
     // position a token: the cache's). The assistant embeds tokens alone: an image's rows are not its input.
-    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
-                       std::span<const RotaryPosition> positions, std::span<const float* const>, int,
-                       TensorMap& inputs) const override {
+    void prepare_draft(std::span<const int32_t> tokens, std::span<const int32_t> hidden_at,
+                       std::span<const int32_t> next_at, std::span<const RotaryPosition> positions,
+                       std::span<const float* const>, int, TensorMap& inputs) const override {
         const auto n = static_cast<int64_t>(tokens.size());
-        XS_CHECK(static_cast<int64_t>(hidden.size()) == n * cfg_.hidden_size && !positions.empty(), "gemma4: ", n,
-                 " draft tokens need ", n * cfg_.hidden_size, " hidden values and positions, got ", hidden.size());
+        XS_CHECK(static_cast<int64_t>(hidden_at.size()) == n && !next_at.empty() && !positions.empty(), "gemma4: ", n,
+                 " draft tokens need ", n, " hidden row indices and positions, got ", hidden_at.size());
         token_inputs(tokens, positions[0][0] + 1, 0, inputs);
-        inputs["hidden"] = HostTensor::from_vector(DType::F32, {n, cfg_.hidden_size},
-                                                   std::vector<float>(hidden.begin(), hidden.end()));
+        inputs["hidden_at"] = HostTensor::from_vector(DType::I32, {n},
+                                                      std::vector<int32_t>(hidden_at.begin(), hidden_at.end()));
+        inputs["next_at"] = HostTensor::from_vector(DType::I32, {static_cast<int64_t>(next_at.size())},
+                                                    std::vector<int32_t>(next_at.begin(), next_at.end()));
     }
 
 private:
+    Dims draft_buffer_shape() const { return {draft_sequences_ * draft_ring_, cfg_.hidden_size}; }
     bool media() const { return vision_ != nullptr || audio_ != nullptr; }
     // An image's soft tokens see each other both ways in the sliding layers (use_bidirectional_attention "vision").
     bool reaching() const { return cfg_.bidirectional_vision && vision_ != nullptr; }
@@ -354,10 +364,11 @@ private:
             const Value rows = head == Head::AllLogits ? h : g.slice(h, 0, -1);
             blocks::head_outputs(g, lm_logits(g, g.rms_norm(rows, weight(g, w("norm.weight")), eps())), candidates_);
         } else {
+            const Value hidden_at = g.input("hidden_at", DType::I32, {kT});
             const Value hidden = g.rms_norm(h, weight(g, w("norm.weight")), eps());
             blocks::head_outputs(g, lm_logits(g, head == Head::AllLogitsAllHidden ? hidden : g.slice(hidden, 0, -1)),
                                  candidates_);
-            g.output("hidden", hidden);
+            g.buffer_scatter(kAssistantBuffer, draft_buffer_shape(), hidden, hidden_at);
         }
         g.validate();
         log::debug("gemma4: graph has ", g.nodes().size(), " nodes, ", g.kv_slots().size(), " kv slots");
@@ -383,8 +394,10 @@ private:
         const AssistantConfig& a = *assistant_;
         const Value ids = g.input("token_ids", DType::I32, {kT});
         const Value pos = g.input("positions", DType::I32, {kT});
-        const Value hidden = g.input("hidden", DType::F32, {kT, cfg_.hidden_size});
+        const Value hidden_at = g.input("hidden_at", DType::I32, {kT});
+        const Value next_at = g.input("next_at", DType::I32, {1});
         Graph::Scope scope(g, "assistant");
+        const Value hidden = g.buffer_gather(kAssistantBuffer, draft_buffer_shape(), hidden_at);
         const Value e = g.scale(g.gather(weight(g, w("embed_tokens.weight")), ids), embed_scale_);
         Value x = g.matmul(g.concat({e, hidden}, 1), weight(g, "assistant.pre_projection.weight"));
         std::pair<Value, Value> target_kv[2];
@@ -405,7 +418,8 @@ private:
         }
         const Value last = g.rms_norm(g.slice(x, 0, -1), weight(g, "assistant.model.norm.weight"),
                                       static_cast<float>(a.text.rms_norm_eps));
-        g.output("hidden", g.matmul(last, weight(g, "assistant.post_projection.weight")));
+        g.buffer_scatter(kAssistantBuffer, draft_buffer_shape(),
+                         g.matmul(last, weight(g, "assistant.post_projection.weight")), next_at);
         const Value table = weight(g, weights_->contains("assistant.lm_head.weight") ? "assistant.lm_head.weight"
                                                                                      : "assistant.model.embed_tokens.weight");
         if (!a.ordered_embeddings) {
@@ -551,6 +565,8 @@ private:
     }
 
     int64_t candidates_ = 0;
+    int64_t draft_ring_ = 0;
+    int64_t draft_sequences_ = 1;
     Config cfg_;
     ModelInfo info_;
     std::unique_ptr<WeightStore> weights_;
@@ -629,9 +645,10 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     }
     auto weights = SafetensorsWeights::open_dir(dir);
     return std::make_unique<Gemma4Model>(std::move(cfg), std::move(info), std::move(weights), pad_token_id, vision,
-                                         audio,
-                                         std::move(assistant), std::move(assistant_weights), options.batch,
-                                         suppress_tokens(dir), options.candidates);
+                                         audio, std::move(assistant), std::move(assistant_weights), options.batch,
+                                         suppress_tokens(dir), options.candidates,
+                                         chain_draft_ring(options, /*keeps_state=*/false),
+                                         std::max<int64_t>(1, options.sequences));
 }
 
 }  // namespace xs::gemma4

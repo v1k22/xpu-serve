@@ -72,7 +72,9 @@ Engine::Engine(std::unique_ptr<Model> model, std::unique_ptr<Session> session, E
     } else if (options_.spec_k > 0) {
         const Speculation* spec = model_->speculation();
         XS_CHECK(spec != nullptr, "model ", model_->info().id, " has no drafter for speculative decoding");
-        for (Sequence& q : sequences_) q.drafter = spec::make_drafter(*spec, *session_);
+        for (size_t s = 0; s < sequences_.size(); ++s) {
+            sequences_[s].drafter = spec::make_drafter(*spec, *session_, static_cast<int64_t>(s));
+        }
         const int most = sequences_[0].drafter->max_drafts();
         XS_CHECK(options_.spec_k <= most, "spec_k ", options_.spec_k, " is more than the ", most, " drafts a round of ",
                  spec->drafter_name(), " proposes");
@@ -196,7 +198,10 @@ void Engine::run_target(size_t program, std::span<const int32_t> tokens, std::sp
     std::vector<std::string> wanted;
     read_head(head, wanted);
     const std::unique_ptr<spec::Drafter>& drafter = seq().drafter;
-    if (drafter) wanted.insert(wanted.end(), drafter->target_outputs().begin(), drafter->target_outputs().end());
+    if (drafter) {
+        drafter->target_inputs(start, static_cast<int64_t>(tokens.size()), program == prefill_program_, inputs_);
+        wanted.insert(wanted.end(), drafter->target_outputs().begin(), drafter->target_outputs().end());
+    }
     outputs_.clear();
     session_->run(program, inputs_, outputs_, wanted);
     settle_head(head);
@@ -411,7 +416,7 @@ std::vector<std::vector<int32_t>> Engine::propose_together(std::span<Generation*
     std::vector<int64_t> rows(active.size());
     for (size_t j = 0; j < active.size(); ++j) {
         select(gs[active[j]]->sequence);
-        rows[j] = drafter[active[j]]->begin(gs[active[j]]->token, in[j]);
+        rows[j] = drafter[active[j]]->begin(gs[active[j]]->token, in[j], /*batched=*/true);
     }
     run(in, rows, true);
     for (int depth = 1;; ++depth) {
@@ -994,6 +999,7 @@ void Engine::decode_together(std::span<Generation* const> gs) {
         TensorMap in;
         model_->prepare_step_inputs(history_of(seq().cached, model_->token_history()), fed[i], at,
                                     text_positions(seq(), at, fed[i].size()), {}, in);
+        if (speculating) seq().drafter->target_inputs(at, n, /*prefill=*/false, in);
         for (auto& [name, t] : in) rows[name].push_back(std::move(t));
         segments.push_back({static_cast<int64_t>(g.sequence), n});
         head_rows(&g, fed[i], speculating, head);

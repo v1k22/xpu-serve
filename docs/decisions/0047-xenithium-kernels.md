@@ -13,8 +13,9 @@ DFlash 2 selector and DSpine pairwise dot fused, and a one-bit head shortlist wi
 gather_dot (2026-12-10); the other families to follow, each with its own measurement. Round 2's host leftovers are
 ours (2026-12-10): a parallel call wakes only the pool's workers it uses, the n-gram table is mapped at
 load only where the host's memory can keep it, timelines run over the legacy Level Zero adapter, segment tables go up
-from pinned memory. The MTP drafter's rows handed over on the device (their engine's way) are proposed, not built: an
-interface change, held for a decision
+from pinned memory. The MTP drafter's rows handed over on the device (their engine's design, 2026-12-10) are
+accepted: per-row exact session buffers (`BufferScatter` / `BufferGather`) keep every target and chained-draft hidden
+row on the device across prefill, verify and draft steps.
 
 ## Context
 
@@ -631,27 +632,44 @@ where it leaves 1 GiB of the device beside the session's reservation (backend op
 contexts are reserved first and never shrink for it. Not taken: a verify of 3 or more rows (the q8 head on the
 matrix-engine GEMV, whose rounding the rescore would have to follow), Qwen4's q4 head (nothing to rescore).
 
-### The MTP drafter's rows handed over on the device (round 2): proposed, not built
+### The MTP drafter's rows handed over on the device (round 2): adopted (design)
 
-Their engine keeps the target's rows on the device for its MTP head. Ours sends them to the host and back: the
-prefill and verify programs output `hidden` (a row a token: Qwen4's four streams, 32 KiB), the chain drafter keeps it
-in host memory until it runs the pairs, and the draft program takes it as an input; each draft's own row goes down
-and up again for the next. A 1,024-token Qwen4 chunk moves 32 MiB each way (18.5 ms down, 3.9 ms up, of about 360 ms),
-and on the B60 pinned memory does not make a large copy faster, so only not copying helps.
+Their engine keeps the target's rows on the device for its MTP head. Ours sent them to the host and back: the prefill
+and verify programs emitted `hidden` (a row a token: Qwen4's four streams, 32 KiB), `ChainDrafter` buffered them in
+host memory, and `prepare_draft` copied them into a new `HostTensor` to upload back to the draft program; each chained
+draft's own `hidden` also bounced through the host. On a 1,024-token Qwen4 chunk that moved 32 MiB down (18.5 to 19.6
+ms), copied 64 MiB on the host, and uploaded 32 MiB back (3.9 to 5.3 ms plus async overlap into the draft's wait):
+~60 ms of a ~360 ms chunk.
 
-The design that fits the graphs: buffers addressed by row. The graph's buffers already hand a value from one program
-to another without the host (an image decoder's stages), but as a contiguous run of a static row count, in f16 at f16
-precision, outside graphs of segments, and freed by `release_scratch`. The hand-off needs a buffer row per row of a
-value, given by an i32 input (a scatter and a gather, allowed in graphs of segments since each row stands alone),
-the value's own dtype (the draft must read the bits it reads today), the buffer kept and billed with the reservation,
-and on a split the written rows copied to a reader on another device. The prefill and verify programs would scatter
-`hidden` into a ring per sequence, the draft programs gather their pairs' rows from it and scatter their own next row
-into it; the chain drafter keeps tokens, positions and image rows as now and addresses the ring, every target run
-taking its rows' places from it. That changes `ChainDrafting::prepare_draft` (where the rows are, not their values),
-adds a `LoadOptions` field (the ring's rows: the model builds the buffer's shape at load) and a drafter input to every
-target run, and touches every test that drives a draft program with host rows. A slot kind of its own (per sequence,
-cut back like KV) was the other candidate: more IR, and a chained draft's row is no target position. Held for a
-decision on the interface; nothing of it is in the tree.
+Implemented with **row-indexed session buffers** (`BufferScatter` and `BufferGather` in `src/graph/graph.h`):
+
+- **Graph IR:** `buffer_scatter(label, shape, x [R, ...], rows [R] i32)` writes row `r` of `x` into buffer row
+  `rows[r]` (`rows[r] < 0` dropped); `buffer_gather(label, shape, rows [R] i32)` returns `[R, ...] f32`. `R` may be
+  `kT` or positive static; because each row is independent, both are allowed in graphs of segments when `R` is `kT`
+  (batched verify and batched draft). A label is either slice-addressed (`BufferWrite`/`BufferRead`) or row-indexed
+  (`BufferScatter`/`BufferGather`), never both.
+- **Exact storage, lifetime and billing:** row-indexed buffers keep exact device `f32` (never narrowed to `f16` at
+  `f16` precision) so the drafter reads the exact same bits as before; they survive `Session::release_scratch`, are
+  session-wide across `use(sequence)` in `cpu-ref` and `sycl`, and are billed and allocated up front in
+  `SyclSession::reserve` (`Need::buffers`) and `split::plan` / `split::bills` so no allocation happens in a step and
+  `--ctx` honesty holds. On SYCL (`sycl_copy.cpp`), vectorized `float4` 2D kernels (`buffer_scatter_rows`,
+  `buffer_gather_rows`) run on the in-order queue with zero extra waits, and an unread `BufferScatter` skips its
+  dummy `[1] i32` memset.
+- **Pipeline splits (`backend/split`):** `BufferScatter` / `BufferGather` stay on one device when writer and reader
+  share it (MTP heads sit on `plan.head` alongside the target's `hidden`: zero cross-device traffic). Where a reader
+  sits on another device (Gemma 4's assistant reads the target's KV on the KV layers' device while the tied head sits
+  on device 0), `place` attaches `BufferMirror` descriptors and `split::compile` adds a helper scatter program on the
+  reader's device; `SplitSession` forwards only rows with `rows[r] >= 0` (1 row per prefill chunk for a stateless
+  assistant).
+- **Models and engine:** `LoadOptions` carries `sequences` and `prefill_chunk` (passed from `EngineService`);
+  `chain_draft_ring` sizes each sequence's ring to `max(chunk + 1, drafts + 2, 16) + 2` for stateful drafters (1,027
+  rows = 32.1 MiB for Qwen4 at chunk 1,024; 515 rows = 16.1 MiB at chunk 512) and `max(drafts + 2, 16) + 2` for
+  stateless ones (18 rows = 0.3 MiB for Gemma 4 26B). Each sequence `s` owns `[s * ring, (s + 1) * ring)`: positions
+  map to `s * ring + (pos % (ring - 2))`, and the last two slots ping-pong chained drafts so read and write never alias.
+  `ChainDrafting` (implemented by `Qwen35Model`, `Gemma4Model` and `TinySpecModel`) takes row indices (`hidden_at`,
+  `next_at`) instead of host float rows; `Drafter::target_inputs` fills `"hidden_at"` for prefill and verify (dropping
+  all but the last row on stateless prefill, and auto-flushing complete pairs if repeated `k = 0` steps would wrap the
+  ring); `ChainDrafter::target_outputs()` is empty. No code was taken from Xenithium; the design follows theirs.
 
 ### The host side's leftovers (round 2): the pool's wake, the n-gram table at load, timelines, segment tables: ours
 
@@ -1599,6 +1617,57 @@ in most runs of this session, main's binary as well (alternated on one prompt: m
 main completed the third prompt once, at 2.86, this branch in none of four tries), the kernel driver logging
 `VM worker error: -16` on the first card each time, while the same two cards ran every plain case above.
 
+### Round 2: the MTP drafter's rows on the device (2026-12-10)
+
+Transfer times (probe builds of main d7e66b7 vs this branch, `XS_HOST_PROBE=1`, one Arc Pro B60, Qwen4-35B-A3B q4,
+MTP k = 2, median us):
+
+| step | metric | main d7e66b7 | now |
+|---|---|---|---|
+| Prefill chunk (`p1024`, T = 1024) | download | 18,517 us | 17.2 us |
+| Draft flush (`p1024`, T = 1023) | upload / device wait | 3,918 / 13,915 us | 15.5 / 8,485 us |
+| Prefill + draft (`p2048`, T = 1024, 9 runs) | download median / upload mean | 19,571 / 2,922 us | 15.8 / 1,030 us |
+| Draft flush (`p2048`, T = 1023) | upload | 5,252 us | 17.4 us |
+| Prefill + draft (`p16k`, T = 1024, 31 runs) | download median / upload mean | 17,780 / 2,571 us | 15.4 / 684 us |
+| Decode verify (`chat`, T = 3, 439 runs) | upload / download | 19.6 / 55.3 us | 15.2 / 11.0 us |
+| Chained draft (`chat`, T = 1, 416 runs) | download | 25.7 us | 10.0 us |
+
+End to end on one Arc Pro B60, alternated in one session (main d7e66b7, new, main, new; each cell the mean of the two
+runs, each run the mean of warm runs 1 and 2 of 3; prefill tok/s / decode tok/s (tokens per verify)):
+
+| case | main d7e66b7 | now | prefill | decode |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 | 3,300 / 104.3 | 3,301 / 104.5 | +0.0 % | +0.1 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 3,784 / 97.7 | 3,787 / 98.0 | +0.1 % | +0.3 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 3,445 / 97.1 | 3,446 / 97.1 | +0.0 % | +0.0 % |
+| Qwen4-35B-A3B q4, prompt 2,048, MTP k = 2 | 3,028 / 174.6 (2.82) | 3,658 / 176.9 (2.82) | +20.8 % | +1.3 % |
+| Qwen4-35B-A3B q4, prompt 16,384, MTP k = 2 | 2,771 / 171.8 (2.85) | 3,301 / 174.0 (2.85) | +19.1 % | +1.2 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 1,093 / 104.6 | 1,091 / 104.8 | -0.2 % | +0.2 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 999 / 140.4 (2.12) | 1,044 / 141.2 (2.12) | +4.6 % | +0.6 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 2,630 / 133.5 (2.15) | 3,098 / 134.4 (2.15) | +17.8 % | +0.7 % |
+| Qwen3.5-4B q4, prompt 512 | 5,110 / 122.2 | 5,123 / 122.2 | +0.3 % | -0.0 % |
+| Qwen3.5-4B q4, prompt 2,048 | 5,785 / 120.4 | 5,786 / 120.4 | +0.0 % | +0.0 % |
+| Qwen3.5-4B q4, prompt 16,384 | 5,083 / 106.5 | 5,083 / 106.5 | -0.0 % | +0.0 % |
+| Qwen3.5-4B q4, prompt 2,048, MTP k = 2 | 5,153 / 256.4 (2.95) | 5,568 / 257.4 (2.95) | +8.1 % | +0.4 % |
+| Qwen3.5-4B q4, prompt 16,384, MTP k = 2 | 4,588 / 229.4 (2.95) | 4,842 / 230.7 (2.95) | +5.5 % | +0.5 % |
+| Qwen3.5-4B q4, six chat prompts, plain | 1,776 / 121.7 | 1,773 / 121.7 | -0.1 % | -0.0 % |
+| Qwen3.5-4B q4, six chat prompts, MTP k = 2 | 1,641 / 210.6 (2.38) | 1,691 / 210.9 (2.38) | +3.1 % | +0.1 % |
+
+Qwen4's MTP prefill penalty dropped from -20.0 % to -3.4 % at 2K and from -19.6 % to -4.2 % at 16K (eliminating both
+the PCIe round-trip and the 64 MiB per chunk of host copies and async upload overlap). Memory bill on one B60 for
+Qwen4 q4 with MTP k = 2: `--ctx 67584 --kv-dtype i8 --prefill-chunk 512 --no-vision` fits (16.1 MiB row buffers,
+0.1 GiB left); with vision enabled, `--ctx 4096` keeps images up to 1,820 tokens (1.86M pixels vs 2.07M on main),
+`--ctx 8192 --kv-dtype i8` up to 1,718 tokens (1.76M vs 1.97M), `--ctx 8192 --prefill-chunk 512` up to 1,748 tokens
+(1.79M vs 1.89M); at default `--ctx 8192` with f16 KV and chunk 1,024 the 32.1 MiB row buffer leaves 59 MiB (5 MiB
+below `kLaterBytes`'s 64 MiB margin), so `EngineService` falls back cleanly to text unless `--kv-dtype i8` or
+`--prefill-chunk 512` is set. Pinned host staging drops from 5.0 to 2.9 MiB.
+
+Gates: CPU suite 842 / 842 (including new graph, ring, row-buffer and split tests); B60 GPU.0 device suites 157 / 157
+at f16 and f32 and `batch decode` 6 / 6 at f16 and f32; bit-identical greedy and seeded (T 0.8, top-k 40, seed 7) text
+and identical acceptance (tokens per verify and accepted/drafted counts) vs main d7e66b7 across Qwen4 q4 plain, Qwen4
+MTP k = 2 (6 chat prompts, 3 16K prompts, 2 image prompts with `--image-max-pixels 200704`, and 6 concurrent requests
+through `serve --sequences 2`) and Qwen3.5-4B q4 MTP k = 2.
+
 ### Round 2: block drafters (2026-12-10)
 
 Kernels on Arc Pro B60 and Arc B390 (device span between marker kernels behind backlog, median of 15-20 calls, us;
@@ -1754,6 +1823,11 @@ B390 device selector, shortlist and multi-row attention suites pass.
   `shortlist_cases.h` cover them).
 - Block drafters default to `--draft-shortlist 256` (151 MiB one-bit sketch for Qwen3.8-27B, 0 disables), while MTP
   keeps default 64.
+- Row-indexed session buffers (`BufferScatter` / `BufferGather`) store exact device `f32`, survive
+  `Session::release_scratch`, are shared across `use(sequence)`, and are billed and allocated up front in
+  `SyclSession::reserve` and `split::plan`. Chain drafters (`ChainDrafting`: Qwen3.5 / Qwen4 MTP, Gemma 4 assistant)
+  pass row indices (`hidden_at`, `next_at`) into a per-sequence ring sized by `LoadOptions::{sequences, prefill_chunk}`;
+  direct callers of `kPrefill` / `kVerify` / `kDraft` must pass `target_inputs` or row indices.
 - Next for the head (each when measured): the Candidates op's selection (0.1 ms a row: its gather and sort), the
   two-stage head at 3 rows or more (a verify on the matrix-engine GEMV), the argmax at 41 us (theirs 14), and
   penalties from the candidates (a token the history lowers stays among them).

@@ -545,9 +545,11 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
 - [x] The host side of a step (docs/decisions/0047, round 2): Qwen4's n-gram rows of a decode step or verify read on
       the calling thread (the table's pages mapped at load), a run's inputs and outputs through pinned host memory the
       session owns. One B60: Qwen4 decode +16 to +22 %, with MTP +22 to +27 %; Qwen3.5-4B decode +5 to +6 %
-- [ ] An MTP prefill's hidden rows stay on the device for the drafter (today 32 MiB down and up again a 1,024-token
-      Qwen4 chunk, 22 ms of its 360): buffers addressed by row, `ChainDrafting::prepare_draft` taking where the rows
-      are (docs/decisions/0047, round 2: proposed, an interface change held for a decision)
+- [x] An MTP prefill's hidden rows stay on the device for the drafter (docs/decisions/0047, round 2, 2026-12-10):
+      row-indexed exact session buffers (`BufferScatter` / `BufferGather`, kept across `release_scratch`, billed in
+      `reserve` and `split::plan`, allowed in segments), `ChainDrafting` / `ChainDrafter` addressing a per-sequence
+      ring (`LoadOptions::{sequences, prefill_chunk}`). One B60: Qwen4 q4 MTP prefill +18 to +21 % (2K 3,028 to 3,658,
+      16K 2,771 to 3,301 tok/s), Qwen3.5-4B MTP prefill +5.5 to +8.1 %, decode +0.4 to +1.3 %; bit-identical output
 - [x] The host side's leftovers (docs/decisions/0047, round 2): a parallel call wakes only the pool's workers it uses
       (2 threads of 192: 200 to 270 us to 16.5), Qwen4's n-gram table mapped at load only where the host's memory can
       keep it, `XS_SYCL_TIMELINE` over the legacy Level Zero adapter (the V2 adapter lost the device), a failed

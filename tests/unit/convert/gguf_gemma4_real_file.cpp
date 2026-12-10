@@ -321,11 +321,12 @@ TEST_SUITE("gguf real file") {
         options.rewind_tokens = 4;
         const auto session = make_cpu_ref_backend()->compile(programs, both->weights(), options);
         const std::vector<int32_t> ids = tokenizer->encode(prompt);
+        spec::ChainDrafter chain(*spec, *session);
         TensorMap inputs, outputs;
         both->prepare_inputs(ids, 0, {}, inputs);
+        chain.target_inputs(0, static_cast<int64_t>(ids.size()), /*prefill=*/true, inputs);
         session->run(spec::kPrefill, inputs, outputs);
-        spec::ChainDrafter chain(*spec, *session);
-        chain.add(TensorMap{{"hidden", outputs.at("hidden")}}, outputs.at("hidden").dim(0), 0, ids);
+        chain.add(outputs, static_cast<int64_t>(ids.size()), 0, ids);
         const std::vector<int32_t> drafted = chain.propose(tokens[0], 3);
         REQUIRE(drafted.size() == 3);
         MESSAGE("after '" << tokenizer->decode(std::vector<int32_t>{tokens[0]}) << "' the drafter proposes '"

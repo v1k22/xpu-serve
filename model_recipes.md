@@ -961,7 +961,13 @@ against 139); prefill within 1 %. Since a sampled row's candidates stay on the d
 the sums and a draw from the whole row): over chat prompts sampled at temperature 0.8 and top-k 40 104 tok/s (99), at
 temperature 1 over the whole vocabulary 104 (90), with top-p 0.95 104 (90), at temperature 1 with `top_logprobs` 5 104
 (83); with MTP k = 2 139 tok/s at temperature 1 (110), and greedy MTP k = 2 140 (136: the drafts' shortlist on the
-same selection, 0.31 to 0.06 ms a draft).
+same selection, 0.31 to 0.06 ms a draft). Since the MTP drafter's hidden rows stay on the device (round 2: per-row
+exact session buffers, `BufferScatter` / `BufferGather`, 16.1 MiB at `--prefill-chunk 512` or 32.1 MiB at 1,024):
+MTP k = 2 prefill is 3,658 tok/s at 2K (+20.8 %, from 3,028), 3,301 at 16K (+19.1 %, from 2,771), 3,098 over the three
+16K prompts (+17.8 %, from 2,630), and 1,044 over chat prompts (+4.6 %); decode 176.9 / 174.0 / 134.4 / 141.2 tok/s
+(+0.6 to +1.3 %) at identical acceptance. With vision enabled on one 24 GB card at `--ctx 8192 --spec mtp --spec-k 2`,
+pass `--kv-dtype i8` or `--prefill-chunk 512` to keep images alongside the 32 MiB row buffer (up to 1,718 or 1,748
+image tokens).
 
 Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
 below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its

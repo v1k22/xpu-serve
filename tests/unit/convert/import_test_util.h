@@ -73,15 +73,37 @@ inline std::vector<float> draft_logits(const Model& model) {
     const Speculation* spec = model.speculation();
     REQUIRE(spec != nullptr);
     REQUIRE(spec->chain() != nullptr);
-    const auto backend = make_cpu_ref_backend();
-    const auto session = backend->compile(spec->draft_graph(), model.weights(), f32_session());
-    const int64_t hidden = model.info().hidden_size;
-    std::vector<float> rows(static_cast<size_t>(3 * hidden));
-    for (size_t i = 0; i < rows.size(); ++i)
-        rows[i] = std::sin(0.37f * static_cast<float>(i));
+    const graph::BufferAttrs* buf = nullptr;
+    for (const graph::Node& n : spec->draft_graph().nodes()) {
+        if (n.kind == graph::OpKind::BufferGather) {
+            buf = &std::get<graph::BufferAttrs>(n.attrs);
+            break;
+        }
+    }
+    REQUIRE(buf != nullptr);
+    const int64_t width = numel(buf->shape) / buf->shape[0];
+    graph::Graph seed;
+    Dims x_shape = buf->shape;
+    x_shape[0] = graph::kT;
+    seed.output("written", seed.buffer_scatter(buf->label, buf->shape, seed.input("x", DType::F32, x_shape),
+                                               seed.input("rows", DType::I32, {graph::kT})));
+    const graph::Graph* programs[] = {&spec->draft_graph(), &seed};
+    const auto session = make_cpu_ref_backend()->compile(programs, model.weights(), f32_session());
+    std::vector<float> rows(static_cast<size_t>(3 * width));
+    for (size_t i = 0; i < rows.size(); ++i) rows[i] = std::sin(0.37f * static_cast<float>(i));
+    Dims seeded_shape = buf->shape;
+    seeded_shape[0] = 3;
+    const std::vector<int32_t> slots{0, 1, 2};
     TensorMap inputs, outputs;
-    spec->chain()->prepare_draft(std::vector<int32_t>{5, 77, 266}, rows, consecutive_positions(4, 3), {}, 0, inputs);
-    session->run(inputs, outputs);
+    inputs["x"] = HostTensor::from_vector(DType::F32, seeded_shape, std::move(rows));
+    inputs["rows"] = HostTensor::from_vector(DType::I32, {3}, slots);
+    session->run(1, inputs, outputs);
+    inputs.clear();
+    outputs.clear();
+    const int32_t next_at[] = {-1};
+    spec->chain()->prepare_draft(std::vector<int32_t>{5, 77, 266}, slots, next_at, consecutive_positions(4, 3), {}, 0,
+                                 inputs);
+    session->run(0, inputs, outputs);
     const HostTensor& l = outputs.at("logits");
     return {l.data<float>(), l.data<float>() + l.numel()};
 }
@@ -101,24 +123,29 @@ inline Drafts drafts(const Model& model, const std::vector<int32_t>& prompt) {
     const graph::Graph* programs[] = {&model.graph(), &spec->prefill_graph(), &spec->verify_graph(),
                                       &spec->draft_graph()};
     const auto session = make_cpu_ref_backend()->compile(programs, model.weights(), options);
+    spec::ChainDrafter drafter(*spec, *session);
+    const auto n = static_cast<int64_t>(prompt.size());
     TensorMap inputs, outputs;
     model.prepare_inputs(prompt, 0, {}, inputs);
+    drafter.target_inputs(0, n, /*prefill=*/true, inputs);
     session->run(spec::kPrefill, inputs, outputs);
-    const HostTensor hidden = std::move(outputs.at("hidden"));
     const HostTensor& l = outputs.at("logits");
     const auto first =
         static_cast<int32_t>(std::max_element(l.data<float>(), l.data<float>() + l.numel()) - l.data<float>());
-    const std::span<const float> rows(hidden.data<float>(), static_cast<size_t>(hidden.numel()));
+    drafter.add(outputs, n, 0, prompt);
     inputs.clear();
-    spec->chain()->prepare_draft(std::vector<int32_t>{first}, rows.last(static_cast<size_t>(hidden.dim(1))),
-                                 consecutive_positions(static_cast<int64_t>(prompt.size()) - 1, 1), {}, 0, inputs);
+    drafter.begin(first, inputs);
     session->run(spec::kDraft, inputs, outputs);
     Drafts out;
     out.logits.assign(outputs.at("logits").data<float>(),
                       outputs.at("logits").data<float>() + outputs.at("logits").numel());
-    spec::ChainDrafter drafter(*spec, *session);
-    drafter.add(TensorMap{{"hidden", hidden}}, hidden.dim(0), 0, prompt);
-    out.tokens = drafter.propose(first, 3);
+    out.tokens.push_back(drafter.first(outputs, 0));
+    for (int depth = 1; depth < 3; ++depth) {
+        drafter.chained(depth, inputs);
+        session->run(spec::kDraft, inputs, outputs);
+        out.tokens.push_back(drafter.next(outputs, 0));
+    }
+    drafter.end();
     return out;
 }
 

@@ -38,8 +38,9 @@ void join_expert_banks(SafetensorsWeights& weights, const Config& cfg) {
     xs::join_expert_banks(weights, experts, cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size);
 }
 
-// Where a block drafter's weights sit beside the target's.
+// Where a block drafter's weights sit beside the target's, and the MTP head's on-device row buffer.
 constexpr const char* kDrafterPrefix = "drafter.";
+constexpr const char* kMtpBuffer = "mtp.rows";
 
 // The programs of a Qwen3.5 checkpoint, built from one set of layer builders: the step graph, and with speculation the
 // prefill and verify programs (the same decoder, other outputs) and the drafter's. The drafter is the checkpoint's MTP
@@ -67,7 +68,9 @@ public:
           info_(std::move(info)),
           weights_(std::move(weights)),
           dec_(cfg_, *weights_, vision.has_value()),
-          candidates_(options.candidates) {
+          candidates_(options.candidates),
+          draft_ring_(chain_draft_ring(options, /*keeps_state=*/true)),
+          draft_sequences_(std::max<int64_t>(1, options.sequences)) {
         if (vision) {
             vision_ = qwen3_vision::make_encoder(vision->config, vision->processor, *weights_, vision->prefix,
                                                  vision->image_token);
@@ -185,16 +188,18 @@ public:
     std::string_view drafter_name() const override { return block_ ? dflash::variant_name(block_->config().variant) : "mtp"; }
     std::string_view drafter_weights() const override { return block_ ? kDrafterPrefix : ""; }
     bool drafter_keeps_state() const override { return true; }
+    int64_t draft_ring() const override { return draft_ring_; }
+    int64_t draft_sequences() const override { return draft_sequences_; }
 
     // The pair (h_i, token i + 1) runs at the target's position of row i, on three axes with the vision tower, its
     // token with the row the target read in its place (an image's); a chained draft one position past the last pair
     // on every axis per depth.
-    void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
-                       std::span<const RotaryPosition> positions, std::span<const float* const> embeddings, int depth,
-                       TensorMap& inputs) const override {
+    void prepare_draft(std::span<const int32_t> tokens, std::span<const int32_t> hidden_at,
+                       std::span<const int32_t> next_at, std::span<const RotaryPosition> positions,
+                       std::span<const float* const> embeddings, int depth, TensorMap& inputs) const override {
         const auto n = static_cast<int64_t>(tokens.size());
-        XS_CHECK(static_cast<int64_t>(hidden.size()) == n * mtp_width(), "qwen3_5: ", n, " MTP tokens need ",
-                 n * mtp_width(), " hidden values, got ", hidden.size());
+        XS_CHECK(static_cast<int64_t>(hidden_at.size()) == n && !next_at.empty(), "qwen3_5: ", n,
+                 " MTP tokens need ", n, " hidden row indices and next_at, got ", hidden_at.size());
         XS_CHECK(positions.size() == tokens.size(), "qwen3_5: ", positions.size(), " positions for ", n, " MTP tokens");
         if (vision_) {
             std::vector<RotaryPosition> at(positions.begin(), positions.end());
@@ -207,13 +212,16 @@ public:
             XS_CHECK(embeddings.empty(), "qwen3_5: image rows for the MTP head need the vision tower");
             dec_.token_inputs(tokens, positions[0][0] + depth, inputs);  // text: consecutive positions
         }
-        inputs["hidden"] = HostTensor::from_vector(DType::F32, {n, mtp_width()},
-                                                   std::vector<float>(hidden.begin(), hidden.end()));
+        inputs["hidden_at"] = HostTensor::from_vector(DType::I32, {n},
+                                                      std::vector<int32_t>(hidden_at.begin(), hidden_at.end()));
+        inputs["next_at"] = HostTensor::from_vector(DType::I32, {static_cast<int64_t>(next_at.size())},
+                                                    std::vector<int32_t>(next_at.begin(), next_at.end()));
     }
 
 private:
     // The width of a row the MTP head reads ("hidden"): the target's state after the final norm, or Qwen4's streams.
     int64_t mtp_width() const { return cfg_.hidden_size * (cfg_.qwen4() ? cfg_.residual.streams : 1); }
+    Dims mtp_buffer_shape() const { return {draft_sequences_ * draft_ring_, mtp_width()}; }
 
     // A step's inputs but the n-gram rows: the tokens at their positions (on three axes with the vision tower), an
     // image's rows, a block drafter's context positions.
@@ -281,8 +289,10 @@ private:
             const Value rows = streams ? dec_.final_norm(g, all ? h : g.slice(h, 0, -1))
                                        : (all ? hidden : g.slice(hidden, 0, -1));
             blocks::head_outputs(g, g.matmul(rows, dec_.lm_head(g)), candidates_);
-            if (block_ == nullptr) {  // what the MTP head takes
-                g.output("hidden", streams ? g.reshape(h, {kT, mtp_width()}) : hidden);
+            if (block_ == nullptr) {  // what the MTP head takes, kept on the device
+                const Value hidden_at = g.input("hidden_at", DType::I32, {kT});
+                g.buffer_scatter(kMtpBuffer, mtp_buffer_shape(), streams ? g.reshape(h, {kT, mtp_width()}) : hidden,
+                                 hidden_at);
             }
         }
         g.validate();
@@ -297,8 +307,10 @@ private:
     // layer's streams as its hidden.
     void build_mtp(Graph& g, int64_t shortlist, bool every_row) {
         const Decoder::Inputs in = dec_.inputs(g, /*ngram_rows=*/false);
-        const Value hidden = g.input("hidden", DType::F32, {kT, mtp_width()});
+        const Value hidden_at = g.input("hidden_at", DType::I32, {kT});
+        const Value next_at = g.input("next_at", DType::I32, {every_row ? kT : 1});
         Graph::Scope scope(g, "mtp");
+        const Value hidden = g.buffer_gather(kMtpBuffer, mtp_buffer_shape(), hidden_at);
         // With the vision tower an image's token takes the row the target read in its place, as the target does.
         Value embedded = g.gather(dec_.embedding(g), in.ids);
         if (vision_) embedded = blocks::splice_media(g, embedded, cfg_.hidden_size);
@@ -333,7 +345,7 @@ private:
         } else {
             g.output("logits", g.matmul(last, dec_.lm_head(g)));
         }
-        g.output("hidden", next);
+        g.buffer_scatter(kMtpBuffer, mtp_buffer_shape(), next, next_at);
         g.validate();
     }
 
@@ -345,6 +357,8 @@ private:
     std::optional<quant::SignSketch> sketch_;  // of the head, which an MTP head's shortlist scores rows with
     bool batched_ = false;
     int64_t candidates_ = 0;  // LoadOptions::candidates
+    int64_t draft_ring_ = 0;
+    int64_t draft_sequences_ = 1;
     bool has_mtp_ = false;
     std::unique_ptr<dflash::Drafter> block_;  // a block drafter instead of the MTP head
     std::unique_ptr<VisionEncoder> vision_;

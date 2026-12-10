@@ -304,14 +304,14 @@ TEST_CASE("a Gemma 4 assistant after an image prompt matches Hugging Face: logit
             rows[i] = features.at(c["images"][item].get<std::string>()).data<float>() + (row++) * hidden;
         }
         session->reset();
+        xs::spec::ChainDrafter drafter(*spec, *session);
         xs::TensorMap inputs, outputs;
         model->prepare_inputs(prompt, 0, rows, inputs);
+        drafter.target_inputs(0, n, /*prefill=*/true, inputs);
         session->run(xs::spec::kPrefill, inputs, outputs);
-        const xs::HostTensor target_hidden = std::move(outputs.at("hidden"));
         const int32_t first = c["greedy"].at(0).get<int32_t>();
 
-        xs::spec::ChainDrafter drafter(*spec, *session);
-        drafter.add(xs::TensorMap{{"hidden", target_hidden}}, n, xs::spec::Fed{0, prompt, {}, rows, hidden});
+        drafter.add(outputs, n, xs::spec::Fed{0, prompt, {}, rows, hidden});
         inputs.clear();
         drafter.begin(first, inputs);
         session->run(xs::spec::kDraft, inputs, outputs);

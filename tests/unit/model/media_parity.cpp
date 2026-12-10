@@ -294,17 +294,16 @@ TEST_CASE("the MTP head over a media prompt matches Hugging Face: logits and cha
         const std::filesystem::path image = c.contains("image") ? fixtures() / c["image"].get<std::string>() : "";
         const xs::test::MediaPrompt p = xs::test::media_prompt(*model, vision.get(), image, prompt);
         session->reset();
+        xs::spec::ChainDrafter drafter(*spec, *session);
         xs::TensorMap inputs, outputs;
         model->prepare_positioned_inputs(prompt, 0, p.positions.positions, p.embeddings(), inputs);
+        drafter.target_inputs(0, n, /*prefill=*/true, inputs);
         session->run(xs::spec::kPrefill, inputs, outputs);
-        const xs::HostTensor hidden = std::move(outputs.at("hidden"));
         const int32_t first = c["greedy"].at(0).get<int32_t>();
 
         // The engine's drafter over that prefill (the pairs (h_i, token i + 1)): its first run's logits, then the
         // drafts it chains.
-        xs::spec::ChainDrafter drafter(*spec, *session);
-        drafter.add(xs::TensorMap{{"hidden", hidden}}, n,
-                    xs::spec::Fed{0, prompt, p.positions.positions, p.embeddings(), width});
+        drafter.add(outputs, n, xs::spec::Fed{0, prompt, p.positions.positions, p.embeddings(), width});
         inputs.clear();
         const int64_t pairs = drafter.begin(first, inputs);
         CHECK(pairs == n);

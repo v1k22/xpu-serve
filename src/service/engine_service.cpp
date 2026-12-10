@@ -109,7 +109,9 @@ std::unique_ptr<EngineService> EngineService::create(const std::filesystem::path
                                                    .draft_shortlist = options.draft_shortlist,
                                                    .drafts = spec_k,
                                                    .max_context = options.engine.max_context,
-                                                   .candidates = options.candidates});
+                                                   .candidates = options.candidates,
+                                                   .sequences = options.engine.sequences,
+                                                   .prefill_chunk = options.engine.prefill_chunk});
     if (!options.lora.empty()) {
         gguf_import::Adapter adapter = gguf_import::read_lora(options.lora, options.lora_scale);
         log::info("adapter ", options.lora.filename().string(), " (", adapter.architecture, "): ",

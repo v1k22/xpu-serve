@@ -142,13 +142,17 @@ void check_rounds(Backend& backend, const Model& model, SessionOptions options, 
     for (size_t s = 0; s < prompts.size(); ++s) {
         own.push_back(backend.compile(programs, model.weights(), options));
         shared->use(static_cast<int64_t>(s));
-        mine.push_back({shared.get(), static_cast<int64_t>(s), spec::make_drafter(*spec, *shared)});
-        alone.push_back({own.back().get(), 0, spec::make_drafter(*spec, *own.back())});
+        mine.push_back({shared.get(), static_cast<int64_t>(s),
+                        spec::make_drafter(*spec, *shared, static_cast<int64_t>(s))});
+        alone.push_back({own.back().get(), 0, spec::make_drafter(*spec, *own.back(), 0)});
         const auto n = static_cast<int64_t>(prompts[s].size());
-        TensorMap in, out, want;
+        TensorMap in, in_alone, out, want;
         model.prepare_inputs(prompts[s], 0, {}, in);
+        in_alone = in;
+        mine.back().drafter->target_inputs(0, n, /*prefill=*/true, in);
+        alone.back().drafter->target_inputs(0, n, /*prefill=*/true, in_alone);
         shared->run(spec::kPrefill, in, out);
-        own.back()->run(spec::kPrefill, in, want);
+        own.back()->run(spec::kPrefill, in_alone, want);
         CHECK(xs::test::relative_gap({out.at("logits").to_f32()}, {want.at("logits").to_f32()}) <= tolerance);
         for (Speculating* q : {&mine.back(), &alone.back()}) {
             q->drafter->add(q == &mine.back() ? out : want, n, 0, prompts[s]);
@@ -177,6 +181,7 @@ void check_rounds(Backend& backend, const Model& model, SessionOptions options, 
             }
             TensorMap in;
             model.prepare_inputs(f, mine[s].pos, {}, in);
+            mine[s].drafter->target_inputs(mine[s].pos, static_cast<int64_t>(f.size()), /*prefill=*/false, in);
             for (auto& [name, t] : in) parts[name].push_back(t);
             segments.push_back({static_cast<int64_t>(s), static_cast<int64_t>(f.size())});
             fed.push_back(std::move(f));
@@ -190,6 +195,7 @@ void check_rounds(Backend& backend, const Model& model, SessionOptions options, 
             const auto n = static_cast<int64_t>(fed[i].size());
             TensorMap one, want;
             model.prepare_inputs(fed[i], alone[s].pos, {}, one);
+            alone[s].drafter->target_inputs(alone[s].pos, n, /*prefill=*/false, one);
             own[s]->run(spec::kVerify, one, want);
             const TensorMap got = rows_of_all(out, row, n);
             for (const auto& [name, t] : want) {
@@ -230,6 +236,7 @@ LoadOptions speculating() {
     LoadOptions o = batched();
     o.vision = false;
     o.speculation = true;
+    o.sequences = 3;
     return o;
 }
 

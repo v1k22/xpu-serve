@@ -91,23 +91,34 @@ public:
     virtual MediaInput prepare(const audio::Audio& clip) const = 0;
 };
 
-// A drafter that proposes one token a run (an MTP head, an assistant): Speculation::draft_graph takes pairs (the
-// target's "hidden" row of position i, the token at i + 1) and gives "logits" [1, n] and "hidden" [1, width] of the
-// last pair (the hidden the next chained step takes), where the logits are over the vocabulary or, when the graph has
-// an I32 "candidates" output [n], over the tokens it lists. Speculation::batch_draft_graph gives them for every row,
-// candidates [rows, n]. The target's prefill and verify programs output "hidden":
-// whatever the drafter takes of them, one row per token.
+// A drafter that proposes one token a run (an MTP head, an assistant): the target's prefill and verify programs
+// scatter their hidden rows into a per-row session buffer at the rows of input "hidden_at" ([-1] dropped), and
+// Speculation::draft_graph gathers each pair's hidden row from "hidden_at", runs it with the token at i + 1, gives
+// "logits" [1, n] (over the vocabulary, or over I32 "candidates" [n]), and scatters its own next hidden row to
+// "next_at" ([1] i32, -1 dropped). Speculation::batch_draft_graph gives logits (and candidates [rows, n]) for every
+// row and scatters its next rows to "next_at" ([kT] i32).
 class ChainDrafting {
 public:
     virtual ~ChainDrafting() = default;
-    // Inputs of the draft graph. depth 0: the pairs (`hidden` holds one row per token), positions[i] the target's
-    // rotary position of row i (Model::prepare_positioned_inputs's), and `embeddings` empty or one entry per token:
-    // the row that replaced that token's embedding in the target (an image's soft token), or nullptr. depth d > 0:
-    // one chained step, the d-th draft after the last pair, whose position positions[0] is, from the token drafted
-    // before it and the drafter's own "hidden" (`embeddings` empty).
-    virtual void prepare_draft(std::span<const int32_t> tokens, std::span<const float> hidden,
-                               std::span<const RotaryPosition> positions, std::span<const float* const> embeddings,
-                               int depth, TensorMap& inputs) const = 0;
+    // Rows the buffer holds per sequence (at least 3: draft_ring() - 2 target slots plus 2 chained-draft slots) and
+    // how many sequences it holds.
+    virtual int64_t draft_ring() const = 0;
+    virtual int64_t draft_sequences() const { return 1; }
+    // Target inputs for a prefill or verify run: each row's slot in the buffer (hidden_at [T] i32, -1 dropped).
+    virtual void prepare_target_rows(std::span<const int32_t> hidden_at, TensorMap& inputs) const {
+        inputs["hidden_at"] = HostTensor::from_vector(
+            DType::I32, {static_cast<int64_t>(hidden_at.size())},
+            std::vector<int32_t>(hidden_at.begin(), hidden_at.end()));
+    }
+    // Inputs of the draft (or batch draft) graph. depth 0: the pairs (each token with its hidden row at hidden_at[i]),
+    // positions[i] the target's rotary position of row i (Model::prepare_positioned_inputs's), and `embeddings` empty
+    // or one entry per token: the row that replaced that token's embedding in the target (an image's soft token), or
+    // nullptr. depth d > 0: one chained step, the d-th draft after the last pair, whose position positions[0] is, from
+    // the token drafted before it and its hidden row at hidden_at[0] (`embeddings` empty). `next_at`: [1] for
+    // draft_graph (where the last pair's next row scatters, -1 dropped), or [tokens.size()] for batch_draft_graph.
+    virtual void prepare_draft(std::span<const int32_t> tokens, std::span<const int32_t> hidden_at,
+                               std::span<const int32_t> next_at, std::span<const RotaryPosition> positions,
+                               std::span<const float* const> embeddings, int depth, TensorMap& inputs) const = 0;
     // The drafter keeps its own KV over the sequence: every pair goes through it once, in order (catching up on
     // the pairs a verify accepted). Otherwise a round starts from the last pair alone.
     virtual bool drafter_keeps_state() const = 0;
@@ -255,7 +266,20 @@ struct LoadOptions {
     // A target program's rows also give this many candidates each (blocks::head_outputs: their largest logits, their
     // sums and a draw, from the input "draws"), what the engine's sampler reads in place of a row; 0: none.
     int64_t candidates = 0;
+    // Sequences in flight (EngineOptions::sequences) and longest target step (EngineOptions::prefill_chunk, 0: default)
+    // for a chain drafter's per-row device buffer.
+    int64_t sequences = 1;
+    int64_t prefill_chunk = 0;
 };
+
+// Per-sequence row count of a chain drafter's session buffer: target slots plus 2 ping-pong chained-draft slots.
+inline int64_t chain_draft_ring(const LoadOptions& o, bool keeps_state) {
+    if (!keeps_state) return std::max<int64_t>(o.drafts + 2, 16) + 2;
+    const int64_t chunk = o.prefill_chunk > 0 ? o.prefill_chunk
+                        : o.max_context > 0   ? std::min<int64_t>(o.max_context, 1024)
+                                              : 1024;
+    return std::max<int64_t>({chunk + 1, o.drafts + 2, 16}) + 2;
+}
 
 // The outputs of a target program's candidates (LoadOptions::candidates; graph.h Candidates' four, in order).
 inline constexpr const char* kCandidateOutputs[] = {"head_values", "head_ids", "head_sums", "head_drawn"};

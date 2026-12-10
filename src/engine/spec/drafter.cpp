@@ -6,11 +6,11 @@
 
 namespace xs::spec {
 
-std::unique_ptr<Drafter> make_drafter(const Speculation& spec, Session& session) {
+std::unique_ptr<Drafter> make_drafter(const Speculation& spec, Session& session, int64_t sequence) {
     XS_CHECK((spec.chain() != nullptr) != (spec.block() != nullptr), "spec: drafter ", spec.drafter_name(),
              " must draft by chain or by block");
     if (spec.block() != nullptr) return std::make_unique<BlockDrafter>(spec, session);
-    return std::make_unique<ChainDrafter>(spec, session);
+    return std::make_unique<ChainDrafter>(spec, session, sequence);
 }
 
 int64_t draft_step_tokens(const Speculation& spec, int64_t prefill_chunk) {

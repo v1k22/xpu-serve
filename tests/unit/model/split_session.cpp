@@ -135,34 +135,45 @@ void check_split(const Model& model, const split::Plan& plan, Backend& backend, 
     Twins t{backend.compile(programs, model.weights(), options(device)),
             split::compile(backend, programs, model.weights(), spread, plan), tolerance};
     const Speculation& spec = *model.speculation();
-    const auto inputs = [&](std::vector<int32_t> tokens, int64_t pos) {
+    const auto inputs = [&](std::vector<int32_t> tokens, int64_t pos, bool with_rows = false, int64_t seq = 0) {
         TensorMap in;
         model.prepare_inputs(tokens, pos, {}, in);
+        if (with_rows && spec.chain() != nullptr) {
+            const int64_t ring = spec.chain()->draft_ring(), data = ring - 2;
+            std::vector<int32_t> at(tokens.size());
+            for (size_t i = 0; i < tokens.size(); ++i) {
+                at[i] = static_cast<int32_t>(seq * ring + ((pos + static_cast<int64_t>(i)) % data));
+            }
+            spec.chain()->prepare_target_rows(at, in);
+        }
         return in;
     };
     const std::vector<int32_t> prompt{5, 17, 26, 3, 40, 9, 12, 33, 2};
     // Prefill in two chunks, then one asked only for its argmax.
-    t.run(spec::kPrefill, inputs({prompt.begin(), prompt.begin() + 5}, 0));
-    t.run(spec::kPrefill, inputs({prompt.begin() + 5, prompt.end() - 1}, 5));
+    t.run(spec::kPrefill, inputs({prompt.begin(), prompt.begin() + 5}, 0, true));
+    t.run(spec::kPrefill, inputs({prompt.begin() + 5, prompt.end() - 1}, 5, true));
     const std::string argmax[] = {"argmax"};
-    t.run(spec::kPrefill, inputs({prompt.back()}, 8), argmax);
+    t.run(spec::kPrefill, inputs({prompt.back()}, 8, true), argmax);
     CHECK(t.last.size() == 1);
     int64_t pos = 9;
-    // The drafter's own program on what the target gave (a chain drafter's), and drafters over both sessions.
+    // The drafter's own program on what the target scattered (a chain drafter's), and drafters over both sessions.
     if (const ChainDrafting* chain = spec.chain()) {
-        t.run(spec::kPrefill, inputs({7}, pos++));
-        const HostTensor& hidden = t.last.at("hidden");
+        const int64_t ring = chain->draft_ring(), data = ring - 2;
+        const int32_t slot = static_cast<int32_t>(pos % data);
+        t.run(spec::kPrefill, inputs({7}, pos++, true));
         TensorMap in;
         const int32_t token[] = {11};
+        const int32_t hidden_at[] = {slot};
+        const int32_t next_at[] = {static_cast<int32_t>(data)};
         const RotaryPosition at[] = {
             {static_cast<int32_t>(pos - 1), static_cast<int32_t>(pos - 1), static_cast<int32_t>(pos - 1)}};
-        chain->prepare_draft(token, hidden.span<float>(), at, {}, 0, in);
+        chain->prepare_draft(token, hidden_at, next_at, at, {}, 0, in);
         t.run(spec::kDraft, in);
         t.truncate(spec::kDraft, 0);
     }
     // Verifies cut back to what a round keeps, and decode steps after them.
     for (const int keep : {1, 4, 2}) {
-        t.run(spec::kVerify, inputs({8, 1, 22, 14}, pos));
+        t.run(spec::kVerify, inputs({8, 1, 22, 14}, pos, true));
         t.truncate(spec::kVerify, pos + keep);
         pos += keep;
         t.run(spec::kStep, inputs({static_cast<int32_t>(3 + keep)}, pos++));
@@ -192,17 +203,18 @@ void check_split(const Model& model, const split::Plan& plan, Backend& backend, 
     const int64_t at0 = t.one->num_cached(spec::kStep);
     t.use(1);
     const int64_t at1 = t.one->num_cached(spec::kStep);
-    const auto rows = [&](std::vector<int32_t> x, int64_t px, std::vector<int32_t> y, int64_t py) {
-        TensorMap in = inputs(std::move(x), px), more = inputs(std::move(y), py);
+    const auto rows = [&](std::vector<int32_t> x, int64_t px, int64_t sx, std::vector<int32_t> y, int64_t py,
+                          int64_t sy, bool with_rows) {
+        TensorMap in = inputs(std::move(x), px, with_rows, sx), more = inputs(std::move(y), py, with_rows, sy);
         for (auto& [name, v] : in)
             v = concat_rows(std::vector<HostTensor>{v, more.at(name)});
         return in;
     };
     const Segment decode[] = {{0, 1}, {1, 1}};
-    t.segments(kBatch, decode, rows({4}, at0, {6}, at1));
+    t.segments(kBatch, decode, rows({4}, at0, 0, {6}, at1, 1, false));
     if (spec.verify_graph().segmented()) {
         const Segment verify[] = {{1, 3}, {0, 2}};
-        t.segments(spec::kVerify, verify, rows({2, 9, 9}, at1 + 1, {5, 5}, at0 + 1));
+        t.segments(spec::kVerify, verify, rows({2, 9, 9}, at1 + 1, 1, {5, 5}, at0 + 1, 0, true));
         t.use(1);
         t.truncate(spec::kVerify, at1 + 2);
         t.use(0);
@@ -213,7 +225,7 @@ void check_split(const Model& model, const split::Plan& plan, Backend& backend, 
     t.one->reset();
     t.split->reset();
     CHECK(t.split->num_cached(spec::kStep) == 0);
-    t.run(spec::kPrefill, inputs(prompt, 0));
+    t.run(spec::kPrefill, inputs(prompt, 0, true));
     if (tolerance > 0) MESSAGE(plan.describe(), ": the largest gap ", t.worst, " of the largest value");
 }
 
@@ -269,6 +281,7 @@ LoadOptions speculating(fs::path drafter = {}) {
     o.vision = false;
     o.speculation = true;
     o.batch = true;
+    o.sequences = 2;
     o.drafter = std::move(drafter);
     return o;
 }
@@ -496,6 +509,14 @@ TEST_SUITE("split") {
         CHECK(stages[spec::kStep][0].hands.size() == 1);  // the residual stream alone
         REQUIRE(stages[spec::kDraft].size() == 1);
         CHECK(stages[spec::kDraft][0].device == 1);
+        CHECK(stages[spec::kPrefill].back().mirrors.empty());  // MTP head sits with the target's hidden on plan.head
+        const auto mtp_bills = split::bills(programs_of(*model), {}, model->weights(), options(),
+                                            plan_of({0, 2}, 4, 1));
+        const auto plain_bills = split::bills(std::vector<const graph::Graph*>{&model->graph()}, {}, model->weights(),
+                                              options(), plan_of({0, 2}, 4, 1));
+        const int64_t row_bytes = model->speculation()->chain()->draft_sequences() *
+                                  model->speculation()->chain()->draft_ring() * model->info().hidden_size * 4;
+        CHECK(mtp_bills[1].state >= plain_bills[1].state + row_bytes);
         // The engine: the same tokens, rounds and reused prefixes.
         check_engine(work.path / "mtp" / "twin", speculating(), plan_of({0, 2}, layers, 1), 3);
         check_engine(work.path / "mtp" / "twin", speculating(), plan_of({0, 1}, layers, 0), 2);
@@ -532,6 +553,9 @@ TEST_SUITE("split") {
         const std::vector<std::vector<split::Stage>> stages = split::place(programs, plan_of({0, 2}, layers, 0));
         REQUIRE(stages[spec::kDraft].size() == 1);
         CHECK(stages[spec::kDraft][0].device == 1);
+        CHECK_FALSE(stages[spec::kPrefill].back().mirrors.empty());
+        CHECK(stages[spec::kPrefill].back().mirrors[0].target_device == 1);
+        CHECK(stages[spec::kDraft][0].mirrors.empty());
         // The per-layer inputs computed on the first device are handed on with the residual stream.
         CHECK(stages[spec::kStep][0].hands.size() == 2);
         check_engine(work.path / "twin", load, plan_of({0, 2}, layers, 0), 3);
