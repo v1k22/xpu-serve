@@ -74,5 +74,8 @@ void dflash_selector(sycl::queue& q, const float* unary, const int32_t* cand, co
 // Fused pairwise dot product out[i][j][c] = sum_d a[i][j][d] * b[i][c][d] (sycl_selector.cpp, DSpine's refinement).
 bool pair_dot_fits(int64_t k, int64_t r, int64_t local_bytes);
 void pair_dot(sycl::queue& q, const float* a, const float* b, float* out, int64_t n, int64_t k, int64_t r);
+// Fused shortlist rescore out[t][c] = dot(x[t], w[ids[t][c]]) without materializing [m, s, k] (sycl_selector.cpp).
+void gather_dot(sycl::queue& q, const float* x, const SelectorTable& w, const int32_t* ids, float* out, int64_t m,
+                int64_t s, int64_t k);
 
 }  // namespace xs::sycl_be

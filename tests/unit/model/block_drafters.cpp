@@ -50,8 +50,12 @@ struct Loaded {
     std::unique_ptr<Session> session;
     const BlockDrafting* block = nullptr;
 
-    Loaded(const fs::path& target, const fs::path& drafter, int64_t drafts = 0) {
-        model = load_model(target, {.vision = false, .speculation = true, .drafter = drafter, .drafts = drafts});
+    Loaded(const fs::path& target, const fs::path& drafter, int64_t drafts = 0, int64_t shortlist = 0) {
+        model = load_model(target, {.vision = false,
+                                    .speculation = true,
+                                    .drafter = drafter,
+                                    .draft_shortlist = shortlist,
+                                    .drafts = drafts});
         const Speculation* spec = model->speculation();
         REQUIRE(spec != nullptr);
         REQUIRE(spec->block() != nullptr);
@@ -196,6 +200,30 @@ TEST_SUITE("block drafters") {
             Loaded other(files.target, dir);
             other.feed(spec::kPrefill, kPrompt);
             CHECK(spec::block_drafts(other.draft(9)) != drafts);
+        }
+    }
+
+    TEST_CASE("block drafters with a one-bit head shortlist produce valid outputs for every variant") {
+        const Checkpoints files("xs_block_drafters_shortlist");
+        for (const std::string kind : kKinds) {
+            CAPTURE(kind);
+            Loaded full(files.target, files.drafter(kind), 0, 0);
+            Loaded listed(files.target, files.drafter(kind), 0, 64);
+            full.feed(spec::kPrefill, kPrompt);
+            listed.feed(spec::kPrefill, kPrompt);
+            const TensorMap out = listed.draft(9);
+            const int64_t n = listed.block->block_drafts();
+            if (kind == "dflash") {
+                CHECK(out.at("drafts").shape() == Dims{n});
+            } else {
+                CHECK(out.at("candidates").shape() == Dims{n, 4});
+                CHECK(out.at("scores").shape() == Dims{n, 4, 4});
+                for (int64_t i = 0; i < n; ++i) {
+                    const int32_t* row = out.at("candidates").data<int32_t>() + i * 4;
+                    CHECK(std::set<int32_t>(row, row + 4).size() == 4);
+                }
+            }
+            CHECK(spec::block_drafts(out).size() == static_cast<size_t>(n));
         }
     }
 

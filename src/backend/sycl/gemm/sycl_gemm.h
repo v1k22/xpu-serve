@@ -107,12 +107,12 @@ void quant_gemm_tiled(sycl::queue& q, const half* x, const QuantWeight& w, Y* y,
 template <typename T>
 void dequantize(sycl::queue& q, const QuantWeight& w, T* out, int64_t n, int64_t k);
 
-// SignMatMul (graph.h): y [M, N] = x [M, K] @ w^T for the one-bit weight of signs [N, K / 32] and scales [N], meant
-// for a row or two of x. x is rounded to 12 bits of each row's largest magnitude. `scratch` (sign_matmul_scratch
-// bytes, 64-byte aligned) holds a row's bit planes while it runs.
+// SignMatMul (graph.h): y [M, N] = x [M, K] @ w^T for the one-bit weight of signs [N, K / 32] and scales [N].
+// `scratch` (sign_matmul_scratch bytes, 64-byte aligned) holds bit planes (1-row / non-XMX popcount path, x rounded
+// to 12 bits) or permuted f16 x rows (multi-row XMX DPAS path when `xmx` is true and K is a multiple of 512).
 size_t sign_matmul_scratch(int64_t k);
 void sign_matmul(sycl::queue& q, const float* x, const uint32_t* signs, const float* scales, float* y, int64_t m,
-                 int64_t n, int64_t k, void* scratch);
+                 int64_t n, int64_t k, void* scratch, bool xmx = false);
 
 // y [M, N] = x @ W^T for f16 weights packed once (sycl_packed_gemm.cpp), up to 4 weights that read one x ("parts",
 // each its own y, N, row pitch and optional f32 bias) in one launch, the epilogue fused: y f16 or f32 = acc + bias,

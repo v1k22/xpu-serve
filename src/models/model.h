@@ -242,8 +242,9 @@ struct LoadOptions {
     bool batch = false;
     // A drafter checkpoint beside the model, for speculation: a Gemma 4 assistant, a block drafter (DFlash, DSpine).
     std::filesystem::path drafter;
-    // A drafter that reads the target's head (an MTP head) picks among this many of its rows, chosen by a one-bit
-    // sketch of the head and re-scored exactly (blocks::shortlist_head); 0: it reads the whole head.
+    // A drafter that reads the target's head (an MTP head or a block drafter) picks among this many of its rows,
+    // chosen by a one-bit sketch of the head and re-scored exactly (blocks::shortlist_head[_rows]); 0: reads the
+    // whole head.
     int64_t draft_shortlist = 64;
     // The drafts a round will ask for, when known (0: the drafter's own count): a block drafter runs no more rows than
     // these and the pending token.

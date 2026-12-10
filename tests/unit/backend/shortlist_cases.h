@@ -41,7 +41,8 @@ inline void sign_matmul_shapes(const Env& env) {
     struct Shape {
         int64_t n, k, m;
     };
-    for (const Shape s : {Shape{40, 64, 1}, Shape{1000, 512, 1}, Shape{130, 1536, 2}, Shape{33, 96, 3}}) {
+    for (const Shape s : {Shape{40, 64, 1}, Shape{1000, 512, 1}, Shape{130, 1536, 2}, Shape{33, 96, 3},
+                          Shape{257, 512, 7}, Shape{513, 1024, 15}}) {
         CAPTURE(s.n);
         CAPTURE(s.k);
         const HostTensor w = rng.uniform(DType::F32, {s.n, s.k});
@@ -122,6 +123,56 @@ inline void shortlist_head_picks(const Env& env) {
             if (logits[static_cast<size_t>(j)] > logits[static_cast<size_t>(best)]) best = j;
         }
         CHECK(candidates[static_cast<size_t>(best)] == target);
+    }
+    // Multi-row shortlist_head_rows (block drafters, batched MTP): tests XMX sign_matmul and fused gather_dot across
+    // q4, q8 and f16 heads.
+    for (const int mode : {0, 1, 2}) {
+        CAPTURE(mode);
+        MemoryWeights wm;
+        if (mode == 0) {
+            wm.add_quantized("head", quant::quantize(dense.view(), DType::Q4, 32));
+        } else if (mode == 1) {
+            wm.add_quantized("head", quant::quantize(dense.view(), DType::Q8, 32));
+        } else {
+            wm.add("head", dense.clone());
+        }
+        const quant::SignSketch sk = quant::sign_sketch(wm.get("head"));
+        const int64_t rows = 7;
+        Graph gm;
+        const Value xm = gm.input("x", DType::F32, {rows, hidden});
+        const blocks::Shortlist sm = blocks::shortlist_head_rows(gm, xm, gm.weight(wm, "head"), sk, count);
+        gm.output("logits", sm.logits);
+        gm.output("candidates", sm.candidates);
+        const auto sess = env.compile(gm, wm);
+        const Tensor64 hm = to_f64(wm.tensor("head"));
+        const int64_t targets[rows] = {0, 7, 42, 511, 1234, 2048, 2999};
+        HostTensor xmv = rng.uniform(DType::F32, {rows, hidden}, 0.02f);
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t c = 0; c < hidden; ++c) {
+                xmv.data<float>()[r * hidden + c] += static_cast<float>(hm[targets[r] * hidden + c]);
+            }
+        }
+        TensorMap out;
+        sess->run({{"x", xmv}}, out);
+        const std::vector<int64_t> cands = to_ints(out.at("candidates"));
+        const std::vector<float> logits = out.at("logits").to_f32();
+        REQUIRE(out.at("candidates").shape() == Dims{rows, count});
+        REQUIRE(out.at("logits").shape() == Dims{rows, count});
+        const Tensor64 full = ref::matmul(to_f64(xmv), hm);
+        for (int64_t r = 0; r < rows; ++r) {
+            double peak = 0;
+            for (int64_t i = 0; i < vocab; ++i) peak = std::max(peak, std::abs(full[r * vocab + i]));
+            int64_t best = 0;
+            for (int64_t j = 0; j < count; ++j) {
+                const int64_t id = cands[static_cast<size_t>(r * count + j)];
+                const double want = full[r * vocab + id];
+                CHECK(std::abs(logits[static_cast<size_t>(r * count + j)] - want) <= 1e-5 + env.rtol * peak);
+                if (logits[static_cast<size_t>(r * count + j)] > logits[static_cast<size_t>(r * count + best)]) {
+                    best = j;
+                }
+            }
+            CHECK(cands[static_cast<size_t>(r * count + best)] == targets[r]);
+        }
     }
 }
 

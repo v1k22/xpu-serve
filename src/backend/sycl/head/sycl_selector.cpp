@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include "backend/sycl/core/sycl_launch.h"
+#include "backend/sycl/gemm/sycl_gemv_rows.h"
 #include "util/error.h"
 
 namespace xs::sycl_be {
@@ -165,6 +166,85 @@ void pair_dot(sycl::queue& q, const float* a, const float* b, float* out, int64_
             dot_rows(sg, lane, a_s + j * r, b_s, nullptr, out + (i * k + j) * k, k, r);
         });
     });
+}
+
+namespace {
+
+template <QuantCode QC, bool AWQ>
+void gather_dot_quant_t(sycl::queue& q, const float* x, const QuantWeight& w, const int32_t* ids, float* out,
+                        int64_t m, int64_t s, int64_t k) {
+    using Shape = QuantGemvShape<quant_nibbles(QC), 1, AWQ>;
+    constexpr int R = Shape::kRows;
+    const int64_t units = ceil_div(s, R);
+    const int64_t wgs = ceil_div(units, kQSgPerWg);
+    syclex::nd_launch(q, sycl::nd_range<2>({static_cast<size_t>(m), static_cast<size_t>(wgs * kQSgPerWg * kSubGroup)},
+                                           {1, static_cast<size_t>(kQSgPerWg * kSubGroup)}),
+                      [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const auto mm = static_cast<int64_t>(it.get_group(0));
+        const int64_t c0 = (static_cast<int64_t>(it.get_group(1)) * kQSgPerWg + sg.get_group_linear_id()) * R;
+        if (c0 >= s) return;
+        int64_t rows[R];
+        for (int r = 0; r < R; ++r) rows[r] = ids[mm * s + sycl::min<int64_t>(c0 + r, s - 1)];
+        const float* xs[1] = {x + mm * k};
+        float acc[R][1] = {};
+        quant_rows_dot<QC, AWQ, 1, R, Shape::kBytes>(w, rows, xs, lane, k, 0, k, acc);
+        for (int r = 0; r < R; ++r) {
+            const float sum = sycl::reduce_over_group(sg, acc[r][0], sycl::plus<float>());
+            if (lane == 0 && c0 + r < s) out[mm * s + c0 + r] = sum;
+        }
+    });
+}
+
+template <typename T>
+void gather_dot_float_t(sycl::queue& q, const float* x, const T* w, const int32_t* ids, float* out, int64_t m,
+                        int64_t s, int64_t k) {
+    const int64_t wgs = ceil_div(s, kQSgPerWg);
+    syclex::nd_launch(q, sycl::nd_range<2>({static_cast<size_t>(m), static_cast<size_t>(wgs * kQSgPerWg * kSubGroup)},
+                                           {1, static_cast<size_t>(kQSgPerWg * kSubGroup)}),
+                      [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const auto mm = static_cast<int64_t>(it.get_group(0));
+        const int64_t c = static_cast<int64_t>(it.get_group(1)) * kQSgPerWg + sg.get_group_linear_id();
+        if (c >= s) return;
+        const float* xr = x + mm * k;
+        const T* wr = w + static_cast<int64_t>(ids[mm * s + c]) * k;
+        float acc = 0.0f;
+        for (int64_t d = lane; d < k; d += kSubGroup) acc += xr[d] * static_cast<float>(wr[d]);
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) out[mm * s + c] = sum;
+    });
+}
+
+}  // namespace
+
+void gather_dot(sycl::queue& q, const float* x, const SelectorTable& w, const int32_t* ids, float* out, int64_t m,
+                int64_t s, int64_t k) {
+    XS_CHECK(m >= 1 && s >= 1 && k >= 1, "gather_dot: bad shape m=", m, " s=", s, " k=", k);
+    if (w.dtype == DType::F32) {
+        gather_dot_float_t<float>(q, x, static_cast<const float*>(w.data), ids, out, m, s, k);
+        return;
+    }
+    if (w.dtype == DType::F16) {
+        gather_dot_float_t<half>(q, x, static_cast<const half*>(w.data), ids, out, m, s, k);
+        return;
+    }
+    const QuantWeight& qw = w.quant;
+    XS_CHECK(qw.block == nullptr && k % 32 == 0 && qw.group >= 32 && k % qw.group == 0,
+             "gather_dot: unsupported quantized weight group=", qw.group, " k=", k);
+    const bool awq = qw.input_scales != nullptr;
+    if (!qw.q4) {
+        awq ? gather_dot_quant_t<QuantCode::Q8, true>(q, x, qw, ids, out, m, s, k)
+            : gather_dot_quant_t<QuantCode::Q8, false>(q, x, qw, ids, out, m, s, k);
+    } else if (qw.biases != nullptr) {
+        awq ? gather_dot_quant_t<QuantCode::Q4, true>(q, x, qw, ids, out, m, s, k)
+            : gather_dot_quant_t<QuantCode::Q4, false>(q, x, qw, ids, out, m, s, k);
+    } else {
+        awq ? gather_dot_quant_t<QuantCode::Q4Sym, true>(q, x, qw, ids, out, m, s, k)
+            : gather_dot_quant_t<QuantCode::Q4Sym, false>(q, x, qw, ids, out, m, s, k);
+    }
 }
 
 }  // namespace xs::sycl_be

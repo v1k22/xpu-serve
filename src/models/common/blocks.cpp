@@ -39,9 +39,10 @@ Shortlist shortlist_head_rows(Graph& g, Value x, Value head, const quant::SignSk
     Graph::Scope scope(g, "shortlist");
     const Value scores = g.sign_matmul(x, g.constant(sketch.signs), g.constant(sketch.scales));  // [T, V]
     const Value candidates = g.topk(scores, count).second;                                       // [T, count]
-    const int64_t hidden = g.type(x).shape.back();
-    const Value rows = g.gather(head, candidates);                                              // [T, count, hidden]
-    const Value logits = g.reduce_sum(g.mul(g.reshape(x, {graph::kT, 1, hidden}), rows), 2);   // [T, count]
+    const Dims& xs = g.type(x).shape;
+    const int64_t hidden = xs.back();
+    const Value rows = g.gather(head, candidates);                                               // [T, count, hidden]
+    const Value logits = g.reduce_sum(g.mul(g.reshape(x, {xs[0], 1, hidden}), rows), 2);         // [T, count]
     return {logits, candidates};
 }
 

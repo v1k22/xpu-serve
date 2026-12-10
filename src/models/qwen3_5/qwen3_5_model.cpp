@@ -99,7 +99,19 @@ public:
         if (block_) {
             build_target(prefill_, Head::LastLogitsAllHidden);
             build_target(verify_, Head::AllLogitsAllHidden);
-            block_->build_block(draft_, dec_.embedding(draft_), dec_.lm_head(draft_));
+            const quant::SignSketch* sketch = nullptr;
+            const int64_t shortlist = options.draft_shortlist;
+            if (shortlist > 0 && shortlist < cfg_.vocab_size && cfg_.hidden_size % 32 == 0) {
+                if (!sketch_) {
+                    Timer timer;
+                    sketch_ = quant::sign_sketch(weights_->get(dec_.lm_head_name()));
+                    log::info("qwen3_5: block drafts pick among ", shortlist, " of ", cfg_.vocab_size,
+                              " tokens (a one-bit sketch of the head, ", sketch_->signs.nbytes() >> 20,
+                              " MiB, built in ", static_cast<int>(timer.elapsed_ms()), " ms)");
+                }
+                sketch = &*sketch_;
+            }
+            block_->build_block(draft_, dec_.embedding(draft_), dec_.lm_head(draft_), sketch, shortlist);
             return;
         }
         const bool head = weights_->contains("mtp.fc.weight") || weights_->contains("mtp.fc_hidden.weight");

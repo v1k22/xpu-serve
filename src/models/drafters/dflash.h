@@ -26,6 +26,7 @@
 #include "graph/graph.h"
 #include "io/safetensors.h"
 #include "models/model.h"
+#include "quant/quant.h"
 
 namespace xs::dflash {
 
@@ -88,8 +89,11 @@ public:
     // In a target's prefill or verify program: appends the step's tokens to the drafter's context. layers[i] is the
     // target's hidden state after its layer target_layer_ids[i] ([kT, hidden]); `positions` are the tokens'.
     void append_context(graph::Graph& g, std::span<const graph::Value> layers, graph::Value positions) const;
-    // The draft program. `embed` and `lm_head` are the target's ([vocab, hidden] weights of `g`).
-    void build_block(graph::Graph& g, graph::Value embed, graph::Value lm_head) const;
+    // The draft program. `embed` and `lm_head` are the target's ([vocab, hidden] weights of `g`). With `sketch` and
+    // `shortlist` > 0, each draft row scores the vocabulary with the one-bit sketch and rescores only `shortlist`
+    // candidates against `lm_head` before top-k / selection.
+    void build_block(graph::Graph& g, graph::Value embed, graph::Value lm_head,
+                     const quant::SignSketch* sketch = nullptr, int64_t shortlist = 0) const;
 
     int64_t block_drafts() const override { return rows_ - 1; }
     void prepare_block(int32_t token, int64_t position, TensorMap& inputs) const override;
@@ -110,8 +114,9 @@ private:
     // DSpine's write after `layer`: every row but the pending token's takes what the row before predicts.
     graph::Value bridge_write(graph::Graph& g, int64_t layer, graph::Value h, graph::Value anchor_code,
                               graph::Value rest, LastWrite* last) const;
-    void selector_outputs(graph::Graph& g, graph::Value rows, graph::Value logits, graph::Value anchor) const;
-    void refine_outputs(graph::Graph& g, graph::Value logits, graph::Value lm_head, graph::Value anchor,
+    void selector_outputs(graph::Graph& g, graph::Value rows, graph::Value unary, graph::Value cand,
+                          graph::Value anchor) const;
+    void refine_outputs(graph::Graph& g, graph::Value cand, graph::Value lm_head, graph::Value anchor,
                         const LastWrite& last) const;
 
     Config cfg_;

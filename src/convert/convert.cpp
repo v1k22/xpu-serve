@@ -367,7 +367,8 @@ ConvertReport convert_model(const ConvertOptions& o) {
                  "configuration in folders of its own, which a pack does not carry yet");
         }
     } else if (drafter) {
-        model = load_model(o.target, LoadOptions{.vision = false, .speculation = true, .drafter = o.source});
+        model = load_model(o.target, LoadOptions{.vision = false, .speculation = true, .drafter = o.source,
+                                                 .draft_shortlist = 0});
         const Speculation* spec = model->speculation();
         XS_CHECK(spec != nullptr && !spec->drafter_weights().empty(), "convert: '", o.target.string(),
                  "' does not draft with '", o.source.string(), "'");

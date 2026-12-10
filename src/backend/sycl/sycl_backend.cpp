@@ -2448,6 +2448,7 @@ private:
         }
         plan_dflash_selector(readers);
         plan_pair_dot(readers);
+        plan_gather_dot(readers, weights);
         plan_add_norm();
         plan_packed(readers);
         for (GdnPlan& g : gdns_) {  // a and b in a packed launch stay there (plan_gdn_core)
@@ -3227,6 +3228,71 @@ private:
             }
             pair_dot_[i] = 1;
             reads_[i] = {a, b};
+        }
+    }
+
+    // Shortlist rescore ReduceSum(Mul(Reshape(x, [T, 1, K]), Gather(W, ids)), axis=2) as one sycl_be::gather_dot
+    // launch (blocks::shortlist_head_rows: avoids materializing [T, S, K] f32).
+    void plan_gather_dot(const std::vector<int>& readers, const WeightStore& weights) {
+        const auto& nodes = graph_.nodes();
+        gather_dot_.assign(nodes.size(), 0);
+        const auto sole = [&](Value v) {
+            const auto u = static_cast<size_t>(v.node);
+            return v.index == 0 && readers[u] == 1 && fused_[u] == Fused::No;
+        };
+        const auto ok_weight = [&](Value v, int64_t k) {
+            const auto u = static_cast<size_t>(v.node);
+            if (v.index != 0 || nodes[u].kind != OpKind::Weight) return false;
+            const DType d = dt(v);
+            if (d == DType::F32 || d == DType::F16) return true;
+            if (!device_quantized(d) || k % 32 != 0) return false;
+            const TensorView& tv = weights.get(std::get<graph::WeightAttrs>(nodes[u].attrs).name);
+            if (is_quantized(tv.dtype)) return tv.quant.group >= 32 && k % tv.quant.group == 0;
+            return tv.dtype == DType::Block && !quant_.block_float && sycl_be::block_as_pack(tv.block);
+        };
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& red = nodes[i];
+            if (red.kind != OpKind::ReduceSum || fused_[i] != Fused::No || pair_dot_[i] != 0 ||
+                std::get<graph::AxisAttrs>(red.attrs).axis != 2) {
+                continue;
+            }
+            const Dims& out = red.outputs[0].shape;
+            if (out.size() != 2 || out[1] <= 0) continue;
+            const int64_t t = out[0], s = out[1];
+            const Value mul_v = red.inputs[0];
+            if (!sole(mul_v)) continue;
+            const Node& mul = nodes[static_cast<size_t>(mul_v.node)];
+            if (mul.kind != OpKind::Mul || mul.outputs[0].shape.size() != 3) continue;
+            const int64_t k = mul.outputs[0].shape[2];
+            if (k <= 0 || mul.outputs[0].shape != (Dims{t, s, k})) continue;
+            Value x_rv, gth_v;
+            if (sole(mul.inputs[0]) && nodes[static_cast<size_t>(mul.inputs[0].node)].kind == OpKind::Reshape &&
+                sole(mul.inputs[1]) && nodes[static_cast<size_t>(mul.inputs[1].node)].kind == OpKind::Gather) {
+                x_rv = mul.inputs[0];
+                gth_v = mul.inputs[1];
+            } else if (sole(mul.inputs[1]) && nodes[static_cast<size_t>(mul.inputs[1].node)].kind == OpKind::Reshape &&
+                       sole(mul.inputs[0]) && nodes[static_cast<size_t>(mul.inputs[0].node)].kind == OpKind::Gather) {
+                x_rv = mul.inputs[1];
+                gth_v = mul.inputs[0];
+            } else {
+                continue;
+            }
+            const Node& x_r = nodes[static_cast<size_t>(x_rv.node)];
+            const Node& gth = nodes[static_cast<size_t>(gth_v.node)];
+            const Value x = x_r.inputs[0];
+            const Value w = gth.inputs[0];
+            const Value ids = gth.inputs[1];
+            if (graph_.type(x_rv).shape != (Dims{t, 1, k}) || graph_.type(x).shape != (Dims{t, k}) ||
+                dt(x) != DType::F32 || dt(ids) != DType::I32 || graph_.type(ids).shape != (Dims{t, s}) ||
+                graph_.type(w).shape.size() != 2 || graph_.type(w).shape[1] != k || !ok_weight(w, k)) {
+                continue;
+            }
+            for (int32_t id : {mul_v.node, x_rv.node, gth_v.node}) {
+                fused_[static_cast<size_t>(id)] = Fused::Skip;
+                reads_[static_cast<size_t>(id)].clear();
+            }
+            gather_dot_[i] = 1;
+            reads_[i] = {x, w, ids};
         }
     }
 
@@ -5800,6 +5866,22 @@ private:
                     sycl_be::pair_dot(q_, read_f32(0), read_f32(1), out, a[0], a[1], a[2]);
                     return;
                 }
+                if (gather_dot_[i] != 0) {  // shortlist rescore in one launch (plan_gather_dot)
+                    const Value x = reads_[i][0], w = reads_[i][1], ids = reads_[i][2];
+                    const Dims& xs = p.shapes[static_cast<size_t>(x.node)][static_cast<size_t>(x.index)];
+                    const Dims& is = p.shapes[static_cast<size_t>(ids.node)][static_cast<size_t>(ids.index)];
+                    sycl_be::SelectorTable tbl;
+                    if (device_quantized(dt(w))) {
+                        tbl.quant = leaf_quant_[static_cast<size_t>(w.node)];
+                        tbl.dtype = tbl.quant.q4 ? DType::Q4 : DType::Q8;
+                    } else {
+                        tbl.dtype = dt(w);
+                        tbl.data = ptr(p, w);
+                    }
+                    sycl_be::gather_dot(q_, read_f32(0), tbl, reinterpret_cast<const int32_t*>(ptr(p, ids)), out,
+                                        xs[0], is[1], xs[1]);
+                    return;
+                }
                 const int axis = std::get<graph::AxisAttrs>(n.attrs).axis;
                 const Dims& in = in_shape(0);
                 int64_t outer = 1;
@@ -5856,7 +5938,8 @@ private:
                 const int64_t rows = in_shape(1)[0];
                 const int64_t k = in_shape(1)[1] * 32;
                 sycl_be::sign_matmul(q_, in_f32(0), reinterpret_cast<const uint32_t*>(in_ptr(1)), in_f32(2), out,
-                                     numel(in_shape(0)) / k, rows, k, get(sycl_be::sign_matmul_scratch(k)));
+                                     numel(in_shape(0)) / k, rows, k, get(sycl_be::sign_matmul_scratch(k)),
+                                     attention_.xmx && precision_ != DType::F32);
                 return;
             }
             case OpKind::CausalConv: {
@@ -6478,6 +6561,9 @@ private:
         } else if (pair_dot_[i] != 0) {  // pairwise dot product in one launch (plan_pair_dot)
             const Dims& o = p.shapes[i][0];
             key = str_cat("PairDot [", o[0], ",", o[1], ",", o[2], "]");
+        } else if (gather_dot_[i] != 0) {  // shortlist rescore in one launch (plan_gather_dot)
+            const Dims& o = p.shapes[i][0];
+            key = str_cat("GatherDot [", o[0], ",", o[1], "] ", dtype_name(dt(reads_[i][1])));
         } else if (add_norm_[i] >= 0) {  // an Add and the RmsNorm of its sum (plan_add_norm)
             const Dims& o = p.shapes[i][0];
             key = str_cat("Add+RmsNorm [", o[0], ",", o[1], "]");
@@ -6695,6 +6781,7 @@ private:
     std::vector<SelectorPlan> selectors_;
     std::vector<int32_t> selector_of_;  // an Add run as dflash_selector (plan_dflash_selector): its SelectorPlan, or -1
     std::vector<uint8_t> pair_dot_;     // a ReduceSum run as pair_dot (plan_pair_dot)
+    std::vector<uint8_t> gather_dot_;   // a ReduceSum run as gather_dot (plan_gather_dot)
     std::vector<std::pair<int64_t, int64_t>> norm_swap_;  // and the head swap its x is read through, or {0, 0}
     std::vector<uint8_t> fixed_fused_;  // by fixed_slot_ index: the slot of a fused launch (SharedFixed::logs)
     std::vector<DeviceBuffer> leaves_;  // constants (weights are the session's: SyclShared)

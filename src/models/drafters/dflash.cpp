@@ -365,12 +365,11 @@ Value Drafter::bridge_write(Graph& g, int64_t layer, Value h, Value anchor_code,
 
 // DFlash 2's candidate selector: score[i][j][k] = logit of candidate k of draft i + sum_r P[sender j][r] H[i][r]
 // S[candidate k][r], the sender the pending token for the first draft and candidate j of the draft before after it.
-void Drafter::selector_outputs(Graph& g, Value rows, Value logits, Value anchor) const {
+void Drafter::selector_outputs(Graph& g, Value rows, Value unary, Value cand, Value anchor) const {
     const int64_t n = block_drafts();
     const int64_t k = cfg_.top_k;
     const int64_t r = cfg_.selector_rank;
     const std::string s = "candidate_selector.";
-    const auto [unary, cand] = g.topk(logits, k);
     const Value senders = n > 1 ? g.concat({anchor, g.slice(cand, 0, 0, n - 1)}, 0) : anchor;
     const Value hidden = g.reshape(g.matmul(rows, weight(g, s + "hidden_projection.weight")), {n, 1, r});
     const Value successor = g.mul(g.gather(weight(g, s + "successor_codebook"), cand), hidden);  // [n, k, r]
@@ -384,13 +383,12 @@ void Drafter::selector_outputs(Graph& g, Value rows, Value logits, Value anchor)
 // candidate sender. With w the final norm's weight and W the last write weight, candidate k of draft i scores
 // (raw_i * w) . head_k + rms_i * message(sender j) . ((head_k * w) W), where message(j) is the gated code of the
 // sender: the pending token's for the first draft, candidate j of the draft before after it.
-void Drafter::refine_outputs(Graph& g, Value logits, Value lm_head, Value anchor, const LastWrite& last) const {
+void Drafter::refine_outputs(Graph& g, Value cand, Value lm_head, Value anchor, const LastWrite& last) const {
     const int64_t n = block_drafts();
     const int64_t k = cfg_.top_k;
     const int64_t r = cfg_.bridge_rank;
     const int64_t h = cfg_.hidden_size;
     const std::string b = "selected_prefix_bridge.";
-    const Value cand = g.topk(logits, k).second;
     const Value head_rows = g.gather(lm_head, cand);  // [n, k, hidden]
     const Value norm_w = g.constant(host_f32("norm.weight"));
     const Value raw = g.mul(g.slice(last.raw, 0, -n), norm_w);
@@ -408,7 +406,8 @@ void Drafter::refine_outputs(Graph& g, Value logits, Value lm_head, Value anchor
     g.output("scores", g.add(g.mul(pair, g.reshape(g.slice(last.rms, 0, -n), {n, 1, 1})), g.reshape(base, {n, 1, k})));
 }
 
-void Drafter::build_block(Graph& g, Value embed, Value lm_head) const {
+void Drafter::build_block(Graph& g, Value embed, Value lm_head, const quant::SignSketch* sketch,
+                          int64_t shortlist) const {
     const int64_t n = block_drafts();
     const Value ids = g.input("token_ids", DType::I32, {kT});
     const Value pos = g.input("positions", DType::I32, {kT});
@@ -460,11 +459,49 @@ void Drafter::build_block(Graph& g, Value embed, Value lm_head) const {
     }
     Graph::Scope scope(g, "drafter.head");
     const Value rows = g.slice(norm(g, h, "norm.weight"), 0, -n);  // the drafts' rows: all but the pending token's
-    const Value logits = g.matmul(rows, lm_head);
-    switch (cfg_.variant) {
-        case Variant::DFlash: g.output("drafts", blocks::argmax_rows(g, logits)); break;
-        case Variant::DFlash2: selector_outputs(g, rows, logits, anchor); break;
-        case Variant::DSpine: refine_outputs(g, logits, lm_head, anchor, last); break;
+    const bool use_shortlist = sketch != nullptr && shortlist > 0 && shortlist < cfg_.vocab_size &&
+                               cfg_.hidden_size % 32 == 0 &&
+                               (cfg_.variant == Variant::DFlash || shortlist >= cfg_.top_k);
+    if (use_shortlist) {
+        const blocks::Shortlist s = blocks::shortlist_head_rows(g, rows, lm_head, *sketch, shortlist);
+        const auto map_ids = [&](Value local_idx, int64_t width) {
+            std::vector<Value> mapped;
+            mapped.reserve(static_cast<size_t>(n));
+            for (int64_t i = 0; i < n; ++i) {
+                const Value table = g.reshape(g.slice(s.candidates, 0, i, i + 1), {shortlist, 1});
+                const Value idx = g.slice(local_idx, 0, i, i + 1);
+                mapped.push_back(g.reshape(g.gather(table, idx), {1, width}));
+            }
+            return n == 1 ? mapped[0] : g.concat(mapped, 0);
+        };
+        switch (cfg_.variant) {
+            case Variant::DFlash: {
+                const Value local = g.topk(s.logits, 1).second;
+                g.output("drafts", g.reshape(map_ids(local, 1), {n}));
+                break;
+            }
+            case Variant::DFlash2: {
+                const auto [unary, local] = g.topk(s.logits, cfg_.top_k);
+                selector_outputs(g, rows, unary, map_ids(local, cfg_.top_k), anchor);
+                break;
+            }
+            case Variant::DSpine: {
+                const Value local = g.topk(s.logits, cfg_.top_k).second;
+                refine_outputs(g, map_ids(local, cfg_.top_k), lm_head, anchor, last);
+                break;
+            }
+        }
+    } else {
+        const Value logits = g.matmul(rows, lm_head);
+        switch (cfg_.variant) {
+            case Variant::DFlash: g.output("drafts", blocks::argmax_rows(g, logits)); break;
+            case Variant::DFlash2: {
+                const auto [unary, cand] = g.topk(logits, cfg_.top_k);
+                selector_outputs(g, rows, unary, cand, anchor);
+                break;
+            }
+            case Variant::DSpine: refine_outputs(g, g.topk(logits, cfg_.top_k).second, lm_head, anchor, last); break;
+        }
     }
     g.validate();
 }

@@ -168,9 +168,10 @@ void add_engine_options(Args& a) {
                "or else Q8_0, from its repository under the DiT repository's owner; else the pipeline's own)")
         .value("hf-drafter", "instead of --drafter: the drafter's Hugging Face repository (org/name, or org/name:QUANT)")
         .value("draft-shortlist",
-               "speculative decoding: an MTP head picks among this many tokens, chosen by a one-bit "
-               "sketch of the output layer and re-scored exactly (0: it reads the whole layer)",
-               "64")
+               "speculative decoding: an MTP or block drafter picks among this many tokens, chosen by a one-bit "
+               "sketch of the output layer and re-scored exactly (0: it reads the whole layer; default: 64 for MTP, "
+               "256 for block drafters)",
+               "")
         .value("candidates",
                "sampling: a row's largest logits the device hands the sampler in place of the row, beside the row's "
                "sums and a draw from all of it (0: every sampled row comes back whole)",
@@ -263,7 +264,9 @@ ServiceOptions service_options(const Args& a) {
     }
     if (!o.drafter.empty() && (spec == "off" || spec == "ngram")) fail("--drafter drafts for --spec mtp, dflash or dspine");
     if (o.drafter.empty() && (spec == "dflash" || spec == "dspine")) fail("--spec ", spec, " needs --drafter <its checkpoint>");
-    o.draft_shortlist = a.get_int("draft-shortlist");
+    o.draft_shortlist = a.get("draft-shortlist").empty()
+                            ? ((spec == "dflash" || spec == "dspine") ? 256 : 64)
+                            : a.get_int("draft-shortlist");
     if (o.draft_shortlist < 0) fail("--draft-shortlist must be 0 or more, got ", o.draft_shortlist);
     o.candidates = a.get_int("candidates");
     if (o.candidates < 0) fail("--candidates must be 0 or more, got ", o.candidates);
