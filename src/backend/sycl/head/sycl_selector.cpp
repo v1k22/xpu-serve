@@ -1,7 +1,8 @@
 // Fused block-drafter candidate selector and pairwise dot product (models/drafters/dflash.cpp):
 //   dflash_selector  computes scores[i][j][c] = unary[i][c] + sum_d pred[sender(i, j)][d] * hidden[i][d] *
 //                    succ[cand[i][c]][d] in one launch from the codebooks directly (f32, f16, q8 or q4), replacing the
-//                    concat, two gathers, broadcast products (the materialized [n, k, k, r] tensor), reduce_sum and add.
+//                    concat, two gathers, broadcast products (the materialized [n, k, k, r] tensor), reduce_sum and
+//                    add.
 //   pair_dot         computes out[i][j][c] = sum_d a[i][j][d] * b[i][c][d] in one launch without materializing
 //                    [n, k, k, r] (used by DSpine's last-write refinement).
 

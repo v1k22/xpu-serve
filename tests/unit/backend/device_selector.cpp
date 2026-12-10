@@ -104,7 +104,8 @@ TEST_SUITE("device selector" * doctest::skip(!dev::enabled())) {
             for (int64_t i = 0; i < cand.numel(); ++i)
                 cand.data<int32_t>()[i] = static_cast<int32_t>((i * 37 + c.seed) % kVocab);
             HostTensor anchor(DType::I32, {1, c.k});
-            for (int64_t i = 0; i < c.k; ++i) anchor.data<int32_t>()[i] = static_cast<int32_t>((c.seed * 7 + i) % kVocab);
+            for (int64_t i = 0; i < c.k; ++i)
+                anchor.data<int32_t>()[i] = static_cast<int32_t>((c.seed * 7 + i) % kVocab);
             in["cand"] = std::move(cand);
             in["anchor"] = std::move(anchor);
 

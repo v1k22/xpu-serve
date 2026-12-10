@@ -3101,8 +3101,10 @@ private:
                     continue;
                 }
                 Value succ_gv, hid_rv;
-                if (sole(succ_m.inputs[0]) && nodes[static_cast<size_t>(succ_m.inputs[0].node)].kind == OpKind::Gather &&
-                    sole(succ_m.inputs[1]) && nodes[static_cast<size_t>(succ_m.inputs[1].node)].kind == OpKind::Reshape) {
+                if (sole(succ_m.inputs[0]) &&
+                    nodes[static_cast<size_t>(succ_m.inputs[0].node)].kind == OpKind::Gather &&
+                    sole(succ_m.inputs[1]) &&
+                    nodes[static_cast<size_t>(succ_m.inputs[1].node)].kind == OpKind::Reshape) {
                     succ_gv = succ_m.inputs[0];
                     hid_rv = succ_m.inputs[1];
                 } else if (sole(succ_m.inputs[1]) &&
@@ -5862,7 +5864,8 @@ private:
             }
             case OpKind::ReduceSum: {
                 if (pair_dot_[i] != 0) {  // pairwise dot product in one launch (plan_pair_dot)
-                    const Dims& a = p.shapes[static_cast<size_t>(reads_[i][0].node)][static_cast<size_t>(reads_[i][0].index)];
+                    const Value a_v = reads_[i][0];
+                    const Dims& a = p.shapes[static_cast<size_t>(a_v.node)][static_cast<size_t>(a_v.index)];
                     sycl_be::pair_dot(q_, read_f32(0), read_f32(1), out, a[0], a[1], a[2]);
                     return;
                 }
