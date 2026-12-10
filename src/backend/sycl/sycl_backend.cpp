@@ -57,10 +57,26 @@ size_t align_up(size_t n) {
     return (n + kAlign - 1) & ~(kAlign - 1);
 }
 
+// XS_SYCL_TIMELINE=<file>: every run but a program's first appends the device start and end of each op's last kernel
+// to <file> (tools/sycl_timeline.py reads it); the queues then record timestamps. Empty: off.
+std::string timeline_path() {
+    const char* v = std::getenv("XS_SYCL_TIMELINE");
+    return v != nullptr ? std::string(v) : std::string();
+}
+
 std::vector<sycl::device> gpu_devices() {
+    // A timeline takes an event of every op from queues that record timestamps. Over oneAPI 2026.2's Level Zero V2
+    // adapter that lost the device within a few timed steps (Qwen3.8-27B on two Arc Pro B60s, every run; the process
+    // then spun in the driver's free at exit); over the legacy adapter the same runs complete. The runtime picks its
+    // adapter when it first lists the platforms, here, unless the environment names one already.
+    if (!timeline_path().empty() && std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2") == nullptr) {
+        ::setenv("SYCL_UR_USE_LEVEL_ZERO_V2", "0", 0);
+        log::info("sycl: XS_SYCL_TIMELINE runs over the legacy Level Zero adapter (SYCL_UR_USE_LEVEL_ZERO_V2=0)");
+    }
     std::vector<sycl::device> out;
     for (const sycl::platform& p : sycl::platform::get_platforms()) {
         if (p.get_backend() != sycl::backend::ext_oneapi_level_zero) continue;
+        log::debug("sycl: platform ", p.get_info<sycl::info::platform::name>());
         for (const sycl::device& d : p.get_devices(sycl::info::device_type::gpu))
             out.push_back(d);
     }
@@ -70,13 +86,6 @@ std::vector<sycl::device> gpu_devices() {
 bool env_flag(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && *v != '\0' && std::string(v) != "0";
-}
-
-// XS_SYCL_TIMELINE=<file>: every run but a program's first appends the device start and end of each op's last kernel
-// to <file> (tools/sycl_timeline.py reads it); the queues then record timestamps. Empty: off.
-std::string timeline_path() {
-    const char* v = std::getenv("XS_SYCL_TIMELINE");
-    return v != nullptr ? std::string(v) : std::string();
 }
 
 // Live USM device allocations of this process (all sessions), for out-of-memory reports.
@@ -524,12 +533,12 @@ size_t staged_bytes(size_t bytes, size_t most) {
     return bytes > 0 && bytes <= most ? align_up(bytes) : 0;
 }
 
-// Pinned host memory (USM host) that a session's runs stage their inputs and outputs through: a copy between a
-// discrete card and pageable memory costs a fixed fraction of a millisecond however few its bytes, one with pinned
-// memory a few microseconds. Sized at load for the largest step (SyclSession::reserve), or grown before a run that
-// needs more, as the arena is. A run's copies read and write it until the run waits for them, which every run does
-// before it returns (for its outputs, or for the queue when it fails), so a run never writes it while a copy of the
-// run before still reads it.
+// Pinned host memory (USM host) that a session's runs stage their inputs and outputs through (and a program's runs
+// over segments their tables, segment_tables): a copy between a discrete card and pageable memory costs a fixed
+// fraction of a millisecond however few its bytes, one with pinned memory a few microseconds. Sized at load for the
+// largest step (SyclSession::reserve), or grown before a run that needs more, as the arena is. A run's copies read and
+// write it until the run waits for them, which every run does before it returns (for its outputs, or for the queue
+// when it fails), so a run never writes it while a copy of the run before still reads it.
 class HostStaging {
 public:
     explicit HostStaging(sycl::queue queue)
@@ -1246,9 +1255,14 @@ public:
         seg_states_dev_ = reinterpret_cast<const sycl_be::StateSegment*>(at);
         seg_kv_dev_ = reinterpret_cast<const sycl_be::KvSegment*>(at + state_bytes);
         seg_attn_dev_ = reinterpret_cast<const sycl_be::AttentionSegment*>(at + state_bytes + kv_bytes);
-        if (state_bytes > 0) q_.memcpy(at, seg_states_host_.data(), state_bytes);
-        if (kv_bytes > 0) q_.memcpy(at + state_bytes, seg_kv_host_.data(), kv_bytes);
-        if (attn_bytes > 0) q_.memcpy(at + state_bytes + kv_bytes, seg_attn_host_.data(), attn_bytes);
+        // One copy from pinned memory (from pageable memory a copy costs a fixed fraction of a millisecond on a
+        // discrete card); the run waits for it before it returns, so the next one may write the staging again.
+        seg_staging_.ensure(total);
+        char* staged = seg_staging_.get();
+        if (state_bytes > 0) std::memcpy(staged, seg_states_host_.data(), state_bytes);
+        if (kv_bytes > 0) std::memcpy(staged + state_bytes, seg_kv_host_.data(), kv_bytes);
+        if (attn_bytes > 0) std::memcpy(staged + state_bytes + kv_bytes, seg_attn_host_.data(), attn_bytes);
+        q_.memcpy(at, staged, total);
     }
 
     // The shapes node i's launch reads over a segment's rows `r` (launch with rows_): each value with the token axis
@@ -6478,6 +6492,7 @@ private:
     int64_t seg_count_ = 0, seg_max_tokens_ = 0;
     bool seg_keeps_ = false;  // a segment of the step keeps its conv and recurrent inputs (StateSegment::keep)
     DeviceBuffer seg_tables_;
+    HostStaging seg_staging_{q_};  // the tables on their way to seg_tables_
     const sycl_be::StateSegment* seg_states_dev_ = nullptr;
     const sycl_be::KvSegment* seg_kv_dev_ = nullptr;
     const sycl_be::AttentionSegment* seg_attn_dev_ = nullptr;

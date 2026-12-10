@@ -801,16 +801,25 @@ GenerateResult Engine::generate(const GenerateRequest& request, const TokenCallb
 }
 
 void Engine::fail_generation(Generation& g, const std::exception& e) {
-    // The KV state may be partially written; the sequence's next request starts from scratch.
-    if (g.holds_sequence) {
-        select(g.sequence);
-        reset_sequence();
-    }
     g.result.finish = FinishReason::Error;
     g.result.error = e.what();
     g.done = true;
-    release(g);  // advance() returns at once for a request that is done: one that failed in start() too
     log::error("generation failed: ", e.what());
+    // The KV state may be partially written; the sequence's next request starts from scratch. A session that cannot
+    // even reset (a device lost) does not take the request's error's place: the engine forgets the sequence's cache.
+    if (g.holds_sequence) {
+        try {
+            select(g.sequence);
+            reset_sequence();
+        } catch (const std::exception& reset) {
+            log::error("resetting the failed generation's sequence failed too: ", reset.what());
+            Sequence& q = sequences_[g.sequence];
+            q.cached.clear();
+            q.snapshot.reset();
+            if (q.drafter) q.drafter->reset();
+        }
+    }
+    release(g);  // advance() returns at once for a request that is done: one that failed in start() too
 }
 
 void Engine::prefill_chunk(Generation& g) {
