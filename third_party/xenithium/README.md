@@ -43,3 +43,6 @@ Ideas taken without their code:
   `src/kernels/head/logprob.cpp` `logprob_stats`): a row's k best lie in its k best 16-column tiles, and a small
   record leaves the card in place of the row: `sycl_candidates.cpp` (the Candidates op: the k largest, the sums of
   exp in f64 and a draw from the whole row, for the host's Sampler), also TopK of wide rows.
+- Their two-stage lm_head (`head.cpp` `head_select_tiles`, `src/kernels/gemm/dense.cpp` `dense_gemm_tiles`,
+  `--lm-head int4-rescore`): q4 logits of the whole vocabulary, the best columns rescored with the 8-bit head:
+  `sycl_two_stage_head.cpp`, with a bound per group of the copy's error that certifies the pick (or the q8 head runs).

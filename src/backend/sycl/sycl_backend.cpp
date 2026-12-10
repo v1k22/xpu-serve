@@ -511,6 +511,10 @@ private:
 // ones are copied from and to the host tensors themselves: on a discrete card the driver moves a large one between
 // the device and pageable memory as fast as through pinned memory and one more copy on the host; on an integrated GPU
 // pinned memory wins at every size (docs/decisions/0047, round 2).
+// A q8 head's two-stage copy (sycl_two_stage_head.cpp) is made by default only where it leaves this much of the
+// device free beside the session's reservation (what media encoders' runs and other sessions take later).
+constexpr int64_t kHeadReserveBytes = int64_t{1} << 30;
+
 constexpr size_t kStagedInputBytes = size_t{64} << 10;
 constexpr size_t kStagedOutputBytes = size_t{4} << 20;
 constexpr size_t kStagedIgpuBytes = size_t{64} << 20;  // either way, on an integrated GPU
@@ -581,6 +585,7 @@ public:
         } catch (...) {
         }
         if (host_ != nullptr) sycl::free(host_, q);
+        if (head_ok_host != nullptr) sycl::free(head_ok_host, q);
     }
 
     void* get(size_t bytes) override { return workspace->scratch(bytes); }
@@ -598,6 +603,25 @@ public:
 
     void ensure_arena(size_t bytes) { workspace->ensure_arena(bytes); }
     char* arena() const { return workspace->arena(); }
+
+    // Two-stage heads (sycl_two_stage_head.cpp): the q4 copies of q8 heads, by the head's codes, made once a
+    // session's reservation leaves room for them (SyclSession::make_heads), shared by its programs; and a run's
+    // certified rows, copied to pinned host memory with its outputs.
+    struct HeadCopy {
+        DeviceBuffer mem;
+        sycl_be::TwoStageHead head;
+    };
+    std::map<const uint8_t*, HeadCopy> heads;
+    DeviceBuffer head_ok;
+    int32_t* head_ok_host = nullptr;
+    int32_t* head_flags() {
+        if (head_ok_host == nullptr) {
+            head_ok = DeviceBuffer(q, sizeof(int32_t) * sycl_be::kTwoStageMaxRows);
+            head_ok_host = sycl::malloc_host<int32_t>(sycl_be::kTwoStageMaxRows, q);
+            XS_CHECK(head_ok_host != nullptr, "sycl: out of pinned host memory for a head's flags");
+        }
+        return reinterpret_cast<int32_t*>(head_ok.get());
+    }
 
     void release_scratch() {
         q.wait();
@@ -753,6 +777,7 @@ public:
         finish_packed();
         upload_leaves(weights);
         finish_mm_parts();
+        plan_heads();
         size_t fresh = 0, quantized = 0, windowed = 0;  // slots this program is the first to write
         int64_t token_bytes = 0;  // what the cache grows by a token: a slot that keeps its window alone does not
         for (size_t i = 0; i < graph_.nodes().size(); ++i) {
@@ -784,12 +809,18 @@ public:
 
     ~SyclProgram() override {
         if (profiling_) report_profile();
+        if (head_rows_ > 0) {
+            log::info("sycl: two-stage head: ", head_rows_ - head_misses_, " of ", head_rows_,
+                      " rows certified, the others ran the q8 head");
+        }
     }
 
     void run(const TensorMap& inputs, TensorMap& outputs, std::span<const std::string> only) {
         const Step step = check_inputs(inputs);
         XS_CHECK(step.kv_len <= max_context_, "sycl: ", step.kv_len, " tokens exceed max_context ", max_context_);
         const std::vector<char>* live = only.empty() ? nullptr : &live_for(only);
+        live_now_ = live;
+        heads_ran_.clear();
         std::vector<HostTensor> keep_alive;  // host sources of pending copies
         rewinding_ = step.tokens <= shared_.rewind_tokens;
         try {
@@ -841,6 +872,7 @@ public:
             }
             if (log::level() <= log::Level::Debug) log_submitted(step, submit_start, 1);
             download_outputs(plan, step, only, outputs_at, outputs);
+            if (settle_heads(plan, step)) download_outputs(plan, step, only, outputs_at, outputs);
             last_ = LastRun{&plan, step, live, outputs_at, shared_.workspace->uses()};
         } catch (...) {
             last_ = LastRun{};
@@ -898,6 +930,8 @@ public:
         step.kv_len = longest;  // what the plan bills: no step of a segment reads more
         step.segmented = true;
         const std::vector<char>* live = only.empty() ? nullptr : &live_for(only);
+        live_now_ = live;
+        heads_ran_.clear();
         std::vector<HostTensor> keep_alive;
         try {
             for (size_t j = 0; j < segments.size(); ++j) {
@@ -946,6 +980,7 @@ public:
             }
             if (log::level() <= log::Level::Debug) log_submitted(step, submit_start, segments.size());
             download_outputs(plan, step, only, outputs_at, outputs);
+            if (settle_heads(plan, step)) download_outputs(plan, step, only, outputs_at, outputs);
             last_ = LastRun{&plan, step, live, outputs_at, shared_.workspace->uses()};
         } catch (...) {
             last_ = LastRun{};
@@ -1281,6 +1316,17 @@ public:
                     need(static_cast<size_t>(part.out));
             }
         }
+        for (const HeadPlan& h : heads_) {  // a head's MatMul its TopK alone reads (and no output asked for)
+            const auto mm = static_cast<size_t>(h.mm);
+            const bool asked = std::any_of(only.begin(), only.end(), [&](const std::string& name) {
+                const auto out = std::find_if(graph_.outputs().begin(), graph_.outputs().end(),
+                                              [&](const auto& o) { return o.name == name; });
+                return out->value.node == h.mm;
+            });
+            const bool read = std::any_of(h.readers.begin(), h.readers.end(),
+                                          [&](int32_t c) { return live[static_cast<size_t>(c)] != 0; });
+            if (live[mm] != 0 && live[static_cast<size_t>(h.topk)] != 0 && !asked && !read) live[mm] = kHeadMatMul;
+        }
         return live_.emplace(std::move(key), std::move(live)).first->second;
     }
 
@@ -1400,6 +1446,13 @@ public:
                 const Dims& xs = shape(n.inputs[0]);
                 most = std::max(most, sycl_be::topk_scratch(numel(xs) / xs.back(), xs.back(),
                                                             std::get<graph::TopKAttrs>(n.attrs).k));
+                if (head_of_[i] >= 0) {  // its two stages (head_runs)
+                    const HeadPlan& h = heads_[static_cast<size_t>(head_of_[i])];
+                    const int64_t m = numel(shape(h.x)) / h.k;
+                    if (m <= sycl_be::kTwoStageMaxRows) {
+                        most = std::max(most, sycl_be::two_stage_head_scratch(m, h.n, h.k));
+                    }
+                }
             } else if (n.kind == OpKind::SparseAttention) {
                 most = std::max(most, sparse_attention_scratch(i, tokens, context).total());
                 const auto& a = std::get<graph::SparseAttentionAttrs>(n.attrs);
@@ -1594,6 +1647,28 @@ public:
             });
         }
         q_.wait_and_throw();
+    }
+
+    // The q4 copies of this program's heads (SyclSession::make_heads), into the session's shared ones.
+    void make_heads(int64_t& free_bytes, bool on) {
+        for (const HeadPlan& h : heads_) {
+            const sycl_be::QuantWeight& w8 = leaf_quant_[static_cast<size_t>(h.w.node)];
+            if (shared_.heads.count(w8.codes) != 0) continue;
+            const auto bytes = static_cast<int64_t>(sycl_be::two_stage_head_bytes(h.n, h.k));
+            const std::string& name = std::get<graph::WeightAttrs>(graph_.node(h.w).attrs).name;
+            if (!on && free_bytes - bytes < kHeadReserveBytes) {
+                log::info("sycl: no two-stage head for ", name, ": its q4 copy (", bytes >> 20, " MiB) would leave ",
+                          (free_bytes - bytes) >> 20, " MiB of the device");
+                continue;
+            }
+            SyclShared::HeadCopy& c = shared_.heads[w8.codes];
+            c.mem = DeviceBuffer(q_, static_cast<size_t>(bytes));
+            sycl_be::two_stage_head_make(q_, w8, h.n, h.k, c.mem.get(), c.head);
+            q_.wait_and_throw();
+            free_bytes -= bytes;
+            log::info("sycl: a two-stage head for ", name, " (", h.n, " x ", h.k, "): its q4 copy, ", bytes >> 20,
+                      " MiB");
+        }
     }
 
 private:
@@ -3608,6 +3683,91 @@ private:
         }
     }
 
+    // TopK(1) of a MatMul by a q8 head two-stage heads take (sycl_two_stage_head.cpp): its own launch, f32 x.
+    void plan_heads() {
+        const auto& nodes = graph_.nodes();
+        head_of_.assign(nodes.size(), -1);
+        for (size_t i = 0; i < nodes.size(); ++i) {
+            const Node& n = nodes[i];
+            if (n.kind != OpKind::TopK || std::get<graph::TopKAttrs>(n.attrs).k != 1) continue;
+            const auto mm = static_cast<size_t>(n.inputs[0].node);
+            const Node& m = nodes[mm];
+            if (m.kind != OpKind::MatMul || n.inputs[0].index != 0 || fused_[mm] != Fused::No || mm_leader_[mm] >= 0 ||
+                !mm_parts_[mm].empty() || mm_add_[mm] >= 0 ||
+                nodes[static_cast<size_t>(m.inputs[1].node)].kind != OpKind::Weight ||
+                !device_quantized(dt(m.inputs[1])) || dt(m.inputs[0]) != DType::F32) {
+                continue;
+            }
+            const Dims& ws = graph_.type(m.inputs[1]).shape;
+            if (ws.size() != 2 || !sycl_be::two_stage_head_fits(leaf_quant_[static_cast<size_t>(m.inputs[1].node)],
+                                                                ws[0], ws[1])) {
+                continue;
+            }
+            HeadPlan h{static_cast<int32_t>(mm), static_cast<int32_t>(i), m.inputs[0], m.inputs[1], ws[0], ws[1], {}};
+            for (size_t c = 0; c < nodes.size(); ++c) {
+                if (c == i) continue;
+                for (const Value& in : nodes[c].inputs) {
+                    if (in.node == static_cast<int32_t>(mm)) h.readers.push_back(static_cast<int32_t>(c));
+                }
+            }
+            head_of_[mm] = head_of_[i] = static_cast<int32_t>(heads_.size());
+            heads_.push_back(std::move(h));
+        }
+    }
+
+    // Whether head node i's (its MatMul's or TopK's) step runs in two stages: the copy made, the q8 head on
+    // gemv_quant_t at the step's rows.
+    bool head_runs(size_t i, const Plan& p) const {
+        if (heads_off_ || head_of_.empty() || head_of_[i] < 0) return false;
+        const HeadPlan& h = heads_[static_cast<size_t>(head_of_[i])];
+        const sycl_be::QuantWeight& w8 = leaf_quant_[static_cast<size_t>(h.w.node)];
+        if (shared_.heads.count(w8.codes) == 0) return false;
+        const int64_t m = numel(p.shapes[static_cast<size_t>(h.x.node)][static_cast<size_t>(h.x.index)]) / h.k;
+        return m >= 1 && m <= sycl_be::kTwoStageMaxRows && rows_ == nullptr &&
+               sycl_be::quant_path(m, h.n, h.k, w8, quant_) == sycl_be::QuantPath::Gemv;
+    }
+
+    // Head node `topk`'s two stages, where its MatMul did not launch: the TopK's outputs, each row's flag.
+    bool run_head(size_t topk, const Plan& p) {
+        if (live_now_ == nullptr || head_of_.empty() || head_of_[topk] < 0 || !head_runs(topk, p)) return false;
+        const HeadPlan& h = heads_[static_cast<size_t>(head_of_[topk])];
+        if ((*live_now_)[static_cast<size_t>(h.mm)] != kHeadMatMul) return false;
+        const sycl_be::QuantWeight& w8 = leaf_quant_[static_cast<size_t>(h.w.node)];
+        const int64_t m = numel(p.shapes[static_cast<size_t>(h.x.node)][static_cast<size_t>(h.x.index)]) / h.k;
+        sycl_be::two_stage_head_argmax(q_, reinterpret_cast<const float*>(ptr(p, h.x)), w8,
+                                       shared_.heads.at(w8.codes).head, m,
+                                       reinterpret_cast<float*>(ptr(p, Value{h.topk, 0})),
+                                       reinterpret_cast<int32_t*>(ptr(p, Value{h.topk, 1})), shared_.head_flags(),
+                                       get(sycl_be::two_stage_head_scratch(m, h.n, h.k)));
+        q_.memcpy(shared_.head_ok_host, shared_.head_flags(), static_cast<size_t>(m) * sizeof(int32_t));
+        if (std::find(heads_ran_.begin(), heads_ran_.end(), topk) == heads_ran_.end()) heads_ran_.push_back(topk);
+        return true;
+    }
+
+    // After a run's outputs came back: a head whose rows the copy did not all certify runs as the q8 head (its x and
+    // output live to the step's end, build_plan) and the outputs come back again. Before the head's MatMul runs again,
+    // nothing; true when it ran.
+    bool settle_heads(const Plan& p, const Step& step) {
+        if (heads_ran_.empty()) return false;
+        bool again = false;
+        for (const size_t topk : heads_ran_) {
+            const HeadPlan& h = heads_[static_cast<size_t>(head_of_[topk])];
+            const int64_t m = numel(p.shapes[static_cast<size_t>(h.x.node)][static_cast<size_t>(h.x.index)]) / h.k;
+            int64_t certified = 0;
+            for (int64_t r = 0; r < m; ++r) certified += shared_.head_ok_host[r] != 0 ? 1 : 0;
+            head_rows_ += m;
+            head_misses_ += m - certified;
+            if (certified == m) continue;
+            heads_off_ = true;
+            launch(static_cast<size_t>(h.mm), p, step);
+            launch(topk, p, step);
+            heads_off_ = false;
+            again = true;
+        }
+        heads_ran_.clear();
+        return again;
+    }
+
     void finish_mm_parts() {
         const auto& nodes = graph_.nodes();
         const auto weight = [&](int32_t m) -> const sycl_be::QuantWeight& {
@@ -4370,6 +4530,7 @@ private:
     // Whether the step launches node i: not a name for other memory, and wanted by the outputs asked for.
     bool launches(size_t i, const Plan& p, const std::vector<char>* live) const {
         if (p.alias[i] != 0 || p.skip[i] != 0 || graph_.nodes()[i].kind == OpKind::Input) return false;
+        if (live != nullptr && (*live)[i] == kHeadMatMul && head_runs(i, p)) return false;  // the TopK's two stages
         if (norm_at_[i] >= 0) return false;  // written with the gated write it reads (plan_gated_residual)
         // a GLU's other matmul and its Mul, where its lead matmul writes the product (plan_glu)
         const int32_t mul = glu_of_.empty()     ? -1
@@ -4548,6 +4709,10 @@ private:
         }
         for (const auto& out : graph_.outputs()) {
             const int b = block_of[static_cast<size_t>(out.value.node)][static_cast<size_t>(out.value.index)];
+            if (b >= 0) block_last[static_cast<size_t>(b)] = count;
+        }
+        for (const HeadPlan& h : heads_) {  // a two-stage head's x, which its q8 head reads after a step (settle_heads)
+            const int b = block_of[static_cast<size_t>(h.x.node)][static_cast<size_t>(h.x.index)];
             if (b >= 0) block_last[static_cast<size_t>(b)] = count;
         }
         if (keep_values) std::fill(block_last.begin(), block_last.end(), count);
@@ -5365,6 +5530,7 @@ private:
                 return;
             }
             case OpKind::TopK: {
+                if (run_head(i, p)) return;  // a q8 head's argmax in two stages
                 const int64_t width = in_shape(0).back();
                 const int64_t k = std::get<graph::TopKAttrs>(n.attrs).k;
                 auto* indices = reinterpret_cast<int32_t*>(ptr(p, Value{static_cast<int32_t>(i), 1}));
@@ -6026,6 +6192,12 @@ private:
             const char* epi[] = {"", "", " acc", " gelu"};
             return str_cat(key, "x", g.k, epi[static_cast<int>(g.epi)]);
         }
+        if (n.kind == OpKind::TopK && live_now_ != nullptr && head_of_[i] >= 0 &&
+            (*live_now_)[static_cast<size_t>(heads_[static_cast<size_t>(head_of_[i])].mm)] == kHeadMatMul &&
+            head_runs(i, p)) {
+            const HeadPlan& h = heads_[static_cast<size_t>(head_of_[i])];
+            return str_cat("TwoStageHead ", h.n, "x", h.k, " q8 T=", numel(shape(0)) / h.n);
+        }
         if (moe_[i] >= 0) {  // a MoE block's launches (plan_moe)
             const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
             return str_cat("MoeBlock ", m.experts, "x", m.inter, "x", m.hidden, m.shared_gate.valid() ? "+shared" : "",
@@ -6276,6 +6448,23 @@ private:
     size_t conv_states_ = 0;
     bool reads_kv_ = false;   // the program reads its KV slots (KvRead) instead of appending
     std::map<std::string, std::vector<char>> live_;  // live_for, by the requested outputs
+    // Two-stage heads (plan_heads): TopK(1) of a MatMul by a q8 head that sycl_two_stage_head.cpp takes, its x and
+    // weight, and the other nodes reading the MatMul (a run asking for them computes the q8 head); per node, the head
+    // of a TopK or its MatMul (-1: none). In a run's live nodes (live_for) such a MatMul is kHeadMatMul where the TopK
+    // alone reads it: its TopK then runs the two stages where the copy is made and the step's rows take it.
+    struct HeadPlan {
+        int32_t mm = -1, topk = -1;
+        Value x, w;
+        int64_t n = 0, k = 0;
+        std::vector<int32_t> readers;
+    };
+    static constexpr char kHeadMatMul = 2;
+    std::vector<HeadPlan> heads_;
+    std::vector<int32_t> head_of_;
+    const std::vector<char>* live_now_ = nullptr;  // the running step's live nodes (launch reads them)
+    std::vector<size_t> heads_ran_;                // the running step's heads that ran in two stages
+    bool heads_off_ = false;                       // a head's rows the copy did not certify: the q8 head itself
+    int64_t head_rows_ = 0, head_misses_ = 0;      // rows taken in two stages, and those it did not certify
     bool rewinding_ = false;  // the running step keeps its conv and recurrent inputs (SharedFixed)
     // A launch over one segment's rows (run_segments): its rows, and the shapes its node reads (segment_shapes).
     const Rows* rows_ = nullptr;
@@ -6455,6 +6644,13 @@ public:
         last_program_ = program;
         at(program).run(inputs, outputs, only);
     }
+    // The q4 copies of the programs' two-stage heads: with `on` whatever they take, else where each leaves
+    // kHeadReserveBytes of the device beside what the session and the others hold.
+    void make_heads(bool on) {
+        const auto lock = shared_->workspace->lock();
+        int64_t free_bytes = free_device_bytes();
+        for (const auto& p : programs_) p->make_heads(free_bytes, on);
+    }
     void fetch(std::span<const std::string> names, TensorMap& outputs) override {
         const auto lock = shared_->workspace->lock_reading();
         at(last_program_).fetch(names, outputs);
@@ -6586,6 +6782,7 @@ public:
         sycl_be::AttentionPlan attention;
         std::string gemv = "auto";
         std::string moe = "auto";
+        std::string two_stage = "auto";
         int64_t xmx_rows = -1;
         int64_t xmx_wide = -1;
         int64_t few_rows = -1;
@@ -6620,6 +6817,12 @@ public:
                 if (value != "auto" && value != "block" && value != "ops")
                     fail("sycl backend option moe=", value, " is not one of auto, block, ops");
                 moe = value;
+                continue;
+            }
+            if (key == "two_stage_head") {
+                if (value != "auto" && value != "on" && value != "off")
+                    fail("sycl backend option two_stage_head=", value, " is not one of auto, on, off");
+                two_stage = value;
                 continue;
             }
             if (key == "xmx_rows") {
@@ -6668,7 +6871,7 @@ public:
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
                      "' (known: attention, block, conv_band, few_rows, gdn, gdn_core, gemv, kv_chunk, moe, tiled_rows, "
-                     "xmx_rows, xmx_wide)");
+                     "two_stage_head, xmx_rows, xmx_wide)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;
@@ -6723,6 +6926,7 @@ public:
         }
         session->hold_sequences(options.sequences);
         if (!options.max_step_tokens.empty()) session->reserve(options.max_step_tokens, str_cat("GPU.", index));
+        if (two_stage != "off") session->make_heads(two_stage == "on");
         return session;
     }
 

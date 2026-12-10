@@ -7,8 +7,8 @@ the chunked scan at prefill and a speculative step's cut replayed at the next st
 the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs and outputs through pinned host
 memory (2026-12-09), and Qwen4's sparse attention at decode and verify: the selection in their layout and select over
 our exact intervals, a decode attention kernel (2026-12-09), and a Gated DeltaNet layer's short steps in one launch,
-their decode core (2026-12-09), and the head of a step: sampling on the device from a row's candidates (2026-12-10);
-the other families to follow, each with its own measurement
+their decode core (2026-12-09), and the head of a step: sampling on the device from a row's candidates, a q8 head's
+argmax in two stages (2026-12-10); the other families to follow, each with its own measurement
 
 ## Context
 
@@ -559,7 +559,7 @@ oneMKL past them. The comparison measured the tiled kernel still ahead at 1,024 
 1,024 tokens by default: `QuantMatmulPlan::tiled_rows_long_k` takes it up to 1,024 rows for K of 4,096 or more
 (`kTiledLongKRows`; `--backend-opt tiled_rows=N` sets both bounds). A discrete card is unchanged.
 
-### The head of a step (round 2): sampling on the device from a row's candidates (ideas)
+### The head of a step (round 2): sampling on the device, a q8 head's argmax in two stages (ideas)
 
 After the decode launches a greedy Qwen4 q4 token was 9.6 ms on one Arc Pro B60, but most requests sample. Measured
 inside the engine first (round 2's table below): a sampled row came back whole, 248,320 logits (1 MiB), in 0.43 ms
@@ -605,6 +605,23 @@ local memory and sorted (bitonic; values tied over many tiles: the k-th key by a
 the chunk by the chunks' sums, its token by an exclusive scan of its weights in f64. Integer atomics count and place,
 the sort orders: the same bits every run. 0.09 to 0.11 ms a row. TopK of rows of 16,384 or more with 8 or more picks
 takes the same selection: an MTP head's shortlist (64 of 248,320 sketch scores) took 0.31 ms a draft and takes 0.06.
+
+**A q8 head's argmax in two stages** (theirs: `head_select_tiles`, `dense_gemm_tiles`, `--lm-head int4-rescore`;
+the design without their code): Qwen4's q4 pack already holds its head in q4, so this is for q8 heads: Qwen3.5-4B's
+q4 pack (its tied embedding at q8: 675 MB, 1.53 ms a step on the B60) and Qwen3.8-27B's Q8_0 GGUF. At load the
+backend makes a q4 copy on the device (round to nearest against f16 scales and biases, group 32; 399 MiB for the 4B),
+each group's largest error in 255ths of its row's, and each row's largest error and weight. Where a run asks for the
+argmax alone at 1 or 2 rows (decode; where the q8 head runs on gemv_quant_t) the head's MatMul does not launch and its
+TopK runs: a bounded q4 GEMV (gemv_quant_t's row loop over the copy, each column's logit plus a bound: the copy's
+errors times each group's |x|, and the rounding of both products), the 1,024 largest bounds (`topk_select`), the first
+1,023 columns rescored by the q8 GEMV's own row loop (the bits the q8 head gives them), and their best is the argmax
+when it lies above the 1,024th bound: every other column's q8 logit is below its bound. A row it cannot certify runs
+the q8 head after the step (its x kept to the step's end; the outputs come back again). Exact: the pick is always the
+q8 head's. Over Qwen3.5-4B's chat text 95.5 % of rows were certified (1,312 of 1,374); an offline study of 400 rows
+with a per-row or a whole-head bound certified none: the bound has to be per group. The copy is made by default
+where it leaves 1 GiB of the device beside the session's reservation (backend option `two_stage_head=auto|on|off`):
+contexts are reserved first and never shrink for it. Not taken: a verify of 3 or more rows (the q8 head on the
+matrix-engine GEMV, whose rounding the rescore would have to follow), Qwen4's q4 head (nothing to rescore).
 
 ## Measured
 

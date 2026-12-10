@@ -8,6 +8,8 @@
 
 #include <sycl/sycl.hpp>
 
+#include "backend/sycl/core/sycl_core.h"
+
 namespace xs::sycl_be {
 
 // Rows of `width`.
@@ -29,6 +31,30 @@ bool candidates_fit(int64_t width, int64_t k);
 size_t candidates_scratch(int64_t rows, int64_t width);
 void candidates(sycl::queue& q, const float* logits, const float* draws, float* values, int32_t* indices, float* sums,
                 int32_t* drawn, int64_t rows, int64_t width, int64_t k, void* scratch);
+// A q8 head's argmax in two stages (sycl_two_stage_head.cpp): its q4 copy gives each column's logit and a bound above
+// the q8 head's there, the kTwoStageTop - 1 columns of the largest bounds are rescored with the q8 head's row loop
+// (gemv_quant_t's: the bits it gives them), and their best is the q8 head's argmax when it lies above the next
+// column's bound; else `ok` is 0 for the row and the caller runs the q8 head.
+constexpr int64_t kTwoStageTop = 1024;
+constexpr int64_t kTwoStageMinRows = 65536;  // a head at least this wide (a vocabulary)
+constexpr int64_t kTwoStageMaxRows = 2;      // x rows a call: where the q8 head runs on gemv_quant_t
+struct TwoStageHead {
+    QuantWeight q4;                // the copy, round to nearest against f16 scales and biases, group 32
+    const uint8_t* err = nullptr;  // [n, k / 32]: a group's largest |q8 - q4| in 255ths of its row's, rounded up
+    const float* rows = nullptr;   // [n, 2]: a row's largest |q8 - q4| (rounded up) and its largest |q8|
+    int64_t n = 0, k = 0;
+};
+// Whether a q8 weight [n, k] takes a copy (a pack's group of 32, no input scales, n a vocabulary's).
+bool two_stage_head_fits(const QuantWeight& w8, int64_t n, int64_t k);
+size_t two_stage_head_bytes(int64_t n, int64_t k);
+// Writes the copy of w8 into `storage` (two_stage_head_bytes) and points `h` at it.
+void two_stage_head_make(sycl::queue& q, const QuantWeight& w8, int64_t n, int64_t k, void* storage,
+                         TwoStageHead& h);
+size_t two_stage_head_scratch(int64_t m, int64_t n, int64_t k);
+// Of x [m, k] (m up to kTwoStageMaxRows) and w8's copy `h`: each row's argmax and its logit as TopK(1) of x @ w8^T
+// gives them where ok[row] is 1.
+void two_stage_head_argmax(sycl::queue& q, const float* x, const QuantWeight& w8, const TwoStageHead& h, int64_t m,
+                           float* values, int32_t* indices, int32_t* ok, void* scratch);
 // The same selection alone: TopK of wide rows (topk() takes it where candidates_fit).
 void topk_select(sycl::queue& q, const float* x, float* values, int32_t* indices, int64_t rows, int64_t width,
                  int64_t k, void* scratch);
