@@ -7,6 +7,10 @@
 
 #include "backend/cpu_ref/cpu_backend.h"
 #include "device_test_support.h"
+#include "engine/engine.h"
+#include "engine/spec/block_drafter.h"
+#include "model/tiny_checkpoints.h"
+#include "models/model.h"
 #include "quant/quant.h"
 #include "util/half.h"
 
@@ -137,6 +141,127 @@ TEST_SUITE("device selector" * doctest::skip(!dev::enabled())) {
             dev_s->run(in, got);
             cpu_s->run(in, ref);
             CHECK(dev::close("pair_dot", got.at("pair"), test::to_f64(ref.at("pair")), tol));
+        }
+    }
+
+    TEST_CASE("tiny DFlash, DFlash 2 and DSpine block drafters match cpu-ref on GPU (full head and shortlist)") {
+        using namespace xs;
+        const test::TempDir work("xs_dev_block_drafters");
+        const auto target = work.path / "target";
+        const test::TinyQwen qwen;
+        test::write_tiny_qwen(target, qwen, 17);
+        const std::vector<int32_t> prompt{3, 17, 42, 99, 5, 250, 7, 8, 64, 128, 31, 77, 200, 12, 90};
+        const auto cpu = make_cpu_ref_backend();
+        const dev::Tolerance tol = dev::tolerance({1e-4, 1e-4}, {2e-2, 2e-2});
+
+        for (const std::string kind : {"dflash", "dflash2", "dspine"}) {
+            CAPTURE(kind);
+            test::TinyDrafter d;
+            d.kind = kind;
+            d.head_dim = 128;  // exercises 8-row flash_attention at head_dim 128
+            d.block = 8;
+            d.window = 12;
+            d.top_k = 4;
+            d.selector = 64;
+            const auto drafter = work.path / kind;
+            test::write_tiny_drafter(drafter, d, qwen, 29);
+
+            for (const int64_t shortlist : {int64_t{0}, int64_t{64}}) {
+                CAPTURE(shortlist);
+                auto model = load_model(target, {.vision = false,
+                                                 .speculation = true,
+                                                 .drafter = drafter,
+                                                 .draft_shortlist = shortlist});
+                const Speculation* spec = model->speculation();
+                REQUIRE(spec != nullptr);
+                REQUIRE(spec->block() != nullptr);
+                const graph::Graph* programs[] = {&model->graph(), &spec->prefill_graph(), &spec->verify_graph(),
+                                                  &spec->draft_graph()};
+                SessionOptions dev_opts = dev::options(256);
+                dev_opts.rewind_tokens = 16;
+                SessionOptions cpu_opts;
+                cpu_opts.precision = DType::F32;
+                cpu_opts.max_context = 256;
+                cpu_opts.rewind_tokens = 16;
+                const auto dev_s = dev::backend().compile(programs, model->weights(), dev_opts);
+                const auto cpu_s = cpu->compile(programs, model->weights(), cpu_opts);
+
+                TensorMap pre_in, pre_dev, pre_cpu;
+                model->prepare_inputs(prompt, 0, {}, pre_in);
+                dev_s->run(spec::kPrefill, pre_in, pre_dev);
+                cpu_s->run(spec::kPrefill, pre_in, pre_cpu);
+
+                TensorMap blk_in, out_dev, out_cpu;
+                spec->block()->prepare_block(9, static_cast<int64_t>(prompt.size()), blk_in);
+                dev_s->run(spec::kDraft, blk_in, out_dev);
+                cpu_s->run(spec::kDraft, blk_in, out_cpu);
+                if (kind == "dflash") {
+                    REQUIRE(out_dev.at("drafts").shape() == Dims{7});
+                    if (dev::options().precision == DType::F32) {
+                        CHECK(std::equal(out_dev.at("drafts").data<int32_t>(),
+                                         out_dev.at("drafts").data<int32_t>() + 7,
+                                         out_cpu.at("drafts").data<int32_t>()));
+                    }
+                } else {
+                    REQUIRE(out_dev.at("candidates").shape() == Dims{7, 4});
+                    REQUIRE(out_dev.at("scores").shape() == Dims{7, 4, 4});
+                    if (shortlist == 0) {
+                        if (dev::options().precision == DType::F32) {
+                            CHECK(std::equal(out_dev.at("candidates").data<int32_t>(),
+                                             out_dev.at("candidates").data<int32_t>() + 28,
+                                             out_cpu.at("candidates").data<int32_t>()));
+                            CHECK(dev::close(kind + " scores", out_dev.at("scores"),
+                                             test::to_f64(out_cpu.at("scores")), tol));
+                        } else {
+                            // At f16, compare scores for every shared candidate (sender 0) so near-tied top-k order
+                            // swaps on random weights do not mask real numeric errors.
+                            const int32_t* cd = out_dev.at("candidates").data<int32_t>();
+                            const int32_t* cc = out_cpu.at("candidates").data<int32_t>();
+                            const float* sd = out_dev.at("scores").data<float>();
+                            const float* sc = out_cpu.at("scores").data<float>();
+                            int shared = 0;
+                            for (int64_t i = 0; i < 7; ++i) {
+                                for (int64_t a = 0; a < 4; ++a) {
+                                    for (int64_t b = 0; b < 4; ++b) {
+                                        if (cd[i * 4 + a] == cc[i * 4 + b]) {
+                                            ++shared;
+                                            CHECK(std::abs(sd[i * 16 + a] - sc[i * 16 + b]) <=
+                                                  tol.atol + tol.rtol * std::abs(sc[i * 16 + b]));
+                                        }
+                                    }
+                                }
+                            }
+                            CHECK(shared >= 20);
+                        }
+                    }
+                }
+            }
+            // Greedy decode through Engine on GPU: speculative (shortlist 64) matches plain decode at f32 precision.
+            if (dev::options().precision == DType::F32) {
+                auto plain_m = load_model(target, {.vision = false, .speculation = false});
+                auto spec_m = load_model(target, {.vision = false,
+                                                  .speculation = true,
+                                                  .drafter = drafter,
+                                                  .draft_shortlist = 64});
+                SessionOptions plain_o = dev::options(256);
+                auto plain_s = dev::backend().compile(plain_m->graph(), plain_m->weights(), plain_o);
+                const Speculation* sp = spec_m->speculation();
+                const graph::Graph* progs[] = {&spec_m->graph(), &sp->prefill_graph(), &sp->verify_graph(),
+                                               &sp->draft_graph()};
+                SessionOptions spec_o = dev::options(256);
+                spec_o.rewind_tokens = 16;
+                auto spec_s = dev::backend().compile(progs, spec_m->weights(), spec_o);
+                Engine plain_e(std::move(plain_m), std::move(plain_s), {}, EngineOptions{.spec_k = 0});
+                Engine spec_e(std::move(spec_m), std::move(spec_s), {}, EngineOptions{.spec_k = 7});
+                GenerateRequest req;
+                req.prompt = prompt;
+                req.max_new_tokens = 16;
+                req.sampling.temperature = 0.0f;
+                const GenerateResult r_plain = plain_e.generate(req, {});
+                const GenerateResult r_spec = spec_e.generate(req, {});
+                CHECK(r_spec.tokens == r_plain.tokens);
+                CHECK(r_spec.stats.spec_rounds > 0);
+            }
         }
     }
 }

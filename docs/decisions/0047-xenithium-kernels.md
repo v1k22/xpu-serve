@@ -7,9 +7,11 @@ the chunked scan at prefill and a speculative step's cut replayed at the next st
 the host side of a step: Qwen4's n-gram rows read on one thread, a step's inputs and outputs through pinned host
 memory (2026-12-09), and Qwen4's sparse attention at decode and verify: the selection in their layout and select over
 our exact intervals, a decode attention kernel (2026-12-09), and a Gated DeltaNet layer's short steps in one launch,
-their decode core (2026-12-09), and the head of a step: sampling on the device from a row's candidates, a q8 head's
-argmax in two stages (2026-12-10); the other families to follow, each with its own measurement. Round 2's host
-leftovers are ours (2026-12-10): a parallel call wakes only the pool's workers it uses, the n-gram table is mapped at
+their decode core (2026-12-09), the head of a step: sampling on the device from a row's candidates, a q8 head's
+argmax in two stages (2026-12-10), and block drafters: multi-row head_dim <= 128 attention on the flash kernel,
+DFlash 2 selector and DSpine pairwise dot fused, and a one-bit head shortlist with XMX sign_matmul and fused
+gather_dot (2026-12-10); the other families to follow, each with its own measurement. Round 2's host leftovers are
+ours (2026-12-10): a parallel call wakes only the pool's workers it uses, the n-gram table is mapped at
 load only where the host's memory can keep it, timelines run over the legacy Level Zero adapter, segment tables go up
 from pinned memory. The MTP drafter's rows handed over on the device (their engine's way) are proposed, not built: an
 interface change, held for a decision
@@ -685,6 +687,61 @@ What round 2's host measurement left (above), measured again and fixed where it 
   us to submit, against 7 to 13 us after 5 ms (a two-context microbenchmark of a stage's copies and kernels, with the
   host waiting between runs). No change: nothing in the session makes the card idle, and keeping it busy would cost
   more than it saves.
+
+### Block drafters (round 2): multi-row head_dim <= 128 flash attention, fused selector, one-bit head shortlist
+
+In the comparison (section 35) DFlash 2 and DSpine (head_dim 128, 32 q / 8 KV heads, sliding window 2,048, 8 rows at
+k = 7 or 16 rows at k = 15) hit three gaps on our SYCL backend:
+
+- **8-row block attention on the per-row kernel.** `rows_path` sent steps of up to `kAttentionRowsMax` = 8 rows to
+  `attention_rows` whenever `attention_rows_head_dim` covered the head dim (128 is). DFlash 2 at k = 7 runs 8 rows,
+  so it took 472 us a layer on the B60 (460 us on the B390; 5 layers = 2.63 ms of a 9.49 ms block pass at 2K context),
+  where our existing `flash_attention` (XMX 8-row tiles) takes 67 us (B60) / 107 us (B390). A sweep of head_dim 64 and
+  128 across 1, 2, 4, 6, 8, 12 and 16 rows (causal and non-causal, window 2,048 and no window at 2K / 16K, f16 and
+  int8 KV, plus Inkling 2's relative bias and sink) showed `flash_attention` beats `attention_rows` on both GPUs from
+  2 queries over an f16 cache (2 to 10x on the B60, 1.1 to 6.2x on the B390) and from 8 queries over a quantized cache
+  (1.4 to 3.0x even after decoding visible keys), while 1 query stays faster on `attention_rows`.
+  `sycl_attention_paths.cpp` (`flash_replaces_rows`) now routes those shapes to `flash_attention` in `Auto` when XMX
+  and `flash_attention_fits` hold, with `attention_matrix_path`, `attention_segments_fit`, `attention_half_out_shape`,
+  `attention_scratch_bytes` and `attention_quantized_scratch_bytes` updated in lockstep so scratch billing matches
+  dispatch. No code was taken from Xenithium's `df_attn`.
+- **DFlash 2 selector and DSpine pairwise dot fused (idea from Xenithium's `df_select`).** `Drafter::selector_outputs`
+  built 8 launches (concat, two codebook gathers, two broadcast products materializing `[n, 16, 16, 256]` f32 = 1.8 to
+  3.9 MB, reduce_sum, add): 58 to 110 us on the B60 and 93 to 179 us on the B390. `sycl_be::dflash_selector`
+  (`head/sycl_selector.cpp`, planned by `plan_dflash_selector` in `sycl_backend.cpp`) computes `scores [n, k, k]` in
+  one launch (one work-group per draft row, `k` sub-groups loading the predecessor and hidden-scaled successor rows
+  into local memory from f32, f16, q8 or q4 codebooks, then computing all `k x k` dot products plus unary logits in
+  parallel): 18.3 us (q8) / 11.2 us (f16) at both 8 and 16 rows on the B60, 20 to 24 us (q8) / 13.8 us (f16) on the
+  B390, faster than Xenithium's serial-walk `df_select` (22.5 to 47.2 us B60, 28.8 to 58.0 us B390). A companion
+  `sycl_be::pair_dot` (`plan_pair_dot`) fuses DSpine's `ReduceSum(Mul(Reshape(a), Reshape(b)), 3)` into one launch
+  (7.5 us B60, 8.5 to 10.4 us B390). The graph IR, `cpu-ref`, `convert` and output tensors (`candidates`, `scores`)
+  stay unchanged. K1's pinned host staging already cut the host copy and walk from 699 to 726 us down to 47 to 54 us
+  on the B60 (11 to 12 us on the B390), against 24 to 25 us for a single tiny pinned copy (what a device walk would
+  still pay); walking on the device would save ~25 us at the cost of changing the `BlockDrafting` output contract, so
+  the host walk stays.
+- **Block head over a one-bit shortlist.** Reading the 248,320 x 5,120 `lm_head` over 7 draft rows took 3.30 ms on
+  Qwen3.8-27B Q8_0 (1.68 ms on q4; 6.18 / 11.83 ms on the B390). Our existing `SignSketch` shortlist
+  (`blocks::shortlist_head_rows`, 151 MiB one-bit sketch covering the full vocabulary) was extended to block drafters
+  (`dflash::Drafter::build_block`, `--draft-shortlist`: default 256 for block drafters, 64 unchanged for MTP, 0 reads
+  the full head). Two SYCL kernels make it fast at 7 to 15 rows:
+  1. `sycl_be::sign_matmul` (`gemm/sycl_sign_matmul.cpp`) now has an XMX f16 DPAS path for `m >= 2` (K a multiple of
+     512) that normalizes each row by its peak, permutes 16-column blocks and unpacks 1-bit signs to +-1.0f16 in 3
+     bit-ops per pair, reading the 151 MiB sketch once per up to 16 rows instead of running scalar integer popcounts
+     per row (1,691 to 632 us at 7 rows and 3,628 to 847 us at 15 rows on the B60; 2,789 to 1,493 us and 5,699 to
+     1,565 us on the B390). Single-row MTP stays on the bandwidth-bound popcount path.
+  2. `sycl_be::gather_dot` (`head/sycl_selector.cpp`, planned by `plan_gather_dot`) fuses
+     `ReduceSum(Mul(Reshape(x, [T, 1, K]), Gather(W, ids)), 2)` over f32, f16, q8, q4 and Q8_0/Q4_0/Q4_1 weights
+     using `quant_rows_dot` without materializing `[T, S, K]` f32 (7 x 256 candidates: 1,289 to 14 us on the B60,
+     2,140 to 49 us on the B390).
+  Measured acceptance on Qwen3.8-27B Q8_0 + DFlash 2 q4 across 24 prompts (2,719 generated tokens, 4,857 drafts):
+  full head 2,017 / 4,857 (3.83 tok/verify), S = 64 dropped to 2,011 / 4,892 (3.80), S = 128 matched exactly at
+  2,017 / 4,857 (3.83), and S = 256 matched exactly at 2,017 / 4,857 (3.83; 508 / 1,209 on the 6 prompts). S = 256
+  costs only 20 us more than S = 128 with twice the recall headroom, so 256 is the block drafter default. Total
+  7-row head + topk drops from 3.17 ms (q8) / 1.77 ms (q4) to 0.78 ms on the B60, and from 11.95 ms (q8) / 6.30 ms
+  (q4) to 1.69 to 1.73 ms on the B390, matching or beating Xenithium's lossy 98,304-token `--draft-vocab` (1.33 ms q8
+  / 0.79 ms q4 on the B60, 4.78 / 2.51 ms on the B390) without dropping high-ID tokens. Extending `TwoStageHead`'s q4
+  copy to 7-15 rows was not taken: it costs 797 MiB (vs 151 MiB), does not help q4 target packs whose head is already
+  q4, and certifying top-16 bounds is much tighter than top-1.
 
 ## Measured
 
@@ -1542,6 +1599,48 @@ in most runs of this session, main's binary as well (alternated on one prompt: m
 main completed the third prompt once, at 2.86, this branch in none of four tries), the kernel driver logging
 `VM worker error: -16` on the first card each time, while the same two cards ran every plain case above.
 
+### Round 2: block drafters (2026-12-10)
+
+Kernels on Arc Pro B60 and Arc B390 (device span between marker kernels behind backlog, median of 15-20 calls, us;
+theirs from the comparison, section 35):
+
+| op (shape) | B60 before | B60 after | B60 theirs | B390 before | B390 after | B390 theirs |
+|---|---|---|---|---|---|---|
+| block attention, DFlash 2 nc f16 (8 rows, d128, w2048) | 472.7 | 66.8 | 35.2 | 460.3 | 107.1 | 90.6 |
+| block attention, DSpine c f16 (8 rows, d128, w2048) | 465.9 | 66.8 | 35.1 | 473.1 | 107.2 | 89.9 |
+| block attention, DFlash 2 nc i8 (8 rows, d128, w2048) | 403.9 | 133.8 | | 420.2 | 263.2 | |
+| attention, 16K causal f16 (8 rows, d128) | 3,676.4 | 354.8 | | 3,762.5 | 605.3 | |
+| attention, d64 w2048 nc f16 (8 rows) | 219.7 | 69.2 | | 289.1 | 105.0 | |
+| selector, 8 rows (q8 / f16 codebooks) | 58.3 / 56.9 | 18.3 / 11.2 | 22.5 | 140.6 / 93.3 | 23.5 / 13.7 | 28.8 |
+| selector, 16 rows (q8 / f16 codebooks) | 109.9 / 107.3 | 18.3 / 11.2 | 47.2 | 178.4 / 172.7 | 20.2 / 13.8 | 58.0 |
+| pair_dot, DSpine (8 / 16 rows) | | 7.5 / 7.6 | | | 8.5 / 10.4 | |
+| selector host copy + walk, 8 rows (pageable / pinned) | 698.8 | 47.2 | (on dev) | 16.7 | 11.1 | (on dev) |
+| block head 7 rows: q8 full / q4 full / shortlist 256 | 3,174 / 1,773 | 783 / 784 | 1,332 / 787 (98K) | 11,946 / 6,297 | 1,732 / 1,694 | 4,777 / 2,511 (98K) |
+| block head 15 rows: q8 full / q4 full / shortlist 256 | 3,325 / 1,953 | 1,088 / 1,084 | 1,468 / 939 (98K) | 12,153 / 6,373 | 1,986 / 1,906 | 4,875 / 2,634 (98K) |
+
+Real DFlash 2 q4 block pass on Qwen3.8-27B Q8_0 at 2,048 context (`XS_SYCL_PROFILE=1`, two B60s): 9.49 ms (main) to
+7.20 ms (A3 attention 2.63 to 0.38 ms) to 7.14 ms (+ fused selector 0.112 to 0.025 ms) to 4.83 ms (+ shortlist 256:
+head + topk 3.40 to 0.84 ms), a 1.96x speedup (-4.66 ms/block).
+
+End to end on two Arc Pro B60s (`xpu-serve bench`, `SYCL_UR_USE_LEVEL_ZERO_V2=0` for both binaries, main 8652d0d vs
+this branch alternated in one session, warm run 1):
+
+| case | main | after | acceptance (main / after) | draft ms (main / after) |
+|---|---|---|---|---|
+| Qwen3.8-27B Q8_0 + DFlash 2 q4, 6 prompts | 46.6 tok/s | 48.2 tok/s (+3.3 %) | 3.87 (508/1209) / 3.87 (508/1209) | 1.02 / 0.64 |
+| Qwen3.8-27B Q8_0 + DFlash 2 q4, 24 prompts | 46.2 tok/s | 47.7 tok/s (+3.2 %) | 3.83 (2017/4857) / 3.83 (2017/4857) | 1.01 / 0.64 |
+| Qwen3.8-27B Q8_0 + DFlash 2 q4, prompt 2,048 | 91.5 tok/s | 96.8 tok/s (+5.8 %; s=0: 94.0) | 7.88 / 7.88 | (9.49 to 4.83 ms block) |
+| Qwen3.8-27B Q8_0 + DFlash 2 bf16, 6 prompts | 41.3 tok/s | 42.5 tok/s (+2.9 %) | 3.81 (505/1234) / 3.81 (505/1234) | 2.19 / 1.82 |
+| Qwen3.5-4B Q8_0, prompt 512 (one B60) | 4,872 / 84.7 | 4,870 / 84.8 | n/a | n/a |
+| Qwen4-35B-A3B q4, prompt 512 (one B60) | 3,297 / 104.4 | 3,304 / 104.5 | n/a | n/a |
+| Qwen4-35B-A3B q4, 6 prompts MTP k = 2 (one B60) | 1,016 / 138.2 | 1,017 / 138.5 | 2.09 (356/648) / 2.09 (356/648) | 0.65 / 0.64 |
+
+Greedy text on Qwen3.8-27B Q8_0 (64 tokens) is byte-for-byte identical across plain decode (`--spec off`), main +
+DFlash 2 q4 and this branch + DFlash 2 q4 (default shortlist 256). Gates: CPU suite 839 / 839; B60 device suites
+155 / 155 at f16 and 155 / 155 at f32 (including new multi-row head_dim 64/128 attention, DFlash 2 selector,
+pair_dot, multi-row XMX sign_matmul, gather_dot, and tiny DFlash / DFlash 2 / DSpine GPU parity and greedy cases);
+B390 device selector, shortlist and multi-row attention suites pass.
+
 ## Consequences
 
 - ESIMD is in the tree, in the two attention kernels' files, and AOT builds pass `-options -doubleGRF` at the device
@@ -1645,6 +1744,16 @@ main completed the third prompt once, at 2.86, this branch in none of four tries
 - A q8 head with a two-stage copy holds it on the device (Qwen3.5-4B: 399 MiB, made only where 1 GiB stays free). Its
   rescore reads the q8 rows with gemv_quant_t's row loop (`quant_rows_dot`): a change to how that loop computes a row
   must keep the rescore's bits the q8 head's (the device test `a q8 head's argmax in two stages` compares them).
+- Multi-row head_dim <= 128 attention takes `flash_attention` from 2 queries over f16 KV and from 8 queries over
+  quantized KV on XMX devices; `attention_scratch_bytes` and `attention_quantized_scratch_bytes` use the same
+  `rows_path` rule. Single-row decode stays on `attention_rows`.
+- DFlash 2's candidate selector runs as one launch (`DFlashSelector`, `plan_dflash_selector`), DSpine's pairwise dot
+  as one (`PairDot`, `plan_pair_dot`), and `blocks::shortlist_head_rows`'s rescore as one (`GatherDot`,
+  `plan_gather_dot`): changing how `Drafter::selector_outputs`, `Drafter::refine_outputs` or `shortlist_head_rows`
+  build those patterns can silently leave the fused paths (the device tests in `device_selector.cpp` and
+  `shortlist_cases.h` cover them).
+- Block drafters default to `--draft-shortlist 256` (151 MiB one-bit sketch for Qwen3.8-27B, 0 disables), while MTP
+  keeps default 64.
 - Next for the head (each when measured): the Candidates op's selection (0.1 ms a row: its gather and sort), the
-  two-stage head at 3 rows or more (a verify on the matrix-engine GEMV), the argmax at 41 us (theirs 14), penalties
-  from the candidates (a token the history lowers stays among them), and the block drafter's head over a shortlist.
+  two-stage head at 3 rows or more (a verify on the matrix-engine GEMV), the argmax at 41 us (theirs 14), and
+  penalties from the candidates (a token the history lowers stays among them).
