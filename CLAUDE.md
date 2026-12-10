@@ -1007,5 +1007,7 @@ this order once it is done:
   36 hours of both B60s).
 - **The three hard-100 answers lost to running out of device memory past 65,536 tokens** (TODO.md; the MTP head's KV
   was not reserved at load; fixed since): run them again for the two q4 variants.
+- **Tensor parallelism (TP2) on two GPUs** (both cards on every layer with Level Zero IPC mailboxes; TODO.md):
+  parked for later (major rework); `--group 64 / 128` q4 defaults also parked for now.
 - **Models asked for later:** TODO.md's model table rows marked Later (Granite Docling v2 2B, Cohere Transcribe 2.0
   and its nano, Kokoro 82M, Ideogram 4.6 dev NF4, ZAYA1.5-8B-Diffusion); enable one only when asked.
