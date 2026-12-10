@@ -366,7 +366,7 @@ Each card's share of `--ctx` is reserved at load and refused by name when it doe
 ([docs/decisions/0046](docs/decisions/0046-pipeline-split.md)).
 
 ```bash
-xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 14.0 tok/s
+xpu-serve serve -hf unsloth/Qwen3.8-27B-GGUF:Q8_0 --devices GPU.0,GPU.1   # a 30 GB file, about 14.3 tok/s
 ```
 
 ## APIs
@@ -761,7 +761,11 @@ XS_TEST_MODEL_DIR=~/models/gemma-4-E2B-it XS_PARITY_BACKEND=sycl XS_PARITY_DEVIC
   Then two ideas of its head, with no code taken: a sampled row's candidates and sums on the card in place of the row
   (its `head_cand_tiles` and `logprob_stats`), so a sampled token costs about a greedy one, and a q8 head's argmax
   through its q4 copy with the best columns rescored (its `int4-rescore` head), here with a certificate that keeps
-  the q8 head's pick (docs/decisions/0047, round 2).
+  the q8 head's pick; a single-launch block-drafter selector; and keeping an MTP drafter's hidden rows on the device
+  (docs/decisions/0047, round 2). Across rounds 1 and 2 on the Arc Pro B60, Qwen4-35B-A3B q4 prefill rose 46 to 64 %
+  and decode 42 to 60 % (104.5 tok/s plain, 141.2 with MTP k = 2, 103.9 sampled at T = 1), Qwen4 q8 on two cards rose
+  58 to 67 % (106.8 with MTP), Qwen3.5-4B q4 decode rose 22 to 39 %, and Qwen3.8-27B Q8_0 with DFlash 2 rose 18 to
+  25 %.
 - The vendored libraries in `third_party/` and their licences: `third_party/README.md`.
 
 ## More

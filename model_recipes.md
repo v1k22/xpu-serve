@@ -1926,6 +1926,11 @@ xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU.0 --ctx 16
 - **Another table** (`--ple`, llama.cpp's option): a file of the table alone, such as the repository's
   `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`, imported in place of the quant's own (which must still be on disk: a
   split file is read whole). `xpu-serve serve <quant>-00001-of-00002.gguf --ple <table> --device GPU --ctx 2048`.
+- Speed after rounds 1 and 2 of the SYCL kernel work (docs/decisions/0047, main 1e237d7, `bench`): UD-IQ4_XS on one
+  Arc Pro B60 prefills 2,233 tok/s at 2,048 tokens (1,822 before) and decodes 69 to 72 tok/s plain (55 to 57), 103
+  with `--spec mtp --spec-k 2` (78); Q8_0 on two B60s prefills 2,788 tok/s at 2,048 tokens (2,026) and decodes 70 to
+  73 tok/s plain (41 to 50), 104 with MTP k = 2 (58). Our own q8 pack on two B60s prefills 3,140 tok/s at 2,048
+  tokens (2,127) and decodes 72 to 76 tok/s plain (45 to 46), 107 with MTP k = 2 (65).
 - Thinking, tools and sampling as in [Qwen4-35B-A3B](#qwen4-35b-a3b): the pack's tokenizer_config.json names
   `Qwen4Tokenizer`, so prompts are the reference's encoding (the file's Jinja template is kept but not used).
 - The MTP block in the file drafts (`--spec mtp --spec-k 2`: 57 → 82 tok/s, measured with the q4 pack in

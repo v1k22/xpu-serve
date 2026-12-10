@@ -763,6 +763,50 @@ k = 7 or 16 rows at k = 15) hit three gaps on our SYCL backend:
 
 ## Measured
 
+### End to end, rounds 1 and 2 together (2026-12-10)
+
+One Arc Pro B60 (two-card models: both, the pipeline split), the b60 container, `xpu-serve bench` through the same
+script (`e2e.sh`, kept outside the repo) in one session: baseline main 6b8b504 (before the family folders), round-1
+end 39f88fe, and round-2 end 1e237d7 (run twice as r2, base, r1, r2; each r2 cell the mean of the two runs, each run
+the mean of warm runs 1 and 2 of 3). prefill tok/s / decode tok/s:
+
+| case | baseline 6b8b504 | round 1 (39f88fe) | round 2 (1e237d7) | prefill vs base | decode vs base |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B q4, prompt 512 (ctx 4096, 128 gen) | 2,252 / 69.2 | 3,204 / 78.6 | 3,298 / 104.5 | +46 % | +51 % |
+| Qwen4-35B-A3B q4, prompt 2,048 | 2,403 / 68.8 | 3,692 / 71.8 | 3,783 / 97.9 | +57 % | +42 % |
+| Qwen4-35B-A3B q4, prompt 16,384 | 2,309 / 65.3 | 3,377 / 76.2 | 3,446 / 97.1 | +49 % | +49 % |
+| Qwen4-35B-A3B q4, six chat prompts, plain | 927 / 70.5 | 956 / 79.6 | 1,091 / 104.7 | +18 % | +49 % |
+| Qwen4-35B-A3B q4, six chat prompts, MTP k = 2 | 830 / 91.6 | 910 / 109.2 | 1,044 / 141.2 | +26 % | +54 % |
+| Qwen4-35B-A3B q4, three 16K prompts, MTP k = 2 | 1,885 / 83.8 | 2,600 / 97.3 | 3,095 / 134.4 | +64 % | +60 % |
+| Qwen3.5-4B q4, prompt 512 | 4,219 / 92.9 | 5,024 / 105.1 | 5,116 / 122.2 | +21 % | +32 % |
+| Qwen3.5-4B q4, prompt 2,048 | 4,537 / 94.8 | 5,642 / 103.0 | 5,783 / 120.4 | +27 % | +27 % |
+| Qwen3.5-4B q4, prompt 16,384 | 3,607 / 76.7 | 4,975 / 92.0 | 5,084 / 106.5 | +41 % | +39 % |
+| Qwen3.5-4B q4, six chat prompts, plain | 1,553 / 100.0 | 1,688 / 104.0 | 1,771 / 121.7 | +14 % | +22 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 512 | 757 / 13.6 | 835 / 13.9 | 844 / 14.3 | +11 % | +5 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 2,048 | 887 / 13.5 | 1,005 / 13.9 | 1,030 / 14.3 | +16 % | +6 % |
+| Qwen3.8-27B Q8_0 GGUF, two B60s, prompt 16,384 | 770 / 12.6 | 931 / 13.4 | 947 / 13.9 | +23 % | +10 % |
+
+Additional formats and drafters in the same session (baseline 6b8b504 against round-2 end 1e237d7; two-card runs
+with `SYCL_UR_USE_LEVEL_ZERO_V2=0`):
+
+| case | baseline 6b8b504 | round 2 (1e237d7) | prefill vs base | decode vs base |
+|---|---|---|---|---|
+| Qwen4-35B-A3B q4, chat T=1 plain / MTP k = 2 (seed 7) | (no flag) | 1,093 / 103.9 ; 1,043 / 137.5 | | greedy speed |
+| Qwen4-35B-A3B q4, chat T=0.8 top-k 40 MTP k = 2 | (no flag) | 1,041 / 136.8 | | |
+| Qwen4-35B-A3B UD-IQ4_XS GGUF, 1xB60, prompt 2,048 | 1,822 / 55.0 | 2,233 / 68.7 | +23 % | +25 % |
+| Qwen4-35B-A3B UD-IQ4_XS GGUF, 1xB60, chat plain / MTP | 523 / 56.8 ; 488 / 77.5 | 554 / 71.8 ; 538 / 102.8 | +6 / +10 % | +26 / +33 % |
+| Qwen4-35B-A3B q8 pack, 2xB60, prompt 2,048 | 2,127 / 45.6 | 3,140 / 72.2 | +48 % | +58 % |
+| Qwen4-35B-A3B q8 pack, 2xB60, chat plain / MTP k = 2 | 765 / 45.3 ; 645 / 64.9 | 880 / 75.5 ; 785 / 106.8 | +15 / +22 % | +67 / +65 % |
+| Qwen4-35B-A3B Q8_0 GGUF, 2xB60, prompt 2,048 | 2,026 / 50.0 | 2,788 / 70.0 | +38 % | +40 % |
+| Qwen4-35B-A3B Q8_0 GGUF, 2xB60, chat plain / MTP k = 2 | 703 / 40.7 ; 618 / 58.1 | 806 / 73.0 ; 762 / 103.8 | +15 / +23 % | +79 / +79 % |
+| Qwen3.8-27B Q8_0 + DFlash 2 q4, 2xB60, six chat prompts | 252 / 41.2 (3.92/ver) | 266 / 48.6 (3.92/ver) | +6 % | +18 % |
+| Qwen3.8-27B Q8_0 + DFlash 2 q4, 2xB60, prompt 2,048 | 824 / 77.7 (7.94/ver) | 949 / 97.2 (7.94/ver) | +15 % | +25 % |
+
+Final gates of main 1e237d7 on the B60: CPU suite 842 / 842; device suites 157 / 157 at f16 and 157 / 157 at f32;
+KL of Qwen4 q4 from fp32 (`perplexity --kl-base`, wiki512) 0.10094 +- 0.00498 (perplexity 6.929, same top token
+86.76 %) against baseline 0.09893 +- 0.00477 (perplexity 6.954, same top token 86.76 %), within noise.
+
+
 ### End to end, the six adoptions together (2026-12-09)
 
 One Arc Pro B60 (Qwen3.8-27B: both, the pipeline split), the b60 container, `xpu-serve bench` through the same

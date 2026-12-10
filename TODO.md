@@ -561,6 +561,16 @@ Everything that does not depend on a GPU backend. All tests run on the CPU refer
       `spec::draft_step_tokens` (a prefill chunk for a drafter that keeps its own KV: it catches up on a chunk's pairs
       in one run). At `--ctx 71680` the build before failed at 65,538 tokens and this one runs; at 75,776 the one
       before failed halfway into the prompt and this one refuses the context at load ("at most 72704 tokens fit")
+- [x] Block drafters (DFlash / DFlash 2 / DSpine, docs/decisions/0047, round 2, 2026-12-10): multi-row head_dim <=
+      128 attention on `flash_attention` (8 rows 472 to 67 us on B60, 459 to 107 on B390), fused `dflash_selector` and
+      `pair_dot` (18 us, faster than Xenithium), one-bit head shortlist with XMX `sign_matmul` and fused `gather_dot`
+      (`--draft-shortlist 256`, zero acceptance loss). Real DFlash 2 block pass 9.49 to 4.83 ms; Qwen3.8-27B Q8_0 +
+      DFlash 2 q4 decode +18 to +25 % vs baseline (41.2 to 48.6 chat, 77.7 to 97.2 at 2K)
+- [x] Round 1 + Round 2 final validation (docs/decisions/0047, 2026-12-10, 6b8b504 -> 1e237d7): CPU 842 / 842, B60
+      device suites 157 / 157 (f16 and f32), Qwen4 KL 0.10094 (0.09893 base). Qwen4 q4 +46 to +64 % prefill, +42 to
+      +60 % decode (104.5 plain, 141.2 MTP k = 2, 103.9 sampled T = 1); Qwen4 q8 (2xB60) +58 to +67 % decode (106.8
+      MTP); Qwen4 UD-IQ4_XS +25 to +33 % decode; Qwen4 Q8_0 (2xB60) +40 to +79 % decode; Qwen3.5-4B q4 +22 to +39 %
+      decode; Qwen3.8-27B Q8_0 (2xB60) +11 to +23 % prefill, +18 to +25 % with DFlash 2
 - [ ] Qwen4: q8 is 40 times as far from fp32 as Qwen3-8B's (KL 0.024 against 0.0006), transformers too: which
       weights a q4 pack should keep at q8 when a card has room (the n-gram key and value projections moved the last
       logits most per byte when rounded alone)
