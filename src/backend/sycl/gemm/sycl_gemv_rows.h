@@ -63,6 +63,54 @@ inline void quant_rows_dot_of(const WeightOf& weight_of, const int64_t (&rows)[R
     const int shift = sycl::ctz(group);
     for (int64_t k0 = k_lo + static_cast<int64_t>(lane) * kChunk; k0 < k_hi; k0 += kSubGroup * kChunk) {
         const int64_t g = pow2 ? static_cast<int32_t>(k0) >> shift : static_cast<int32_t>(k0) / group;
+        if constexpr (M == 1) {
+            // Single input row: stream each row's codes straight into FMA without materializing wv[R][kChunk]
+            // (at R = 4, kChunk = 32, wv alone would hold 128 floats per lane).
+            float xv[kChunk];
+            const auto* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xs[0] + k0);
+            float xsum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < kChunk / 4; ++i) {
+                sycl::vec<float, 4> v = xp[i];
+                if constexpr (AWQ) {
+                    v *= reinterpret_cast<const sycl::vec<float, 4>*>(w.input_scales + k0)[i];
+                }
+                xv[4 * i + 0] = v[0];
+                xv[4 * i + 1] = v[1];
+                xv[4 * i + 2] = v[2];
+                xv[4 * i + 3] = v[3];
+                if constexpr (Q4) xsum += (v[0] + v[1]) + (v[2] + v[3]);
+            }
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const QuantWeight& wr = weight_of(r);
+                const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(wr.codes + rows[r] * row_bytes +
+                                                                                     (Q4 ? k0 / 2 : k0));
+                const float sc = static_cast<float>(wr.scales[rows[r] * groups + g]);
+                const float bi = QC == QuantCode::Q4 ? static_cast<float>(wr.biases[rows[r] * groups + g])
+                                                     : (Q4 ? -8.0f * sc : 0.0f);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < kWords; ++i) {
+                    const uint32_t u = c[i];
+                    if constexpr (Q4) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j)
+                            dot = sycl::fma(q4_unit(u, j), xv[8 * i + j], dot);
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u >> (8 * j))), xv[4 * i + j], dot);
+                    }
+                }
+                if constexpr (Q4) {
+                    acc[r][0] = sycl::fma(16.0f * sc, dot, sycl::fma(bi - 16.0f * sc, xsum, acc[r][0]));
+                } else {
+                    acc[r][0] = sycl::fma(sc, dot, acc[r][0]);
+                }
+            }
+            continue;
+        }
         float wv[R][kChunk];
         float s[R];
         float b[R];

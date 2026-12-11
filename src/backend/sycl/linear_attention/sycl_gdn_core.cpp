@@ -71,7 +71,9 @@ struct GdnCore {
     CoreSlm at;
     sycl::local_accessor<float, 1> slm;
 
-    auto get(syclex::properties_tag) const { return syclex::properties{syclex::sub_group_size<kSubGroup>}; }
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<128>};
+    }
 
     void operator()(sycl::nd_item<1> it) const {
         const sycl::sub_group sg = it.get_sub_group();
@@ -142,12 +144,26 @@ struct GdnCore {
         if (a.wa != nullptr) {
             const half* wa = a.wa + hs * a.hidden;
             const half* wb = a.wb + hs * a.hidden;
+            const bool vec4 = (a.hidden % 4 == 0) && (reinterpret_cast<uintptr_t>(a.ab_x) % 16 == 0) &&
+                              (reinterpret_cast<uintptr_t>(wa) % 8 == 0) &&
+                              (reinterpret_cast<uintptr_t>(wb) % 8 == 0);
             for (int64_t t = 0; t < tokens; ++t) {
                 const float* xr = a.ab_x + t * a.hidden;
                 float pa = 0.0f, pb = 0.0f;
-                for (int64_t k = item; k < a.hidden; k += kItems) {
-                    pa += xr[k] * static_cast<float>(wa[k]);
-                    pb += xr[k] * static_cast<float>(wb[k]);
+                if (vec4) {
+                    for (int64_t k = static_cast<int64_t>(item) * 4; k < a.hidden; k += kItems * 4) {
+                        const F4 xv = *reinterpret_cast<const F4*>(xr + k);
+                        const F4 av = reinterpret_cast<const sycl::vec<half, 4>*>(wa + k)->template convert<float>();
+                        const F4 bv = reinterpret_cast<const sycl::vec<half, 4>*>(wb + k)->template convert<float>();
+                        const F4 ap = xv * av, bp = xv * bv;
+                        pa += (ap[0] + ap[1]) + (ap[2] + ap[3]);
+                        pb += (bp[0] + bp[1]) + (bp[2] + bp[3]);
+                    }
+                } else {
+                    for (int64_t k = item; k < a.hidden; k += kItems) {
+                        pa += xr[k] * static_cast<float>(wa[k]);
+                        pb += xr[k] * static_cast<float>(wb[k]);
+                    }
                 }
                 pa = sycl::reduce_over_group(sg, pa, sycl::plus<float>());
                 pb = sycl::reduce_over_group(sg, pb, sycl::plus<float>());

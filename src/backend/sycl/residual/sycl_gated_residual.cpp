@@ -256,9 +256,253 @@ void up_mix_parts(sycl::queue& q, const float* down, float a, const QuantWeight&
     up_mix_rows_t<QC, MR, 1>(q, down, a, w, normed, out, m, d, rank, scale);
 }
 
+inline float q4_unit(uint32_t word, int j) {  // 1 + (nibble j of word) / 16
+    const uint32_t m = 4 * j <= 19 ? word << (19 - 4 * j) : word >> (4 * j - 19);
+    return sycl::bit_cast<float>((m & 0x00780000u) | 0x3F800000u);
+}
+
+// Single-row coalesced SIMT gated_up_mix (m == 1, rank a multiple of 256): each sub-group owns one output column across
+// all kStreams streams, lanes striding rank in contiguous 16-element chunks (8 bytes of q4 / 16 bytes of q8 per lane =
+// 128 / 256 contiguous bytes per sub-group, no SLM, no barrier, 128 registers).
+constexpr int kUpSimtSgs = 8;
+
+template <QuantCode QC, bool kSingleStep>
+struct UpMixSimt1Kernel {
+    static constexpr bool Q4 = quant_nibbles(QC);
+    static constexpr int kChunk = 16;  // columns per lane (inside any group >= 32)
+    static constexpr int kWords = Q4 ? 2 : 4;
+    static constexpr int64_t kStepCols = kLanes * kChunk;
+
+    const float* down;
+    float a;
+    QuantWeight w;
+    const float* normed;
+    float* out;
+    int64_t d, rank;
+    int group_shift;
+    float scale;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kLanes>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int64_t col = static_cast<int64_t>(it.get_group(0)) * kUpSimtSgs + sgid;
+        const int64_t cols = kSingleStep ? kStepCols : rank;
+        const int64_t groups = cols >> group_shift;
+        const int64_t row_bytes = Q4 ? cols / 2 : cols;
+        if constexpr (kSingleStep) {
+            const int64_t k0 = static_cast<int64_t>(lane) * kChunk;
+            const int64_t g = k0 >> group_shift;
+            float xv[kChunk];
+            const auto* dp = reinterpret_cast<const sycl::vec<float, 4>*>(down + k0);
+            float xsum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < kChunk / 4; ++i) {
+                const sycl::vec<float, 4> v = dp[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float s = Elem::silu(a * v[j]);
+                    xv[4 * i + j] = s;
+                    if constexpr (Q4) xsum += s;
+                }
+            }
+            float mix = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < kStreams; ++st) {
+                const int64_t row = st * d + col;
+                const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(w.codes + row * row_bytes +
+                                                                                     (Q4 ? k0 / 2 : k0));
+                const float sc = static_cast<float>(w.scales[row * groups + g]);
+                const float bi = QC == QuantCode::Q4 ? static_cast<float>(w.biases[row * groups + g])
+                                                     : (Q4 ? -8.0f * sc : 0.0f);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < kWords; ++i) {
+                    const uint32_t u = c[i];
+                    if constexpr (Q4) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dot = sycl::fma(q4_unit(u, j), xv[8 * i + j], dot);
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u >> (8 * j))), xv[4 * i + j], dot);
+                    }
+                }
+                const float part = Q4 ? sycl::fma(16.0f * sc, dot, (bi - 16.0f * sc) * xsum) : sc * dot;
+                const float u = sycl::reduce_over_group(sg, part, sycl::plus<float>());
+                if (lane == 0) mix += normed[st * d + col] * Elem::sigmoid(u);
+            }
+            if (lane == 0) out[col] = mix * scale;
+            return;
+        }
+        float acc[kStreams] = {};
+        for (int64_t k0 = static_cast<int64_t>(lane) * kChunk; k0 < rank; k0 += kStepCols) {
+            const int64_t g = k0 >> group_shift;
+            float xv[kChunk];
+            const auto* dp = reinterpret_cast<const sycl::vec<float, 4>*>(down + k0);
+            float xsum = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < kChunk / 4; ++i) {
+                const sycl::vec<float, 4> v = dp[i];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float s = Elem::silu(a * v[j]);
+                    xv[4 * i + j] = s;
+                    if constexpr (Q4) xsum += s;
+                }
+            }
+            #pragma unroll
+            for (int st = 0; st < kStreams; ++st) {
+                const int64_t row = st * d + col;
+                const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(w.codes + row * row_bytes +
+                                                                                     (Q4 ? k0 / 2 : k0));
+                const float sc = static_cast<float>(w.scales[row * groups + g]);
+                const float bi = QC == QuantCode::Q4 ? static_cast<float>(w.biases[row * groups + g])
+                                                     : (Q4 ? -8.0f * sc : 0.0f);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < kWords; ++i) {
+                    const uint32_t u = c[i];
+                    if constexpr (Q4) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dot = sycl::fma(q4_unit(u, j), xv[8 * i + j], dot);
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u >> (8 * j))), xv[4 * i + j], dot);
+                    }
+                }
+                if constexpr (Q4) {
+                    acc[st] = sycl::fma(16.0f * sc, dot, sycl::fma(bi - 16.0f * sc, xsum, acc[st]));
+                } else {
+                    acc[st] = sycl::fma(sc, dot, acc[st]);
+                }
+            }
+        }
+        float mix = 0.0f;
+        #pragma unroll
+        for (int st = 0; st < kStreams; ++st) {
+            const float u = sycl::reduce_over_group(sg, acc[st], sycl::plus<float>());
+            if (lane == 0) mix += normed[st * d + col] * Elem::sigmoid(u);
+        }
+        if (lane == 0) out[col] = mix * scale;
+    }
+};
+
+// Single-row half-subgroup SIMT gated_up_mix (m == 1, rank == 256, d a multiple of 32): lanes 0..7 and 8..15 each
+// handle one output column (32 contiguous columns of K = 16 bytes of q4 / 32 bytes of q8 per lane, one exact group),
+// processing 2 pairs (4 columns) per sub-group so silu(a * down) runs once per 4 columns and 512 sub-groups cover
+// d = 2,048 in a single wave with zero SLM and zero barriers (128 registers).
+constexpr int kUpHalfSgs = 8;
+constexpr int kUpHalfRc = 2;
+
+template <QuantCode QC>
+struct UpMixHalf1Kernel {
+    static constexpr bool Q4 = quant_nibbles(QC);
+    static constexpr int kChunk = 32;  // 8 lanes * 32 = 256 columns
+    static constexpr int kWords = Q4 ? 4 : 8;
+
+    const float* down;
+    float a;
+    QuantWeight w;
+    const float* normed;
+    float* out;
+    int64_t d;
+    int group_shift;
+    float scale;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kLanes>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int hl = lane & 7;
+        const int hid = lane >> 3;
+        const int64_t col_base =
+            (static_cast<int64_t>(it.get_group(0)) * kUpHalfSgs + sgid) * (2 * kUpHalfRc);
+        const int64_t k0 = static_cast<int64_t>(hl) * kChunk;
+        const int64_t g = k0 >> group_shift;
+        const int64_t groups = 256 >> group_shift;
+        const int64_t row_bytes = Q4 ? 128 : 256;
+        float xv[kChunk];
+        const auto* dp = reinterpret_cast<const sycl::vec<float, 4>*>(down + k0);
+        float xsum = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < kChunk / 4; ++i) {
+            const sycl::vec<float, 4> v = dp[i];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float s = Elem::silu(a * v[j]);
+                xv[4 * i + j] = s;
+                if constexpr (Q4) xsum += s;
+            }
+        }
+        #pragma unroll
+        for (int rc = 0; rc < kUpHalfRc; ++rc) {
+            const int64_t col = col_base + 2 * rc + hid;
+            float mix = 0.0f;
+            #pragma unroll
+            for (int st = 0; st < kStreams; ++st) {
+                const int64_t row = st * d + col;
+                const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(w.codes + row * row_bytes +
+                                                                                     (Q4 ? k0 / 2 : k0));
+                const float sc = static_cast<float>(w.scales[row * groups + g]);
+                const float bi = QC == QuantCode::Q4 ? static_cast<float>(w.biases[row * groups + g])
+                                                     : (Q4 ? -8.0f * sc : 0.0f);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < kWords; ++i) {
+                    const uint32_t u = c[i];
+                    if constexpr (Q4) {
+                        #pragma unroll
+                        for (int j = 0; j < 8; ++j) dot = sycl::fma(q4_unit(u, j), xv[8 * i + j], dot);
+                    } else {
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j)
+                            dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u >> (8 * j))), xv[4 * i + j], dot);
+                    }
+                }
+                float part = Q4 ? sycl::fma(16.0f * sc, dot, (bi - 16.0f * sc) * xsum) : sc * dot;
+                part += sycl::permute_group_by_xor(sg, part, 4);
+                part += sycl::permute_group_by_xor(sg, part, 2);
+                part += sycl::permute_group_by_xor(sg, part, 1);
+                if (hl == 0) mix += normed[st * d + col] * Elem::sigmoid(part);
+            }
+            if (hl == 0) out[col] = mix * scale;
+        }
+    }
+};
+
 template <QuantCode QC>
 void up_mix_decode(sycl::queue& q, const float* down, float a, const QuantWeight& w, const float* normed, float* out,
                    int64_t m, int64_t d, int64_t rank, float scale) {
+    if (m == 1 && rank == 256 && d % (kUpHalfSgs * 2 * kUpHalfRc) == 0 && aligned(down, 16)) {
+        const size_t wgs = static_cast<size_t>(d / (kUpHalfSgs * 2 * kUpHalfRc));
+        constexpr size_t local = kUpHalfSgs * kLanes;
+        syclex::nd_launch(q, sycl::nd_range<1>(wgs * local, local),
+                          UpMixHalf1Kernel<QC>{down, a, w, normed, out, d, log2_group(w.group), scale});
+        return;
+    }
+    if (m == 1 && rank % (kLanes * 16) == 0 && aligned(down, 16)) {
+        const size_t wgs = static_cast<size_t>(d / kUpSimtSgs);
+        constexpr size_t local = kUpSimtSgs * kLanes;
+        if (rank == kLanes * 16) {
+            syclex::nd_launch(q, sycl::nd_range<1>(wgs * local, local),
+                              UpMixSimt1Kernel<QC, true>{down, a, w, normed, out, d, rank, log2_group(w.group), scale});
+        } else {
+            syclex::nd_launch(q, sycl::nd_range<1>(wgs * local, local),
+                              UpMixSimt1Kernel<QC, false>{down, a, w, normed, out, d, rank, log2_group(w.group),
+                                                          scale});
+        }
+        return;
+    }
     if (m == 1) return up_mix_parts<QC, 1>(q, down, a, w, normed, out, m, d, rank, scale);
     if (m == 2) return up_mix_parts<QC, 2>(q, down, a, w, normed, out, m, d, rank, scale);
     if (m <= 4) return up_mix_parts<QC, 4>(q, down, a, w, normed, out, m, d, rank, scale);
@@ -698,9 +942,171 @@ bool gated_down_fits(const QuantGemvPart* parts, int count, const GatedDense* de
     return n <= kGatedDownMaxN;
 }
 
+// Single-row fused gated_down + inject SIMT kernel (m == 1, count == 1): each of the first ceil(n / 4) work-groups
+// computes 4 quantized rows split across 8 sub-groups along K (reduced in local memory, zero global scratch); each of
+// the remaining dense.n work-groups computes one f16 inject row over the same x in the same launch. 128 registers.
+constexpr int kDown1Rows = 4;
+constexpr int kDown1Ks = 8;
+
+template <QuantCode QC, bool kTwoSteps>
+struct GatedDown1Kernel {
+    static constexpr bool Q4 = quant_nibbles(QC);
+    static constexpr int kChunk = Q4 ? 32 : 16;
+    static constexpr int kWords = 4;
+    static constexpr int kStride = kLanes * kChunk;
+    static constexpr int kDenseStride = kLanes * 8;
+    static constexpr int64_t kFixedK = kTwoSteps ? static_cast<int64_t>(kDown1Ks) * 2 * kStride : 0;
+
+    const float* x;
+    QuantWeight w;
+    float* y;
+    int64_t n, k, q4_wgs, k_slice, k_slice_d;
+    int group_shift;
+    const half* dense_w;  // null: no inject
+    float* dense_y;
+    sycl::local_accessor<float, 1> slm;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kLanes>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const auto wg = static_cast<int64_t>(it.get_group(0));
+        const int64_t kk = kTwoSteps ? kFixedK : k;
+        if (wg < q4_wgs) {
+            const int64_t row0 = wg * kDown1Rows;
+            const int64_t groups = kk >> group_shift;
+            const int64_t row_bytes = Q4 ? kk / 2 : kk;
+            int64_t rr[kDown1Rows];
+            #pragma unroll
+            for (int r = 0; r < kDown1Rows; ++r) rr[r] = std::min<int64_t>(row0 + r, n - 1);
+            float acc[kDown1Rows] = {};
+            const auto step = [&](int64_t k0) {
+                const int64_t g = k0 >> group_shift;
+                float xv[kChunk];
+                const auto* xp = reinterpret_cast<const sycl::vec<float, 4>*>(x + k0);
+                float xsum = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < kChunk / 4; ++i) {
+                    const sycl::vec<float, 4> v = xp[i];
+                    xv[4 * i + 0] = v[0];
+                    xv[4 * i + 1] = v[1];
+                    xv[4 * i + 2] = v[2];
+                    xv[4 * i + 3] = v[3];
+                    if constexpr (Q4) xsum += (v[0] + v[1]) + (v[2] + v[3]);
+                }
+                #pragma unroll
+                for (int r = 0; r < kDown1Rows; ++r) {
+                    const auto c = *reinterpret_cast<const sycl::vec<uint32_t, kWords>*>(w.codes + rr[r] * row_bytes +
+                                                                                         (Q4 ? k0 / 2 : k0));
+                    const float sc = static_cast<float>(w.scales[rr[r] * groups + g]);
+                    const float bi = QC == QuantCode::Q4 ? static_cast<float>(w.biases[rr[r] * groups + g])
+                                                         : (Q4 ? -8.0f * sc : 0.0f);
+                    float dot = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < kWords; ++i) {
+                        const uint32_t u = c[i];
+                        if constexpr (Q4) {
+                            #pragma unroll
+                            for (int j = 0; j < 8; ++j) dot = sycl::fma(q4_unit(u, j), xv[8 * i + j], dot);
+                        } else {
+                            #pragma unroll
+                            for (int j = 0; j < 4; ++j)
+                                dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u >> (8 * j))), xv[4 * i + j],
+                                                dot);
+                        }
+                    }
+                    if constexpr (Q4) {
+                        acc[r] = sycl::fma(16.0f * sc, dot, sycl::fma(bi - 16.0f * sc, xsum, acc[r]));
+                    } else {
+                        acc[r] = sycl::fma(sc, dot, acc[r]);
+                    }
+                }
+            };
+            if constexpr (kTwoSteps) {
+                const int64_t k_lo = static_cast<int64_t>(sgid) * (2 * kStride);
+                step(k_lo + static_cast<int64_t>(lane) * kChunk);
+                step(k_lo + kStride + static_cast<int64_t>(lane) * kChunk);
+            } else {
+                const int64_t k_lo = std::min(kk, sgid * k_slice);
+                const int64_t k_hi = std::min(kk, k_lo + k_slice);
+                for (int64_t k0 = k_lo + static_cast<int64_t>(lane) * kChunk; k0 < k_hi; k0 += kStride) step(k0);
+            }
+            #pragma unroll
+            for (int r = 0; r < kDown1Rows; ++r) {
+                const float sum = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+                if (lane == 0) slm[sgid * kDown1Rows + r] = sum;
+            }
+            sycl::group_barrier(it.get_group());
+            if (sgid == 0 && lane < kDown1Rows && row0 + lane < n) {
+                float tot = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < kDown1Ks; ++s) tot += slm[s * kDown1Rows + lane];
+                y[row0 + lane] = tot;
+            }
+            return;
+        }
+        const int64_t row = wg - q4_wgs;
+        const int64_t k_lo =
+            kTwoSteps ? static_cast<int64_t>(sgid) * (kFixedK / kDown1Ks) : std::min(kk, sgid * k_slice_d);
+        const int64_t k_hi = kTwoSteps ? k_lo + (kFixedK / kDown1Ks) : std::min(kk, k_lo + k_slice_d);
+        float acc = 0.0f;
+        for (int64_t k0 = k_lo + static_cast<int64_t>(lane) * 8; k0 < k_hi; k0 += kDenseStride) {
+            const sycl::vec<float, 8> xv = *reinterpret_cast<const sycl::vec<float, 8>*>(x + k0);
+            const sycl::vec<float, 8> wv =
+                reinterpret_cast<const sycl::vec<half, 8>*>(dense_w + row * kk + k0)->template convert<float>();
+            const sycl::vec<float, 8> p = wv * xv;
+            acc += ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+        }
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) slm[sgid] = sum;
+        sycl::group_barrier(it.get_group());
+        if (sgid == 0 && lane == 0) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < kDown1Ks; ++s) tot += slm[s];
+            dense_y[row] = tot;
+        }
+    }
+};
+
+template <QuantCode QC>
+void gated_down_1_t(sycl::queue& q, const float* x, const QuantGemvPart& part, const GatedDense* dense, int64_t k) {
+    using K0 = GatedDown1Kernel<QC, false>;
+    using K2 = GatedDown1Kernel<QC, true>;
+    const int64_t q4_wgs = ceil_div(part.n, kDown1Rows);
+    const int64_t wgs = q4_wgs + (dense != nullptr ? dense->n : 0);
+    const int64_t k_slice = ceil_div(ceil_div(k, kDown1Ks), K0::kStride) * K0::kStride;
+    const int64_t k_slice_d = ceil_div(ceil_div(k, kDown1Ks), K0::kDenseStride) * K0::kDenseStride;
+    const int shift = log2_group(part.w.group);
+    const half* dw = dense != nullptr ? dense->w : nullptr;
+    float* dy = dense != nullptr ? dense->y : nullptr;
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(kDown1Ks * kDown1Rows), h);
+        constexpr size_t local = kDown1Ks * kLanes;
+        if (k == K2::kFixedK) {
+            syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                              K2{x, part.w, part.y, part.n, k, q4_wgs, k_slice, k_slice_d, shift, dw, dy, slm});
+        } else {
+            syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                              K0{x, part.w, part.y, part.n, k, q4_wgs, k_slice, k_slice_d, shift, dw, dy, slm});
+        }
+    });
+}
+
+bool gated_down_decode_fits(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t k) {
+    if (count != 1 || !gated_down_fits(parts, count, dense, k)) return false;
+    const int64_t stride = kLanes * (parts[0].w.q4 ? 32 : 16);
+    return k % stride == 0;
+}
+
 size_t gated_down_scratch(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t m, int64_t k,
                           int64_t compute_units) {
     (void)dense;  // its own launch sums in local memory
+    if (m == 1) return 0;
     const int64_t k_parts = down_k_parts(m, k, compute_units);
     if (k_parts == 1) return 0;
     int64_t n = 0;
@@ -711,6 +1117,15 @@ size_t gated_down_scratch(const QuantGemvPart* parts, int count, const GatedDens
 template <typename X>
 void gated_down(sycl::queue& q, Scratch& scratch, const X* x, const QuantGemvPart* parts, int count,
                 const GatedDense* dense, int64_t m, int64_t k, int64_t compute_units) {
+    if (m == 1) {
+        if constexpr (std::is_same_v<X, float>) {
+            XS_CHECK(gated_down_decode_fits(parts, count, dense, k) && aligned(x, 32),
+                     "gated_down: single-row launch takes a shape or alignment it does not handle");
+            quant_dispatch(parts[0].w, [&]<QuantCode QC, bool AWQ>() { gated_down_1_t<QC>(q, x, parts[0], dense, k); });
+            return;
+        }
+        fail("gated_down: f16 input at m == 1");
+    }
     XS_CHECK(gated_down_fits(parts, count, dense, k) && aligned(x, 64),
              "gated_down: weights or a shape it does not take");
     DownParts dp;

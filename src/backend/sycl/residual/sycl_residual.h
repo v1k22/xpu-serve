@@ -104,6 +104,7 @@ struct GatedDense {
     int64_t n = 0;
 };
 bool gated_down_fits(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t k);
+bool gated_down_decode_fits(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t k);
 size_t gated_down_scratch(const QuantGemvPart* parts, int count, const GatedDense* dense, int64_t m, int64_t k,
                           int64_t compute_units);
 template <typename X>

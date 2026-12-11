@@ -1875,3 +1875,48 @@ B390 device selector, shortlist and multi-row attention suites pass.
 - Next for the head (each when measured): the Candidates op's selection (0.1 ms a row: its gather and sort), the
   two-stage head at 3 rows or more (a verify on the matrix-engine GEMV), the argmax at 41 us (theirs 14), and
   penalties from the candidates (a token the history lowers stays among them).
+
+### Arc B390 iGPU and single-row decode tuning (`b390-qwen4-opt`)
+
+On the integrated Arc B390 (`ptl-86`, 12 Xe2 cores, ~115 GB/s unified LPDDR5X, 30.3 GiB RAM), Qwen4-35B-A3B `q4`
+plain decode trailed OpenVINO GenAI PA (INT4 g128, 43.5 / 43.1 / 42.5 tok/s) at 41.0 / 40.8 / 39.8 tok/s because:
+(1) `moe=block` was disabled on integrated GPUs, leaving 40 MoE layers on unfused per-op launches; (2) single-row
+decode kernels still mixed 256-register launches with 128-register ones and materialized `wv[R][kChunk]` in registers;
+and (3) `kTiledLongKRows = 1024` allowed `quant_gemm_tiled` at 1,024 rows on unified memory, where multi-block runs
+can cliff to ~376 tok/s on 2,048-token prefills.
+
+Changes kept (all single-row kernels universal on Xe2; tiled cap scoped to `integrated_gpu`):
+
+- **`moe=block` enabled on integrated GPUs** (`sycl_backend.cpp`) plus a dedicated single-row decode path
+  (`sycl_moe_block.cpp`): `RouteDecode1Kernel` (route + shared gate, no bitmap or atomics), `GateUp1Kernel`, and
+  `DownCombine1Kernel` (fusing down projection and weighted combine directly into `out`, eliminating the `y` scratch
+  and combine launch), all at 128 registers. Cuts 40-layer MoE decode from 8.163 to 6.844 ms/step on B390 (−1.32 ms)
+  and accelerates 512-token prefill via fused MoE GLU + combine (+12.3%).
+- **Single-row 128-register SIMT gated residual** (`sycl_gated_residual.cpp`, `sycl_backend.cpp`): `UpMixHalf1Kernel`
+  (half-subgroup 8 lanes x 32 cols for rank 256, zero SLM, zero barriers) and `UpMixSimt1Kernel` cut `GatedRead+Up`
+  from 1.724 to 1.184 ms/step (−0.54 ms); `GatedDown1Kernel` fuses quantized `down` and f16 `inject` in one launch
+  with local-memory split-K reduction and zero global scratch, cutting `GatedDown + inject` from 1.745 to
+  1.230 ms/step (−0.52 ms).
+- **128-register single-row GEMVs and GDN core** (`sycl_gemv.cpp`, `sycl_gemv_rows.h`, `sycl_gdn_core.cpp`):
+  `GemvDenseKernel` and `GemvQuantSingle1Kernel` / `GemvQuantParts1Kernel` request 128 registers at `M == 1` with no
+  SLM on unsplit single-weight launches (`lm_head`, `out_proj`), `quant_rows_dot_of` streams codes directly into FMA
+  without a `wv[R][kChunk]` register array at `M == 1`, and `GdnCore` runs at 128 registers with vectorized `float4`
+  `a`/`b` dot products (−0.37 ms combined on B390).
+- **Integrated GPU tiled GEMM cap** (`sycl_backend.cpp`): `kTiledLongKRows` lowered from 1,024 to 512 on integrated
+  GPUs so 1,024-row prefill chunks stay on `dequantize + oneMKL` instead of hitting `quant_gemm_tiled`'s unified-memory
+  cliff.
+
+Measured on `ptl-86` (Arc B390, same-session alternated `A1 BASE -> B1 OPT -> A2 BASE -> B2 OPT`, Qwen4-35B-A3B `q4`):
+
+- **Plain (`--spec off`) decode**: short (43t real) **41.1 -> 44.4 tok/s (+8.0%)**, 512t **40.8 -> 44.15 tok/s
+  (+8.2%)**, 2,048t **39.75 -> 42.85 tok/s (+7.8%)** — beating OpenVINO PA (43.5 / 43.1 / 42.5 tok/s) across all three
+  prompts despite the ~25% larger g32 pack. Total profiled decode kernel time drops 25.78 -> 23.06 ms/step (−10.6%),
+  sustaining 101–112 GB/s on major q4 GEMVs and `lm_head`.
+- **Plain prefill**: 512t **466.4 -> 415.2 ms (+12.3%, 1,233 tok/s)**; 2,048t eliminates `main`'s 5.45 s (376 tok/s)
+  cliff (`1,456–1,602 ms` typical at chunk 1,024; `1,418 ms = 1,444 tok/s` at chunk 512).
+- **MTP `k=2` decode**: short **59.4 -> 63.8 tok/s (+7.4%)**, 512t **77.0 -> 81.0 tok/s (+5.2%, same 2.89/verify)**,
+  2,048t **73.45 -> 76.45 tok/s (+4.1%, same 2.82/verify)**; 512t prefill **493.5 -> 441.5 ms (+11.6%)**.
+- **Arc Pro B60 cross-check** (Qwen4-35B-A3B `q4`, 512t / 128g): plain decode **104.4 -> 119.0 tok/s (+14.0%)**,
+  MTP `k=2` **188.6 -> 190.9 tok/s (+1.2%, same 2.89/verify)**, prefill unchanged (`160.1 -> 159.7 ms`).
+- **Gates**: CPU unit suite 842 / 842; B390 GPU device suites 152 / 152 at f16 and 152 / 152 at f32 (excluding
+  `device memory`), including new `Q4 g128` and `Q4_0 g32` gated-branch cases in `device_hc_ops.cpp`.

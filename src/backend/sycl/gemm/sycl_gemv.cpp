@@ -18,6 +18,86 @@ namespace xs::sycl_be {
 namespace {
 
 template <typename W, int M, bool Vec, int KS>
+struct GemvDenseKernel {
+    static constexpr int kSets = kGemvSgPerWg / KS;
+    const float* x;
+    const W* w;
+    float* y;
+    int64_t n, k;
+    sycl::local_accessor<float, 1> partial;
+
+    auto get(syclex::properties_tag) const {
+        if constexpr (M == 1) {
+            return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<128>};
+        } else {
+            return syclex::properties{syclex::sub_group_size<kSubGroup>};
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int set = sgid / KS;
+        const int slice = sgid % KS;
+        const int64_t row0 = (static_cast<int64_t>(it.get_group(0)) * kSets + set) * kGemvRows;
+        int64_t rows[kGemvRows];
+        for (int r = 0; r < kGemvRows; ++r)
+            rows[r] = std::min<int64_t>(row0 + r, n - 1);
+        float acc[kGemvRows][M];
+        for (int r = 0; r < kGemvRows; ++r)
+            for (int mm = 0; mm < M; ++mm)
+                acc[r][mm] = 0.0f;
+        const int64_t first = static_cast<int64_t>(slice) * kSubGroup + lane;  // this lane's first chunk
+        if constexpr (Vec) {
+            for (int64_t k0 = first * 8; k0 < k; k0 += KS * kSubGroup * 8) {
+                sycl::vec<float, 8> wf[kGemvRows];
+                for (int r = 0; r < kGemvRows; ++r) {
+                    const auto wv = *reinterpret_cast<const sycl::vec<W, 8>*>(w + rows[r] * k + k0);
+                    wf[r] = wv.template convert<float>();
+                }
+                for (int mm = 0; mm < M; ++mm) {
+                    const sycl::vec<float, 8> xv = *reinterpret_cast<const sycl::vec<float, 8>*>(x + mm * k + k0);
+                    for (int r = 0; r < kGemvRows; ++r) {
+                        const sycl::vec<float, 8> p = wf[r] * xv;
+                        acc[r][mm] += ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
+                    }
+                }
+            }
+        } else {
+            for (int64_t kk = first; kk < k; kk += KS * kSubGroup) {
+                for (int r = 0; r < kGemvRows; ++r) {
+                    const float wv = static_cast<float>(w[rows[r] * k + kk]);
+                    for (int mm = 0; mm < M; ++mm)
+                        acc[r][mm] += wv * x[mm * k + kk];
+                }
+            }
+        }
+        for (int r = 0; r < kGemvRows; ++r) {
+            for (int mm = 0; mm < M; ++mm) {
+                const float sum = sycl::reduce_over_group(sg, acc[r][mm], sycl::plus<float>());
+                if constexpr (KS == 1) {
+                    if (lane == 0 && row0 + r < n) y[mm * n + row0 + r] = sum;
+                } else if (lane == 0) {
+                    partial[(sgid * kGemvRows + r) * M + mm] = sum;
+                }
+            }
+        }
+        if constexpr (KS > 1) {
+            sycl::group_barrier(it.get_group());
+            if (slice == 0 && lane < kGemvRows * M) {
+                const int r = lane / M;
+                const int mm = lane % M;
+                float sum = 0.0f;
+                for (int j = 0; j < KS; ++j)
+                    sum += partial[((set * KS + j) * kGemvRows + r) * M + mm];
+                if (row0 + r < n) y[mm * n + row0 + r] = sum;
+            }
+        }
+    }
+};
+
+template <typename W, int M, bool Vec, int KS>
 void gemv_t(sycl::queue& q, const float* x, const W* w, float* y, int64_t n, int64_t k) {
     constexpr int kSets = kGemvSgPerWg / KS;
     constexpr int64_t kRowsPerWg = kSets * kGemvRows;
@@ -26,67 +106,7 @@ void gemv_t(sycl::queue& q, const float* x, const W* w, float* y, int64_t n, int
         sycl::local_accessor<float, 1> partial(sycl::range<1>(KS > 1 ? kGemvSgPerWg * kGemvRows * M : 1), h);
         syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(wgs * kGemvSgPerWg * kSubGroup),
                                                kGemvSgPerWg * kSubGroup),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
-            const sycl::sub_group sg = it.get_sub_group();
-            const int lane = static_cast<int>(sg.get_local_linear_id());
-            const int sgid = static_cast<int>(sg.get_group_linear_id());
-            const int set = sgid / KS;
-            const int slice = sgid % KS;
-            const int64_t row0 = (static_cast<int64_t>(it.get_group(0)) * kSets + set) * kGemvRows;
-            int64_t rows[kGemvRows];
-            for (int r = 0; r < kGemvRows; ++r)
-                rows[r] = std::min<int64_t>(row0 + r, n - 1);
-            float acc[kGemvRows][M];
-            for (int r = 0; r < kGemvRows; ++r)
-                for (int mm = 0; mm < M; ++mm)
-                    acc[r][mm] = 0.0f;
-            const int64_t first = static_cast<int64_t>(slice) * kSubGroup + lane;  // this lane's first chunk
-            if constexpr (Vec) {
-                for (int64_t k0 = first * 8; k0 < k; k0 += KS * kSubGroup * 8) {
-                    sycl::vec<float, 8> wf[kGemvRows];
-                    for (int r = 0; r < kGemvRows; ++r) {
-                        const auto wv = *reinterpret_cast<const sycl::vec<W, 8>*>(w + rows[r] * k + k0);
-                        wf[r] = wv.template convert<float>();
-                    }
-                    for (int mm = 0; mm < M; ++mm) {
-                        const sycl::vec<float, 8> xv = *reinterpret_cast<const sycl::vec<float, 8>*>(x + mm * k + k0);
-                        for (int r = 0; r < kGemvRows; ++r) {
-                            const sycl::vec<float, 8> p = wf[r] * xv;
-                            acc[r][mm] += ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]));
-                        }
-                    }
-                }
-            } else {
-                for (int64_t kk = first; kk < k; kk += KS * kSubGroup) {
-                    for (int r = 0; r < kGemvRows; ++r) {
-                        const float wv = static_cast<float>(w[rows[r] * k + kk]);
-                        for (int mm = 0; mm < M; ++mm)
-                            acc[r][mm] += wv * x[mm * k + kk];
-                    }
-                }
-            }
-            for (int r = 0; r < kGemvRows; ++r) {
-                for (int mm = 0; mm < M; ++mm) {
-                    const float sum = sycl::reduce_over_group(sg, acc[r][mm], sycl::plus<float>());
-                    if constexpr (KS == 1) {
-                        if (lane == 0 && row0 + r < n) y[mm * n + row0 + r] = sum;
-                    } else if (lane == 0) {
-                        partial[(sgid * kGemvRows + r) * M + mm] = sum;
-                    }
-                }
-            }
-            if constexpr (KS > 1) {
-                sycl::group_barrier(it.get_group());
-                if (slice == 0 && lane < kGemvRows * M) {
-                    const int r = lane / M;
-                    const int mm = lane % M;
-                    float sum = 0.0f;
-                    for (int j = 0; j < KS; ++j)
-                        sum += partial[((set * KS + j) * kGemvRows + r) * M + mm];
-                    if (row0 + r < n) y[mm * n + row0 + r] = sum;
-                }
-            }
-        });
+                          GemvDenseKernel<W, M, Vec, KS>{x, w, y, n, k, partial});
     });
 }
 
@@ -100,7 +120,157 @@ struct QuantParts {
 };
 
 // Under kQuantSplitRows rows in all a work-group takes R rows, its sub-groups split K (in whole strides of the lanes)
-// and add up in local memory, as gemv_t does.
+// and add up in local memory, as gemv_t does. At M = 1 the kernel asks for 128 registers a thread (higher occupancy
+// and no register-file switch beside adjacent 128-register ops).
+template <QuantCode QC, bool AWQ, int M, int R, int CB>
+struct GemvQuantKernel {
+    const float* x;
+    QuantParts parts;
+    int64_t k, k_slice;
+    bool split;
+    sycl::local_accessor<float, 1> partial;
+
+    auto get(syclex::properties_tag) const {
+        if constexpr (M == 1) {
+            return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<128>};
+        } else {
+            return syclex::properties{syclex::sub_group_size<kSubGroup>};
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const auto wg = static_cast<int64_t>(it.get_group(0));
+        int part = 0;  // uniform across the work-group; selected without indexing the argument arrays
+        for (int j = 1; j < kQuantGemvParts; ++j)
+            part += j < parts.count && wg >= parts.wg_begin[j] ? 1 : 0;
+        QuantWeight w = parts.w[0];
+        float* y = parts.y[0];
+        int64_t n = parts.n[0];
+        int64_t begin = 0;
+        for (int j = 1; j < kQuantGemvParts; ++j) {
+            if (part == j) {
+                w = parts.w[j];
+                y = parts.y[j];
+                n = parts.n[j];
+                begin = parts.wg_begin[j];
+            }
+        }
+        const int64_t row0 = split ? (wg - begin) * R : ((wg - begin) * kQSgPerWg + sgid) * R;
+        const int64_t k_lo = split ? std::min(k, sgid * k_slice) : 0;
+        const int64_t k_hi = std::min(k, k_lo + k_slice);
+        int64_t rows[R];
+        for (int r = 0; r < R; ++r)
+            rows[r] = std::min<int64_t>(row0 + r, n - 1);
+        const float* xs[M];
+        for (int mm = 0; mm < M; ++mm)
+            xs[mm] = x + mm * k;
+        float acc[R][M] = {};
+        quant_rows_dot<QC, AWQ, M, R, CB>(w, rows, xs, lane, k, k_lo, k_hi, acc);
+        for (int r = 0; r < R; ++r) {
+            for (int mm = 0; mm < M; ++mm) {
+                const float sum = sycl::reduce_over_group(sg, acc[r][mm], sycl::plus<float>());
+                if (lane != 0) continue;
+                if (split) {
+                    partial[(sgid * R + r) * M + mm] = sum;
+                } else if (row0 + r < n) {
+                    y[mm * n + row0 + r] = sum;
+                }
+            }
+        }
+        if (split) {
+            sycl::group_barrier(it.get_group());
+            if (sgid == 0 && lane < R * M) {  // a lane per (row, input): R * M <= 16
+                const int r = lane / M;
+                const int mm = lane % M;
+                float sum = 0.0f;
+                for (int j = 0; j < kQSgPerWg; ++j)
+                    sum += partial[(j * R + r) * M + mm];
+                if (row0 + r < n) y[mm * n + row0 + r] = sum;
+            }
+        }
+    }
+};
+
+// Single-row unsplit GEMV (no local memory, no barrier, 128 registers): a single weight (lm_head, out_proj) avoids
+// the QuantParts array and its selection loop, keeping maximum occupancy on integrated GPUs.
+template <QuantCode QC, bool AWQ, int R, int CB>
+struct GemvQuantSingle1Kernel {
+    const float* x;
+    QuantWeight w;
+    float* y;
+    int64_t n, k;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int64_t row0 = (static_cast<int64_t>(it.get_group(0)) * kQSgPerWg + sgid) * R;
+        int64_t rows[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) rows[r] = std::min<int64_t>(row0 + r, n - 1);
+        const float* const xs[1] = {x};
+        float acc[R][1] = {};
+        quant_rows_dot<QC, AWQ, 1, R, CB>(w, rows, xs, lane, k, 0, k, acc);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float sum = sycl::reduce_over_group(sg, acc[r][0], sycl::plus<float>());
+            if (lane == 0 && row0 + r < n) y[row0 + r] = sum;
+        }
+    }
+};
+
+template <QuantCode QC, bool AWQ, int R, int CB>
+struct GemvQuantParts1Kernel {
+    const float* x;
+    QuantParts parts;
+    int64_t k;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const auto wg = static_cast<int64_t>(it.get_group(0));
+        int part = 0;
+        for (int j = 1; j < kQuantGemvParts; ++j)
+            part += j < parts.count && wg >= parts.wg_begin[j] ? 1 : 0;
+        QuantWeight w = parts.w[0];
+        float* y = parts.y[0];
+        int64_t n = parts.n[0];
+        int64_t begin = 0;
+        for (int j = 1; j < kQuantGemvParts; ++j) {
+            if (part == j) {
+                w = parts.w[j];
+                y = parts.y[j];
+                n = parts.n[j];
+                begin = parts.wg_begin[j];
+            }
+        }
+        const int64_t row0 = ((wg - begin) * kQSgPerWg + sgid) * R;
+        int64_t rows[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) rows[r] = std::min<int64_t>(row0 + r, n - 1);
+        const float* const xs[1] = {x};
+        float acc[R][1] = {};
+        quant_rows_dot<QC, AWQ, 1, R, CB>(w, rows, xs, lane, k, 0, k, acc);
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float sum = sycl::reduce_over_group(sg, acc[r][0], sycl::plus<float>());
+            if (lane == 0 && row0 + r < n) y[row0 + r] = sum;
+        }
+    }
+};
+
 template <QuantCode QC, bool AWQ, int M>
 void gemv_quant_t(sycl::queue& q, const float* x, QuantParts parts, int64_t k) {
     using Shape = QuantGemvShape<quant_nibbles(QC), M, AWQ>;
@@ -115,64 +285,24 @@ void gemv_quant_t(sycl::queue& q, const float* x, QuantParts parts, int64_t k) {
     for (int j = 0; j < kQuantGemvParts; ++j)
         parts.wg_begin[j + 1] = parts.wg_begin[j] + (j < parts.count ? ceil_div(parts.n[j], wg_rows) : 0);
     const int64_t wgs = parts.wg_begin[parts.count];
+    constexpr size_t local = kQSgPerWg * kSubGroup;
+    if constexpr (M == 1) {
+        if (!split) {
+            if (parts.count == 1) {
+                syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                                  GemvQuantSingle1Kernel<QC, AWQ, R, Shape::kBytes>{x, parts.w[0], parts.y[0],
+                                                                                    parts.n[0], k});
+            } else {
+                syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                                  GemvQuantParts1Kernel<QC, AWQ, R, Shape::kBytes>{x, parts, k});
+            }
+            return;
+        }
+    }
     syclex::submit(q, [&](sycl::handler& h) {
         sycl::local_accessor<float, 1> partial(sycl::range<1>(split ? kQSgPerWg * R * M : 1), h);
-        syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(wgs * kQSgPerWg * kSubGroup),
-                                               kQSgPerWg * kSubGroup),
-                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
-            const sycl::sub_group sg = it.get_sub_group();
-            const int lane = static_cast<int>(sg.get_local_linear_id());
-            const int sgid = static_cast<int>(sg.get_group_linear_id());
-            const auto wg = static_cast<int64_t>(it.get_group(0));
-            int part = 0;  // uniform across the work-group; selected without indexing the argument arrays
-            for (int j = 1; j < kQuantGemvParts; ++j)
-                part += j < parts.count && wg >= parts.wg_begin[j] ? 1 : 0;
-            QuantWeight w = parts.w[0];
-            float* y = parts.y[0];
-            int64_t n = parts.n[0];
-            int64_t begin = 0;
-            for (int j = 1; j < kQuantGemvParts; ++j) {
-                if (part == j) {
-                    w = parts.w[j];
-                    y = parts.y[j];
-                    n = parts.n[j];
-                    begin = parts.wg_begin[j];
-                }
-            }
-            const int64_t row0 = split ? (wg - begin) * R : ((wg - begin) * kQSgPerWg + sgid) * R;
-            const int64_t k_lo = split ? std::min(k, sgid * k_slice) : 0;
-            const int64_t k_hi = std::min(k, k_lo + k_slice);
-            int64_t rows[R];
-            for (int r = 0; r < R; ++r)
-                rows[r] = std::min<int64_t>(row0 + r, n - 1);
-            const float* xs[M];
-            for (int mm = 0; mm < M; ++mm)
-                xs[mm] = x + mm * k;
-            float acc[R][M] = {};
-            quant_rows_dot<QC, AWQ, M, R, Shape::kBytes>(w, rows, xs, lane, k, k_lo, k_hi, acc);
-            for (int r = 0; r < R; ++r) {
-                for (int mm = 0; mm < M; ++mm) {
-                    const float sum = sycl::reduce_over_group(sg, acc[r][mm], sycl::plus<float>());
-                    if (lane != 0) continue;
-                    if (split) {
-                        partial[(sgid * R + r) * M + mm] = sum;
-                    } else if (row0 + r < n) {
-                        y[mm * n + row0 + r] = sum;
-                    }
-                }
-            }
-            if (split) {
-                sycl::group_barrier(it.get_group());
-                if (sgid == 0 && lane < R * M) {  // a lane per (row, input): R * M <= 16
-                    const int r = lane / M;
-                    const int mm = lane % M;
-                    float sum = 0.0f;
-                    for (int j = 0; j < kQSgPerWg; ++j)
-                        sum += partial[(j * R + r) * M + mm];
-                    if (row0 + r < n) y[mm * n + row0 + r] = sum;
-                }
-            }
-        });
+        syclex::nd_launch(h, sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                          GemvQuantKernel<QC, AWQ, M, R, Shape::kBytes>{x, parts, k, k_slice, split, partial});
     });
 }
 

@@ -493,6 +493,159 @@ void route_dispatch(const MoeBlockWeights& w, F&& f) {
     by_type.template operator()<32>();
 }
 
+// ---- single-row decode (rows == 1): three 128-register launches, no bitmap/atomics, down + combine fused ----
+// One row's top_k picks are always distinct, so slots 0..top_k-1 are in pick order and slot top_k is the shared
+// expert. Sub-group 0 routes the row; sub-group 1 (when shared) computes sigmoid(x . sgw) in 256-column steps.
+template <int PER, typename SW>
+struct RouteDecode1Kernel {
+    const float* logits;
+    const float* x;
+    const SW* sgw;  // null: no shared expert
+    MoeRoute* rt;
+    int64_t experts, top_k, hidden;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        if (sgid == 0) {
+            RowPicks<PER> picks;
+            picks.route(sg, lane, logits, experts, top_k);
+            if (lane < top_k) {
+                rt->expert[lane] = picks.expert;
+                rt->weight[lane][0] = picks.weight;
+            }
+            if (lane == 0) {
+                rt->count = static_cast<int32_t>(top_k);
+                if (sgw != nullptr) rt->expert[top_k] = static_cast<int32_t>(experts);
+            }
+            return;
+        }
+        float logit = 0.0f;
+        for (int64_t c0 = 0; c0 < hidden; c0 += kStep) logit += gate_part(sg, lane, x, sgw, c0);
+        if (lane == 0) rt->weight[top_k][0] = 1.0f / (1.0f + sycl::exp(-logit));
+    }
+};
+
+// Single-row gate_up: no by_rows dispatch (128 registers), shared gate and up in one pass over x, tight h [slots, I].
+template <QuantCode QC>
+struct GateUp1Kernel {
+    MoeBlockWeights w;
+    const MoeRoute* rt;
+    const float* x;
+    float* h;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Shape = QuantGemvShape<quant_nibbles(QC), 1, false>;
+        const int64_t inter = w.inter, hidden = w.hidden;
+        const int64_t blocks = inter / (kQSgPerWg * kUpFeatures);
+        const auto wg = static_cast<int64_t>(it.get_group(0));
+        const int64_t slot = wg / blocks, block = wg % blocks;
+        const int64_t e = rt->expert[slot];
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int64_t f = (block * kQSgPerWg + static_cast<int64_t>(sg.get_group_linear_id())) * kUpFeatures;
+        const float* const xs[1] = {x};
+        float acc[2 * kUpFeatures][1] = {};
+        if (e < w.experts) {
+            int64_t rr[2 * kUpFeatures];
+#pragma unroll
+            for (int j = 0; j < kUpFeatures; ++j) {
+                rr[j] = e * 2 * inter + f + j;
+                rr[kUpFeatures + j] = e * 2 * inter + inter + f + j;
+            }
+            quant_rows_dot<QC, false, 1, 2 * kUpFeatures, Shape::kBytes>(w.gate_up, rr, xs, lane, hidden, 0, hidden,
+                                                                         acc);
+        } else {
+            int64_t rr[2 * kUpFeatures];
+#pragma unroll
+            for (int j = 0; j < kUpFeatures; ++j) rr[j] = rr[kUpFeatures + j] = f + j;
+            const auto weight_of = [&](int r) -> const QuantWeight& {
+                return r < kUpFeatures ? w.shared_gate : w.shared_up;
+            };
+            quant_rows_dot_of<QC, false, 1, 2 * kUpFeatures, Shape::kBytes>(weight_of, rr, xs, lane, hidden, 0, hidden,
+                                                                            acc);
+        }
+#pragma unroll
+        for (int j = 0; j < kUpFeatures; ++j) {
+            const float gs = sycl::reduce_over_group(sg, acc[j][0], sycl::plus<float>());
+            const float us = sycl::reduce_over_group(sg, acc[kUpFeatures + j][0], sycl::plus<float>());
+            if (lane == j) h[slot * inter + f + j] = gs / (1.0f + sycl::exp(-gs)) * us;
+        }
+    }
+};
+
+// Single-row down + combine: a sub-group computes kDown1Rows output features across all picks in pick order (the
+// shared expert last) and writes out directly, eliminating the y buffer and the combine launch.
+constexpr int kDown1Rows = 2;
+
+template <QuantCode QC>
+struct DownCombine1Kernel {
+    MoeBlockWeights w;
+    const MoeRoute* rt;
+    const float* h;
+    float* out;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<128>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        using Shape = QuantGemvShape<quant_nibbles(QC), 1, false>;
+        const int64_t inter = w.inter, hidden = w.hidden;
+        const int64_t picks = w.top_k + (w.shared() ? 1 : 0);
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int64_t f =
+            (static_cast<int64_t>(it.get_group(0)) * kQSgPerWg + static_cast<int64_t>(sg.get_group_linear_id())) *
+            kDown1Rows;
+        float total[kDown1Rows] = {};
+        for (int64_t slot = 0; slot < picks; ++slot) {
+            const int64_t e = rt->expert[slot];
+            const float wt = rt->weight[slot][0];
+            const bool routed = e < w.experts;
+            const float* const xs[1] = {h + slot * inter};
+            int64_t rr[kDown1Rows];
+#pragma unroll
+            for (int j = 0; j < kDown1Rows; ++j)
+                rr[j] = (routed ? e * hidden : 0) + std::min<int64_t>(f + j, hidden - 1);
+            float acc[kDown1Rows][1] = {};
+            quant_rows_dot<QC, false, 1, kDown1Rows, Shape::kBytes>(routed ? w.down : w.shared_down, rr, xs, lane,
+                                                                    inter, 0, inter, acc);
+#pragma unroll
+            for (int j = 0; j < kDown1Rows; ++j) {
+                const float v = sycl::reduce_over_group(sg, acc[j][0], sycl::plus<float>());
+                if (lane == j) total[j] += v * wt;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < kDown1Rows; ++j) {
+            if (lane == j && f + j < hidden) out[f + j] = total[j];
+        }
+    }
+};
+
+template <QuantCode QC>
+void experts_decode_1(sycl::queue& q, const MoeBlockWeights& w, const MoeRoute* rt, const float* x, float* h,
+                      float* out) {
+    const int64_t slots = w.top_k + (w.shared() ? 1 : 0);
+    constexpr size_t local = kQSgPerWg * kSg;
+    const int64_t up_wgs = slots * (w.inter / (kQSgPerWg * kUpFeatures));
+    syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(up_wgs) * local, local),
+                      GateUp1Kernel<QC>{w, rt, x, h});
+    const int64_t down_wgs = ceil_div(w.hidden, kQSgPerWg * kDown1Rows);
+    syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(down_wgs) * local, local),
+                      DownCombine1Kernel<QC>{w, rt, h, out});
+}
+
 void moe_block_decode(sycl::queue& q, const float* x, const float* logits, const MoeBlockWeights& w, float* out,
                       int64_t rows, void* scratch) {
     const DecodeScratch at(w, rows);
@@ -501,6 +654,23 @@ void moe_block_decode(sycl::queue& q, const float* x, const float* logits, const
     auto* gp = reinterpret_cast<float*>(base + at.gp);
     auto* h = reinterpret_cast<float*>(base + at.h);
     auto* y = reinterpret_cast<float*>(base + at.y);
+    if (rows == 1) {
+        route_dispatch(w, [&]<int PER, typename SW>() {
+            const size_t local = static_cast<size_t>((w.shared() ? 2 : 1) * kSg);
+            syclex::nd_launch(
+                q, sycl::nd_range<1>(local, local),
+                RouteDecode1Kernel<PER, SW>{logits, x, static_cast<const SW*>(w.shared() ? w.shared_logit : nullptr),
+                                            rt, w.experts, w.top_k, w.hidden});
+        });
+        switch (quant_code(w.gate_up)) {
+            case QuantCode::Q8:
+                return experts_decode_1<QuantCode::Q8>(q, w, rt, x, h, out);
+            case QuantCode::Q4:
+                return experts_decode_1<QuantCode::Q4>(q, w, rt, x, h, out);
+            case QuantCode::Q4Sym:
+                return experts_decode_1<QuantCode::Q4Sym>(q, w, rt, x, h, out);
+        }
+    }
     route_dispatch(w, [&]<int PER, typename SW>() {
         route_decode_t<PER, SW>(q, logits, x, static_cast<const SW*>(w.shared() ? w.shared_logit : nullptr), rt, gp,
                                 rows, w);

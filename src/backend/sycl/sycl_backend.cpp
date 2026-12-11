@@ -309,14 +309,14 @@ bool integrated_gpu(const sycl::device& d) {
 
 // How quantized matmuls run on a device. Up to kQuantGemmMaxRows rows quant_gemm, which dequantizes on the way, wins
 // everywhere (Arc Pro B60, 0.9 GB of q4 MLP weights: 5.7 to 10.6 ms at 9 to 64 rows against 17 to 19 dequantized).
-// Past them, on an integrated GPU (system memory) quant_gemm_tiled up to kTiledMaxRows (Arc B390, a 17408 x 5120 q4
-// weight at 512 rows: 3.1 ms against 4.0 for dequantize + GEMM), then oneMKL's GEMM, which amortizes the f16 copy of
-// the weight (1,024 rows: 6.3 against 5.2 ms); on a discrete card's faster memory dequantize + GEMM is as fast or
-// faster from 128 rows (Arc Pro B60: 1.5 ms both at 512 rows, 1.1 against 1.5 at 128). For K of 4,096 or more
-// quant_gemm_tiled still wins at 1,024 rows on the integrated GPU (Arc B390: 17408 x 5120 at 1,024 rows 6.1 against
-// 6.8 ms, 2048 x 4096 0.90 against 1.07; at K = 2,048 the GEMM wins): kTiledLongKRows.
+// Past them, on an integrated GPU (system memory) quant_gemm_tiled up to kTiledMaxRows (512: one row block per
+// work-group, Arc B390 17408 x 5120 q4 at 512 rows 3.1 ms against 4.0 for dequantize + GEMM), then oneMKL's GEMM,
+// which amortizes the f16 copy of the weight and avoids quant_gemm_tiled's multi-block (m > 512) slowdown on unified
+// memory (on Qwen4 at 1,024 rows, quant_gemm_tiled on 2048 x 4096 hit 2,047 ms per chunk = 380 tok/s, while
+// dequantize + oneMKL holds a steady 1,515 tok/s). On a discrete card's faster memory dequantize + GEMM wins from 128
+// rows.
 constexpr int64_t kTiledMaxRows = 512;
-constexpr int64_t kTiledLongKRows = 1024;
+constexpr int64_t kTiledLongKRows = 512;
 // GEMM-path attention on an integrated GPU: a chunk of queries whose scores and probabilities fit here stays in the
 // GPU's cache between its three launches instead of streaming through system memory (Arc B390, pi05's prefix of 928
 // tokens, 18 layers: 225.4 ms a call in one chunk, 226.2 with 2 MiB chunks, 221.3 with 4, 221.6 with 6). On a discrete
@@ -352,9 +352,8 @@ constexpr int64_t kGdnCoreRowsIgpu = 2;
 // row, where it fits; xmx_rows: the most rows that version takes, xmx_wide: the weight elements from which it runs at
 // 256 registers up to 8 rows (0: every weight), few_rows: the most rows quant_gemm takes past those, tiled_rows: the
 // most quant_gemm_tiled takes past them, each the device's own choice when negative; moe: auto, block =
-// sycl_be::moe_block wherever it fits, ops = the graph's ops). moe_block needs the matrix engines and an f16 session;
-// by default a discrete card takes it, an integrated GPU (Arc B390) keeps the graph's ops: its caches serve an expert
-// two rows share, and its expert GEMVs were measured faster than Xenithium's at one row.
+// sycl_be::moe_block wherever it fits, ops = the graph's ops). moe_block needs the matrix engines and an f16 session,
+// and runs by default on both discrete cards and integrated GPUs.
 sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::AttentionPlan& attention, DType precision,
                                     const std::string& gemv, int64_t xmx_rows, int64_t xmx_wide, int64_t few_rows,
                                     int64_t tiled_rows, bool block_float, const std::string& moe) {
@@ -362,7 +361,7 @@ sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::Attent
     p.f32 = precision == DType::F32;
     p.block_float = block_float;
     p.compute_units = attention.compute_units;
-    p.moe_block = attention.xmx && !p.f32 && (moe == "block" || (moe == "auto" && !integrated_gpu(d)));
+    p.moe_block = attention.xmx && !p.f32 && moe != "ops";
     if (attention.xmx && !p.f32 && gemv != "vector") {
         p.xmx_gemv_rows = gemv == "xmx" ? 1 : kXmxGemvRows;
         p.xmx_q8_rows = gemv == "xmx" ? 1 : kXmxQ8Rows;
@@ -3562,7 +3561,8 @@ private:
         const Node& n = graph_.nodes()[lead];
         const Dims& x = p.shapes[static_cast<size_t>(n.inputs[0].node)][static_cast<size_t>(n.inputs[0].index)];
         const int64_t k = graph_.type(n.inputs[1]).shape[1];
-        if (numel(x) / k <= sycl_be::kGemvMaxRows || dt(n.inputs[0]) != DType::F32) return g;
+        const int64_t m = numel(x) / k;
+        if ((m != 1 && m <= sycl_be::kGemvMaxRows) || dt(n.inputs[0]) != DType::F32) return g;
         const auto out = [&](size_t node) {
             return pointers ? reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(node), 0})) : nullptr;
         };
@@ -3581,7 +3581,9 @@ private:
             g.dense = {reinterpret_cast<const half*>(leaf_ptr_[static_cast<size_t>(w.node)]),
                        out(static_cast<size_t>(dm)), graph_.type(w).shape[0]};
         }
-        if (sycl_be::gated_down_fits(g.parts, count, g.dense_ptr(), k)) g.count = count;
+        const bool fits = m == 1 ? sycl_be::gated_down_decode_fits(g.parts, count, g.dense_ptr(), k)
+                                 : sycl_be::gated_down_fits(g.parts, count, g.dense_ptr(), k);
+        if (fits) g.count = count;
         return g;
     }
 
@@ -5035,9 +5037,14 @@ private:
             if (b >= 0) block_last[static_cast<size_t>(b)] = count;
         }
         if (keep_values) std::fill(block_last.begin(), block_last.end(), count);
-        p.half_normed.assign(count, 0);  // plan_half_normed: where the down launch takes this step's rows
+        p.half_normed.assign(count, 0);  // plan_half_normed: where the down launch takes rows past the GEMV's
         for (const HalfNormed& h : half_normed_) {
-            if (gated_down_group(static_cast<size_t>(h.down), p, false).count == 0) continue;
+            const Node& dn = graph_.nodes()[static_cast<size_t>(h.down)];
+            const int64_t k = graph_.type(dn.inputs[1]).shape[1];
+            const Dims& xs = p.shapes[static_cast<size_t>(dn.inputs[0].node)][static_cast<size_t>(dn.inputs[0].index)];
+            if (numel(xs) / k <= sycl_be::kGemvMaxRows ||
+                gated_down_group(static_cast<size_t>(h.down), p, false).count == 0)
+                continue;
             p.half_normed[static_cast<size_t>(h.norm)] = 1;
             p.half_normed[static_cast<size_t>(h.flat)] = 1;
         }
