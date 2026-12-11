@@ -356,12 +356,13 @@ constexpr int64_t kGdnCoreRowsIgpu = 2;
 // and runs by default on both discrete cards and integrated GPUs.
 sycl_be::QuantMatmulPlan quant_plan(const sycl::device& d, const sycl_be::AttentionPlan& attention, DType precision,
                                     const std::string& gemv, int64_t xmx_rows, int64_t xmx_wide, int64_t few_rows,
-                                    int64_t tiled_rows, bool block_float, const std::string& moe) {
+                                    int64_t tiled_rows, bool block_float, const std::string& moe, bool w4a8) {
     sycl_be::QuantMatmulPlan p;
     p.f32 = precision == DType::F32;
     p.block_float = block_float;
     p.compute_units = attention.compute_units;
     p.moe_block = attention.xmx && !p.f32 && moe != "ops";
+    p.w4a8 = attention.xmx && !p.f32 && w4a8;
     if (attention.xmx && !p.f32 && gemv != "vector") {
         p.xmx_gemv_rows = gemv == "xmx" ? 1 : kXmxGemvRows;
         p.xmx_q8_rows = gemv == "xmx" ? 1 : kXmxQ8Rows;
@@ -1470,7 +1471,8 @@ public:
                     most = std::max(most, sycl_be::gdn_scan_scratch_bytes(g.shape, tokens / 64));
             } else if (moe_[i] >= 0) {  // a MoE block's launches (plan_moe)
                 const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
-                most = std::max(most, sycl_be::moe_block_scratch(moe_weights(m), numel(shape(m.x)) / m.hidden));
+                most = std::max(most,
+                                sycl_be::moe_block_scratch(moe_weights(m), numel(shape(m.x)) / m.hidden, quant_.w4a8));
             } else if (n.kind == OpKind::ExpertMatMul && device_quantized(dt(n.inputs[1]))) {
                 const Dims& ws = shape(n.inputs[1]);
                 const Dims& is = shape(n.inputs[2]);
@@ -6556,10 +6558,11 @@ private:
         const MoePlan& m = moes_[static_cast<size_t>(moe_[i])];
         const sycl_be::MoeBlockWeights w = moe_weights(m);
         const int64_t rows = numel(p.shapes[static_cast<size_t>(m.x.node)][static_cast<size_t>(m.x.index)]) / m.hidden;
-        void* scratch = get(sycl_be::moe_block_scratch(w, rows));
+        void* scratch = get(sycl_be::moe_block_scratch(w, rows, quant_.w4a8));
         sycl_be::moe_block(q_, reinterpret_cast<const float*>(ptr(p, m.x)),
                            reinterpret_cast<const float*>(ptr(p, m.logits)), w,
-                           reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(i), 0})), rows, scratch);
+                           reinterpret_cast<float*>(ptr(p, Value{static_cast<int32_t>(i), 0})), rows, scratch,
+                           quant_.w4a8);
     }
 
     // What a profile groups node i under: its op, with what sets its cost.
@@ -7208,6 +7211,7 @@ public:
         int64_t few_rows = -1;
         int64_t tiled_rows = -1;
         bool block_float = false;
+        bool w4a8 = false;
         for (const auto& [key, value] : options.extra) {
             if (key == "block") {
                 if (value != "auto" && value != "f16")
@@ -7243,6 +7247,12 @@ public:
                 if (value != "auto" && value != "on" && value != "off")
                     fail("sycl backend option two_stage_head=", value, " is not one of auto, on, off");
                 two_stage = value;
+                continue;
+            }
+            if (key == "w4a8") {
+                if (value != "on" && value != "off")
+                    fail("sycl backend option w4a8=", value, " is not one of on, off");
+                w4a8 = value == "on";
                 continue;
             }
             if (key == "xmx_rows") {
@@ -7291,7 +7301,7 @@ public:
             if (key != "attention") {
                 fail("sycl does not know backend option '", key,
                      "' (known: attention, block, conv_band, few_rows, gdn, gdn_core, gemv, kv_chunk, moe, tiled_rows, "
-                     "two_stage_head, xmx_rows, xmx_wide)");
+                     "two_stage_head, w4a8, xmx_rows, xmx_wide)");
             }
             if (value == "rows") {
                 attention.path = sycl_be::AttentionPath::Rows;
@@ -7340,7 +7350,7 @@ public:
             std::make_unique<SyclShared>(it->second, workspace, options.max_context, options.rewind_tokens));
         const sycl_be::QuantMatmulPlan quant =
             quant_plan(devices_[index], attention, options.precision, gemv, xmx_rows, xmx_wide, few_rows, tiled_rows,
-                       block_float, moe);
+                       block_float, moe, w4a8);
         for (const graph::Graph* graph : programs) {
             session->add(std::make_unique<SyclProgram>(*graph, weights, options, session->shared(), attention, quant));
         }

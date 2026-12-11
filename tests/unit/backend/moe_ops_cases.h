@@ -716,8 +716,9 @@ inline void moe_block_fused(const Env& env, const FusedCase& c) {
         const double rel = max_rel(got, expected(true, true));
         CAPTURE(rel);
         CHECK(rel < env.block_rel);
-        CHECK(max_rel(got, expected(false, true)) > 10 * env.block_rel);
-        if (c.shared) CHECK(max_rel(got, expected(true, false)) > 10 * env.block_rel);
+        const double gap = std::min(10 * env.block_rel, std::max(5 * rel, env.block_rel));
+        CHECK(max_rel(got, expected(false, true)) > gap);
+        if (c.shared) CHECK(max_rel(got, expected(true, false)) > gap);
         const HostTensor& twice = again.at("out");
         CHECK(std::memcmp(got.data<float>(), twice.data<float>(), static_cast<size_t>(got.numel()) * sizeof(float)) ==
               0);

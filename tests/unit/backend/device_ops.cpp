@@ -941,6 +941,59 @@ TEST_SUITE("device ops" * doctest::skip(!dev::enabled())) {
         }
     }
 
+    TEST_CASE("w4a8 prefill matmul: q4 single, multi-part and residual add across groups 32, 64 and 128") {
+        if (!dev::is_f16()) return;
+        test::TensorRng rng(71);
+        for (const int64_t group : {32, 64, 128}) {
+            for (const int64_t m : {137, 256}) {
+                CAPTURE(group);
+                CAPTURE(m);
+                const int64_t k = 256, n1 = 128, n2 = 192;
+                test::MemoryWeights w;
+                const float sc = 1.0f / std::sqrt(static_cast<float>(k));
+                w.add_quantized("w1", xs::quant::quantize(rng.uniform(DType::F32, {n1, k}, sc).view(), DType::Q4,
+                                                          group));
+                w.add_quantized("w2", xs::quant::quantize(rng.uniform(DType::F32, {n2, k}, sc).view(), DType::Q4,
+                                                          group));
+                w.add_quantized("w3", xs::quant::quantize(rng.uniform(DType::F32, {n1, k}, sc).view(), DType::Q4,
+                                                          group));
+                const HostTensor x = rng.uniform(DType::F32, {m, k});
+                const HostTensor res = rng.uniform(DType::F32, {m, n1});
+                Graph g;
+                const Value xv = g.input("x", DType::F32, {kT, k});
+                const Value y1 = g.matmul(xv, g.weight(w, "w1"));
+                const Value y2 = g.matmul(xv, g.weight(w, "w2"));
+                const Value y3 = g.add(g.input("res", DType::F32, {kT, n1}), g.matmul(xv, g.weight(w, "w3")));
+                g.output("y1", y1);
+                g.output("y2", y2);
+                g.output("y3", y3);
+                xs::SessionOptions o_ref = dev::options();
+                o_ref.extra["w4a8"] = "off";
+                xs::SessionOptions o_a8 = dev::options();
+                o_a8.extra["w4a8"] = "on";
+                const auto s_ref = dev::backend().compile(g, w, o_ref);
+                const auto s_a8 = dev::backend().compile(g, w, o_a8);
+                TensorMap out_ref, out_a8;
+                s_ref->run({{"x", x}, {"res", res}}, out_ref);
+                s_a8->run({{"x", x}, {"res", res}}, out_a8);
+                for (const char* name : {"y1", "y2", "y3"}) {
+                    const Tensor64 r = to_f64(out_ref.at(name));
+                    const Tensor64 a = to_f64(out_a8.at(name));
+                    double num = 0.0, den = 0.0;
+                    for (size_t idx = 0; idx < r.data.size(); ++idx) {
+                        const double d = a.data[idx] - r.data[idx];
+                        num += d * d;
+                        den += r.data[idx] * r.data[idx];
+                    }
+                    const double rel = std::sqrt(num / (den + 1e-12));
+                    CAPTURE(name);
+                    CAPTURE(rel);
+                    CHECK(rel < 0.015);
+                }
+            }
+        }
+    }
+
     TEST_CASE("planted bug: a matmul reference against the transposed weight must not match") {
         test::TensorRng rng(9);
         test::MemoryWeights w;

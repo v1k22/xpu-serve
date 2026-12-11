@@ -145,6 +145,7 @@ QuantPath quant_path(int64_t m, int64_t n, int64_t k, const QuantWeight& w, cons
     if (m <= kGemvMaxRows) return QuantPath::Gemv;
     if (plan.f32) return QuantPath::Dequant;
     if (m <= plan.few_rows && quant_gemm_fits(m, n, k, w)) return QuantPath::FewRows;
+    if (plan.w4a8 && w4a8_gemm_fits(m, n, k, w)) return QuantPath::W4A8;
     const int64_t tiled = k >= kTiledLongK ? std::max(plan.tiled_rows, plan.tiled_rows_long_k) : plan.tiled_rows;
     if (m <= tiled && quant_gemm_tiled_fits(m, n, k, w)) return QuantPath::Tiled;
     return QuantPath::Dequant;
@@ -178,6 +179,10 @@ void matmul_quant(sycl::queue& q, Scratch& scratch, const X* x, const QuantWeigh
                 gemv_quant(q, x, w, y, m, n, k);
             }
         }
+        return;
+    }
+    if (path == QuantPath::W4A8) {
+        w4a8_gemm(q, x, w, y, m, n, k, scratch.get(w4a8_gemm_scratch(m, k, w.group)), add);
         return;
     }
     const float beta = add ? 1.0f : 0.0f;
@@ -238,9 +243,10 @@ void matmul_quant(sycl::queue& q, Scratch& scratch, const X* x, const QuantWeigh
 template <typename Y>
 bool quant_parts_few_rows(int64_t m, const QuantPart<Y>* parts, int count, int64_t k, const QuantMatmulPlan& plan) {
     if (count < 2 || count > kQuantGemvParts) return false;
+    const QuantPath p0 = quant_path(m, parts[0].n, k, parts[0].w, plan);
+    if (p0 != QuantPath::FewRows && p0 != QuantPath::W4A8) return false;
     for (int j = 0; j < count; ++j) {
-        if (quant_path(m, parts[j].n, k, parts[j].w, plan) != QuantPath::FewRows ||
-            !quant_gemv_parts_match(parts[j].w, parts[0].w))
+        if (quant_path(m, parts[j].n, k, parts[j].w, plan) != p0 || !quant_gemv_parts_match(parts[j].w, parts[0].w))
             return false;
     }
     return true;
@@ -251,6 +257,10 @@ void matmul_quant_parts(sycl::queue& q, Scratch& scratch, const X* x, const Quan
                         int64_t k, const QuantMatmulPlan& plan) {
     XS_CHECK(quant_parts_few_rows(m, parts, count, k, plan),
              "sycl matmul_quant_parts: the parts do not share a launch");
+    if (quant_path(m, parts[0].n, k, parts[0].w, plan) == QuantPath::W4A8) {
+        w4a8_gemm_parts(q, x, parts, count, m, k, scratch.get(w4a8_gemm_scratch(m, k, parts[0].w.group)));
+        return;
+    }
     const half* xh = nullptr;
     if constexpr (std::is_same_v<X, half>) {
         if (!block_load_aligned(x)) {
@@ -298,6 +308,8 @@ size_t matmul_scratch_bytes(int64_t m, int64_t n, int64_t k, const QuantWeight* 
             return gemv_quant_xmx_scratch(*w, kQuantGemvParts, m, k);  // its siblings' or a GLU's launch too
         case QuantPath::Gemv:
             return static_cast<size_t>(m * k) * sizeof(float);  // x copied where it is not 16-byte aligned
+        case QuantPath::W4A8:
+            return w4a8_gemm_scratch(m, k, w->group);
         case QuantPath::Dequant:
             if (plan.f32) return static_cast<size_t>(n * k) * sizeof(float);
             return align_up(static_cast<size_t>(n * k) * sizeof(half)) + x_bytes;

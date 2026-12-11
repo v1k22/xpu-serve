@@ -205,6 +205,19 @@ hub::SourceOptions source_options() {
     return o;
 }
 
+template <typename Map>
+void parse_backend_opts(const Args& a, Map& extra) {
+    const std::string& opts = a.get("backend-opt");
+    for (size_t pos = 0; pos < opts.size();) {
+        const size_t comma = std::min(opts.find(',', pos), opts.size());
+        const std::string kv = opts.substr(pos, comma - pos);
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos || eq == 0) fail("--backend-opt expects key=value, got '", kv, "'");
+        extra[kv.substr(0, eq)] = kv.substr(eq + 1);
+        pos = comma + 1;
+    }
+}
+
 ServiceOptions service_options(const Args& a) {
     ServiceOptions o;
     o.backend = a.get("backend");
@@ -273,15 +286,7 @@ ServiceOptions service_options(const Args& a) {
     o.lora = a.get("lora");
     o.lora_scale = static_cast<float>(a.get_double("lora-scale"));
     if (o.lora.empty() && a.get("lora-scale") != "1") fail("--lora-scale scales --lora <adapter.gguf>");
-    const std::string& opts = a.get("backend-opt");
-    for (size_t pos = 0; pos < opts.size();) {
-        const size_t comma = std::min(opts.find(',', pos), opts.size());
-        const std::string kv = opts.substr(pos, comma - pos);
-        const size_t eq = kv.find('=');
-        if (eq == std::string::npos || eq == 0) fail("--backend-opt expects key=value, got '", kv, "'");
-        o.session.extra[kv.substr(0, eq)] = kv.substr(eq + 1);
-        pos = comma + 1;
-    }
+    parse_backend_opts(a, o.session.extra);
     return o;
 }
 
@@ -1505,6 +1510,7 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
         .value("split-layers", "--devices: the first layer of each device after the first, as serve's --split-layers")
         .value("precision", "compute precision: f16 | f32", "f16")
         .value("kv-dtype", "KV cache, as serve's --kv-dtype", "auto")
+        .value("backend-opt", "backend options as key=value[,key=value]")
         .value("text", "the text to score (UTF-8; the model's special tokens written in it count as those tokens); "
                "with --kl-base the base file's chunks are scored and the text, when given, must give the same")
         .value("ctx", "tokens a chunk (its first, a bos when the tokenizer adds one, then the text's)", "2048")
@@ -1573,6 +1579,7 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
     if (p != "f16" && p != "f32") fail("--precision must be f16 or f32, got '", p, "'");
     so.precision = p == "f16" ? DType::F16 : DType::F32;
     so.kv = quant::parse_kv_formats(a.get("kv-dtype"));
+    parse_backend_opts(a, so.extra);
     so.max_context = static_cast<int64_t>(chunks.front().size());
     eval::PerplexityOptions po;
     po.step = a.get_int("step");

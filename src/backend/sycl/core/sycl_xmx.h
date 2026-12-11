@@ -19,11 +19,13 @@ typedef short short8_v __attribute__((ext_vector_type(8)));
 typedef short short4_v __attribute__((ext_vector_type(4)));
 typedef short short2_v __attribute__((ext_vector_type(2)));
 typedef int int8_v __attribute__((ext_vector_type(8)));
+typedef int int4_v __attribute__((ext_vector_type(4)));
 typedef int int2_v __attribute__((ext_vector_type(2)));
 typedef unsigned short ushort8_v __attribute__((ext_vector_type(8)));
 typedef unsigned short ushort16_v __attribute__((ext_vector_type(16)));
 typedef unsigned short ushort32_v __attribute__((ext_vector_type(32)));
 typedef unsigned short ushort64_v __attribute__((ext_vector_type(64)));
+typedef unsigned uint4_v __attribute__((ext_vector_type(4)));
 typedef unsigned uint8_v __attribute__((ext_vector_type(8)));
 typedef unsigned uint16_v __attribute__((ext_vector_type(16)));
 typedef _Float16 h2_v __attribute__((ext_vector_type(2)));
@@ -46,6 +48,9 @@ SYCL_EXTERNAL extern "C" xs::sycl_be::float2_v __builtin_IB_sub_group16_fdpas_f_
     xs::sycl_be::float2_v acc, xs::sycl_be::short2_v a, xs::sycl_be::int8_v b);
 SYCL_EXTERNAL extern "C" xs::sycl_be::float4_v __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_4(
     xs::sycl_be::float4_v acc, xs::sycl_be::short4_v a, xs::sycl_be::int8_v b);
+// acc + A (8 x 32 s8: lane l holds two s8 per row in a short) * B (32 x 16 s4: lane l holds 32 nibbles in 4 dwords).
+SYCL_EXTERNAL extern "C" xs::sycl_be::int8_v __builtin_IB_sub_group16_idpas_s8_s4_8_8(
+    xs::sycl_be::int8_v acc, xs::sycl_be::short8_v a, xs::sycl_be::int4_v b);
 // The sub-group's 16 consecutive 32-bit elements at p, lane l reading p[l], as one load.
 SYCL_EXTERNAL extern "C" unsigned __builtin_IB_simd_block_read_1_global(const unsigned* p);
 // An 8 x 16 tile of 16-bit elements at (coord.x, coord.y) of a surface (width and pitch in bytes, minus one), in the
@@ -117,6 +122,10 @@ inline xs::sycl_be::float2_v __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_2(xs::sy
 }
 inline xs::sycl_be::float4_v __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_4(xs::sycl_be::float4_v acc,
                                                                           xs::sycl_be::short4_v, xs::sycl_be::int8_v) {
+    return acc;
+}
+inline xs::sycl_be::int8_v __builtin_IB_sub_group16_idpas_s8_s4_8_8(xs::sycl_be::int8_v acc, xs::sycl_be::short8_v,
+                                                                    xs::sycl_be::int4_v) {
     return acc;
 }
 inline unsigned __builtin_IB_simd_block_read_1_global(const unsigned* p) {

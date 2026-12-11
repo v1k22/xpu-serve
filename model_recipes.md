@@ -949,13 +949,18 @@ pack in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts take
 xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU
 ```
 
-Optimized (q4 pack: 21.1 GB device weights on one 24 GB card; MTP head adds 0.5 GB):
+Optimized (q4 pack: 21.1 GB device weights at default `--group 32`, or 18.0 GB at `--group 128` for faster decode and
+opt-in W4A8 prefill; MTP head adds 0.5 GB):
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4 --quant q4
 xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --spec mtp --spec-k 2              # fastest decode
 xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 49152                  # most accurate cache
 xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 90112 --kv-dtype i8    # longest single-card context
+
+# Group-128 pack + W4A8 prefill (18.0 GB device weights, faster plain decode and prefill, best on iGPUs):
+xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4-g128 --quant q4 --group 128
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4-g128 --device GPU --backend-opt w4a8=on --spec mtp --spec-k 2
 ```
 
 Most accurate (q8 pack: 33.6 GiB device weights across two 24 GB cards):
@@ -991,6 +996,7 @@ kernel history in [docs/decisions/0047](docs/decisions/0047-xenithium-kernels.md
 | Hardware & pack | Workload | Plain decode | MTP `k=2` decode | Prefill (plain / MTP) |
 |---|---|---:|---:|---:|
 | Arc Pro B60, q4 pack | 512t prompt (`f62047e`) | **119.0 tok/s** | **190.9 tok/s** (2.89/v) | 3,205 / 3,188 tok/s |
+| Arc Pro B60, q4 g128 (`w4a8=on`) | 512t / 2,048t prompt | **128.6 / 118.7 tok/s** | **179.0 tok/s** (2.54/v) | **4,305 / 4,647 tok/s** |
 | Arc Pro B60, q4 pack | chat prompts (`bench --prompts`) | 104 tok/s | 141.2 tok/s | 1,044 tok/s (MTP) |
 | Arc Pro B60, q4 pack | 2,048t prompt | 98 tok/s | 176.9 tok/s | 3,783 / 3,658 tok/s |
 | Arc Pro B60, q4 pack | 16,384t prompt | 97 tok/s | 134.4-174.0 tok/s | 3,386 / 3,301 tok/s |
@@ -998,6 +1004,9 @@ kernel history in [docs/decisions/0047](docs/decisions/0047-xenithium-kernels.md
 | Arc B390 iGPU (30 GB RAM), q4 pack | short chat (43t real) | **44.4 tok/s** | **63.8 tok/s** (2.28/v) | 355 tok/s |
 | Arc B390 iGPU (30 GB RAM), q4 pack | 512t prompt | **44.15 tok/s** | **81.0 tok/s** (2.89/v) | 1,233 / 1,160 tok/s |
 | Arc B390 iGPU (30 GB RAM), q4 pack | 2,048t prompt | **42.85 tok/s** | **76.45 tok/s** (2.82/v) | 1,278-1,444 tok/s* |
+| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | short chat (43t real) | **49.2 tok/s** | **67.0 tok/s** (2.20/v) | **462 tok/s** (93.1 ms) |
+| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | 512t prompt | **48.8 tok/s** | **80.3 tok/s** (2.70/v) | **1,515 / 1,454 tok/s** |
+| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | 2,048t prompt | **47.1 tok/s** | **69.8 tok/s** (2.44/v) | **1,910 / 1,827 tok/s** |
 
 *\*Arc B390 2,048t prefill: `1,278-1,406 tok/s` typical at default `--prefill-chunk 1024`, `1,444 tok/s` at
 `--prefill-chunk 512`.*
@@ -1063,6 +1072,10 @@ Measured against the fp32 checkpoint (`cpu-ref`, identical logits to transformer
   17 min for GPTQ) for ~2 % decode speed.
 - At 4,096-token windows (sparse attention past 2,051): q8 on two B60s has KL `0.018` (`94.4 %` top-token match); q4
   GPTQ with `--kv-dtype i8` moves KL from `0.0816` (`f16`) to `0.0824` (`i8`, perplexity 7.25 vs 7.27, fp32 7.20).
+- On wikitext-2 test (4 chunks of 2,048 tokens, 4,092 scored positions): `q4 --group 128` GPTQ (18.0 GB device weights)
+  scores perplexity `7.114` vs `7.042` for `q4 --group 32` (+1.03 %, saving 3.1 GB VRAM). Enabling
+  `--backend-opt w4a8=on` on `q4 --group 128` shifts perplexity to `7.157` (ratio `1.006`, mean KL `0.0185`, median KL
+  `0.0068`, `94.60 %` same top-1 token) while also saving 1.1 GiB of step dequantization scratch.
 
 #### Long contexts and needle retrieval
 

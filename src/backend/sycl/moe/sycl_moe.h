@@ -105,10 +105,10 @@ struct MoeBlockWeights {
 // Whether moe_block takes these weights (and, `rows` > kMoeBlockRows, that many rows): the formats above, H and I
 // multiples of 256, E up to kMoeBlockMaxExperts, k up to kMoeBlockMaxTopK, the codes 64-byte aligned.
 bool moe_block_fits(const MoeBlockWeights& w, int64_t rows);
-size_t moe_block_scratch(const MoeBlockWeights& w, int64_t rows);
-// `scratch`: moe_block_scratch(w, rows) bytes, 64-byte aligned; x 16-byte aligned.
+size_t moe_block_scratch(const MoeBlockWeights& w, int64_t rows, bool w4a8 = false);
+// `scratch`: moe_block_scratch(w, rows, w4a8) bytes, 64-byte aligned; x 16-byte aligned.
 void moe_block(sycl::queue& q, const float* x, const float* logits, const MoeBlockWeights& w, float* out, int64_t rows,
-               void* scratch);
+               void* scratch, bool w4a8 = false);
 
 // The grouped GEMMs of moe_block past kMoeBlockRows rows (sycl_expert_gemm.cpp) over its (row, slot) pairs, whose
 // expert ids idx [rows, slots] (E: the shared expert) the route wrote: the pairs grouped by expert into passes, x
@@ -119,8 +119,8 @@ struct MoeGemmOut {
     const float* y = nullptr;
     const int32_t* place = nullptr;
 };
-size_t moe_gemm_scratch(const MoeBlockWeights& w, int64_t pairs);
+size_t moe_gemm_scratch(const MoeBlockWeights& w, int64_t pairs, bool w4a8 = false);
 MoeGemmOut moe_gemm(sycl::queue& q, const float* x, const int32_t* idx, const MoeBlockWeights& w, int64_t rows,
-                    int64_t slots, void* scratch);
+                    int64_t slots, void* scratch, bool w4a8 = false);
 
 }  // namespace xs::sycl_be

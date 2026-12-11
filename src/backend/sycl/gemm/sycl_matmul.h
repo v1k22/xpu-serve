@@ -32,7 +32,7 @@ void matmul_half_y(sycl::queue& q, Scratch& scratch, const X* x, const half* w, 
 // to f16 (f32 in f32 precision) and multiplied by oneMKL's GEMM. The paths past the GEMV read x in f16. A GGUF block
 // format takes the GEMV, from xmx_block_rows rows its matrix-engine version (gemv_block_xmx), up to few_rows rows that
 // kernel over tiles of 8 rows (gemm_block_xmx), or the dequantized weight.
-enum class QuantPath : uint8_t { Gemv, GemvXmx, FewRows, Tiled, Dequant };
+enum class QuantPath : uint8_t { Gemv, GemvXmx, FewRows, Tiled, W4A8, Dequant };
 constexpr int64_t kTiledLongK = 4096;  // QuantMatmulPlan::tiled_rows_long_k
 struct QuantMatmulPlan {  // what the device favours, set once per session
     bool f32 = false;           // f32 precision: the GEMV, else dequantize to f32 and oneMKL
@@ -48,6 +48,7 @@ struct QuantMatmulPlan {  // what the device favours, set once per session
     XmxDevice xmx() const { return XmxDevice{compute_units, xmx_wide_from}; }
     bool block_float = false;   // GGUF block-format weights are decoded to floats as they are uploaded
     bool moe_block = false;     // a MoE block whose weights moe_block takes runs as its launches (plan_moe)
+    bool w4a8 = false;          // opt-in W4A8 prefill GEMMs (s8 x s4 DPAS) on dense matmuls and MoE prefill
 };
 // The path for these shapes and this weight (x assumed 64-byte aligned; matmul_quant falls back to Dequant if not).
 QuantPath quant_path(int64_t m, int64_t n, int64_t k, const QuantWeight& w, const QuantMatmulPlan& plan);

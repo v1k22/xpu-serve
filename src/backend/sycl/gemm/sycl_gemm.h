@@ -103,6 +103,17 @@ template <typename Y>
 void quant_gemm_tiled(sycl::queue& q, const half* x, const QuantWeight& w, Y* y, int64_t m, int64_t n, int64_t k,
                       bool add = false);
 
+// Opt-in W4A8 prefill GEMM (sycl_w4a8_gemm.cpp; needs xmx_device): quantizes x per (row, group) to symmetric int8 and
+// multiplies directly against in-place q4 nibbles via s8 x s4 DPAS (2x peak Xe2 TOPS, no weight dequant copy).
+bool w4a8_gemm_fits(int64_t m, int64_t n, int64_t k, const QuantWeight& w);
+size_t w4a8_gemm_scratch(int64_t m, int64_t k, int64_t group);
+template <typename X, typename Y>
+void w4a8_gemm(sycl::queue& q, const X* x, const QuantWeight& w, Y* y, int64_t m, int64_t n, int64_t k, void* scratch,
+               bool add = false);
+template <typename X, typename Y>
+void w4a8_gemm_parts(sycl::queue& q, const X* x, const QuantPart<Y>* parts, int count, int64_t m, int64_t k,
+                     void* scratch);
+
 // out [N, K] = dequant(w) as f16 or f32, for the GEMM path.
 template <typename T>
 void dequantize(sycl::queue& q, const QuantWeight& w, T* out, int64_t n, int64_t k);

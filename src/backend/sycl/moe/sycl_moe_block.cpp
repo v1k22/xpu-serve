@@ -79,11 +79,11 @@ struct DecodeScratch {
 // GEMMs' (moe_gemm_scratch).
 struct RowsScratch {
     size_t weights, gemm, bytes;
-    RowsScratch(const MoeBlockWeights& w, int64_t rows) {
+    RowsScratch(const MoeBlockWeights& w, int64_t rows, bool w4a8) {
         const auto pairs = static_cast<size_t>(rows * (w.top_k + (w.shared() ? 1 : 0)));
         weights = align64(pairs * sizeof(int32_t));
         gemm = weights + align64(pairs * sizeof(float));
-        bytes = gemm + moe_gemm_scratch(w, static_cast<int64_t>(pairs));
+        bytes = gemm + moe_gemm_scratch(w, static_cast<int64_t>(pairs), w4a8);
     }
 };
 
@@ -743,8 +743,8 @@ void combine_rows(sycl::queue& q, const float* y, const int32_t* place, const fl
 }
 
 void moe_block_rows(sycl::queue& q, const float* x, const float* logits, const MoeBlockWeights& w, float* out,
-                    int64_t rows, void* scratch) {
-    const RowsScratch at(w, rows);
+                    int64_t rows, void* scratch, bool w4a8) {
+    const RowsScratch at(w, rows, w4a8);
     char* base = static_cast<char*>(scratch);
     auto* idx = reinterpret_cast<int32_t*>(base);
     auto* wts = reinterpret_cast<float*>(base + at.weights);
@@ -753,7 +753,7 @@ void moe_block_rows(sycl::queue& q, const float* x, const float* logits, const M
         route_rows_t<PER, SW>(q, logits, x, static_cast<const SW*>(w.shared() ? w.shared_logit : nullptr), idx, wts,
                               rows, w);
     });
-    const MoeGemmOut g = moe_gemm(q, x, idx, w, rows, picks, base + at.gemm);
+    const MoeGemmOut g = moe_gemm(q, x, idx, w, rows, picks, base + at.gemm, w4a8);
     combine_rows(q, g.y, g.place, wts, out, rows, w.hidden, picks);
 }
 
@@ -790,16 +790,16 @@ bool moe_block_fits(const MoeBlockWeights& w, int64_t rows) {
            expert_gemm_quant_fits(w.down, pairs, w.experts + 1, w.hidden, w.inter);
 }
 
-size_t moe_block_scratch(const MoeBlockWeights& w, int64_t rows) {
-    return rows <= kMoeBlockRows ? DecodeScratch(w, rows).bytes : RowsScratch(w, rows).bytes;
+size_t moe_block_scratch(const MoeBlockWeights& w, int64_t rows, bool w4a8) {
+    return rows <= kMoeBlockRows ? DecodeScratch(w, rows).bytes : RowsScratch(w, rows, w4a8).bytes;
 }
 
 void moe_block(sycl::queue& q, const float* x, const float* logits, const MoeBlockWeights& w, float* out, int64_t rows,
-               void* scratch) {
+               void* scratch, bool w4a8) {
     XS_CHECK(moe_block_fits(w, rows) && aligned(x, 16) && aligned(scratch, 64), "sycl moe_block: ", rows, " rows over ",
              w.experts, " experts of ", w.inter, " (hidden ", w.hidden, ", top ", w.top_k, ")");
     if (rows <= kMoeBlockRows) return moe_block_decode(q, x, logits, w, out, rows, scratch);
-    moe_block_rows(q, x, logits, w, out, rows, scratch);
+    moe_block_rows(q, x, logits, w, out, rows, scratch, w4a8);
 }
 
 }  // namespace xs::sycl_be

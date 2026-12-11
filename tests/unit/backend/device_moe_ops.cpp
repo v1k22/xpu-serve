@@ -41,6 +41,20 @@ xs::test::moe::Env block_env() {
     return env;
 }
 
+xs::test::moe::Env block_w4a8_env() {
+    xs::test::moe::Env env = block_env();
+    if (dev::is_f16()) {
+        env.block_rel = 2e-2;
+        env.compile = [](const xs::graph::Graph& g, const xs::WeightStore& w) {
+            xs::SessionOptions o = dev::options();
+            o.extra["moe"] = "block";
+            o.extra["w4a8"] = "on";
+            return dev::backend().compile(g, w, o);
+        };
+    }
+    return env;
+}
+
 }  // namespace
 
 TEST_SUITE("device moe ops" * doctest::skip(!dev::enabled())) {
@@ -53,6 +67,13 @@ TEST_SUITE("device moe ops" * doctest::skip(!dev::enabled())) {
         xs::test::moe::moe_block_fused(block_env(), FusedCase{DType::Q4, 64, 16, 4, 256, 512, true, {1, 4, 8, 33}});
         xs::test::moe::moe_block_fused(block_env(), FusedCase{DType::Q4, 128, 256, 8, 256, 256, true, {1, 8, 70}});
         xs::test::moe::moe_block_fused(block_env(), FusedCase{DType::Q8, 64, 32, 2, 256, 256, false, {1, 6, 50}});
+    }
+    TEST_CASE("moe block w4a8 prefill: q4 banks at groups 32, 64 and 128 with shared expert") {
+        using xs::DType;
+        using xs::test::moe::FusedCase;
+        xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 32, 32, 4, 512, 256, true, {1, 9, 40}});
+        xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 64, 16, 4, 256, 512, true, {1, 33}});
+        xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 128, 64, 8, 256, 256, true, {1, 70}});
     }
     TEST_CASE("div, softmax and reduce_sum") { xs::test::moe::div_softmax_reduce(device_env()); }
     TEST_CASE("top-k values and indices, ties to the lower index") { xs::test::moe::topk_rows(device_env()); }
