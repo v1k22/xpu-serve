@@ -937,228 +937,189 @@ and DSpine drafters against their PyTorch code.
 ### Qwen4-35B-A3B
 
 `Qwen/Qwen4-35B-A3B` (`qwen4_moe`, Apache 2.0): Qwen3.6-35B-A3B's decoder with a gated residual of 4 streams in
-place of its norms, an n-gram embedding read from a 160M-row table, and sparse attention in its full-attention
-layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text and images (its Qwen3-VL tower). A reasoning
-model: thinking is on (effort high) unless a request turns it off. Its MTP head drafts (`--spec mtp`). Not yet:
-video. Its GGUF files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
+place of its norms, an n-gram embedding read from a 160M-row host table, and sparse attention in its full-attention
+layers ([docs/decisions/0045](docs/decisions/0045-qwen4.md)). Text and images (Qwen3-VL vision tower; video not yet
+supported). A reasoning model: thinking is on (`reasoning_effort: "high"`) unless a request turns it off. Its MTP
+head drafts (`--spec mtp`). GGUF files: [Qwen4-35B-A3B GGUF](#qwen4-35b-a3b-gguf).
 
-Speed on one Arc Pro B60 since the kernels adopted from Xenithium (docs/decisions/0047, main 39f88fe, q4 pack,
-`bench`): prefill 3,211 / 3,704 / 3,386 tok/s at prompts of 512 / 2,048 / 16,384 tokens (before 2,238 / 2,377 /
-2,307), decode 74 to 80 tok/s (65 to 69), 111 tok/s with `--spec mtp --spec-k 2` over chat prompts (92) and 95 over
-16K prompts (85). The tables below were measured before those kernels (2026-12-06) unless they say otherwise.
-Since the host side of a step (decision 0047, round 2: the n-gram rows on one thread, pinned staging): decode 99 /
-90 / 86 tok/s after those prompts (82 / 77 / 75 the same day before it), 100 over chat prompts (82), 140 with MTP
-k = 2 over chat prompts (110) and 118 over 16K prompts (97); prefill within 1 % (chat prompts 5 to 7 % faster).
-Since its sparse attention at decode (decision 0047, round 2: the selection of a few queries in a dense layout, a
-decode attention kernel): past 2,051 tokens decode 93 / 93 / 92 tok/s after prompts of 2,048 / 16,384 / 32,768
-tokens (89 / 86 / 85 before), 129 with MTP k = 2 over 16K prompts (118) and 161 after a 32K prompt (151); the sparse
-attention 0.72 ms of the step's 9.8 ms on the device at 16K (1.6 of 10.7); below the budget and prefill unchanged.
-Since a Gated DeltaNet layer's short step runs in one launch (decision 0047, round 2: its decode core, a and b's
-projections in it): decode 104 / 98 / 97 tok/s after prompts of 512 / 2,048 / 16,384 tokens (99 / 94 / 93 before),
-104 over chat prompts (100); an MTP round 3 % shorter: over 46 prompts MTP k = 2 decodes 149 tok/s (146.5 before)
-at the same acceptance (2.34 / 2.36 tokens a verify), while the six chat prompts alone moved with their text (136
-against 139); prefill within 1 %. Since a sampled row's candidates stay on the device (round 2: the k largest logits,
-the sums and a draw from the whole row): over chat prompts sampled at temperature 0.8 and top-k 40 104 tok/s (99), at
-temperature 1 over the whole vocabulary 104 (90), with top-p 0.95 104 (90), at temperature 1 with `top_logprobs` 5 104
-(83); with MTP k = 2 139 tok/s at temperature 1 (110), and greedy MTP k = 2 140 (136: the drafts' shortlist on the
-same selection, 0.31 to 0.06 ms a draft). Since the MTP drafter's hidden rows stay on the device (round 2: per-row
-exact session buffers, `BufferScatter` / `BufferGather`, 16.1 MiB at `--prefill-chunk 512` or 32.1 MiB at 1,024):
-MTP k = 2 prefill is 3,658 tok/s at 2K (+20.8 %, from 3,028), 3,301 at 16K (+19.1 %, from 2,771), 3,098 over the three
-16K prompts (+17.8 %, from 2,630), and 1,044 over chat prompts (+4.6 %); decode 176.9 / 174.0 / 134.4 / 141.2 tok/s
-(+0.6 to +1.3 %) at identical acceptance. With vision enabled on one 24 GB card at `--ctx 8192 --spec mtp --spec-k 2`,
-pass `--kv-dtype i8` or `--prefill-chunk 512` to keep images alongside the 32 MiB row buffer (up to 1,718 or 1,748
-image tokens).
-
-Straight from the Hub (its 70 GB of weights do not fit a card: the first start converts them once to the q4 pack
-below in xpu-serve's cache, about 24 minutes on an Arc Pro B60, and again once for a pack an earlier convert made, its
-tower in bf16; later starts take 10 seconds):
+Straight from the Hub (its 70 GB of weights do not fit one 24 GB card: the first start converts them once into a q4
+pack in xpu-serve's cache, about 24 minutes on an Arc Pro B60; later starts take ~10 seconds):
 
 ```bash
 xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU
 ```
 
-Optimized (a q4 pack's 21.1 GB of device weights fit one 24 GB card; its MTP head drafts, 0.5 GB more):
+Optimized (q4 pack: 21.1 GB device weights on one 24 GB card; MTP head adds 0.5 GB):
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q4 --quant q4
-xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --spec mtp --spec-k 2              # the fastest decode
-xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 49152                  # the most accurate cache
-xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 90112 --kv-dtype i8    # the longest context
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --spec mtp --spec-k 2              # fastest decode
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 49152                  # most accurate cache
+xpu-serve serve ~/models/Qwen4-35B-A3B-q4 --device GPU --ctx 90112 --kv-dtype i8    # longest single-card context
 ```
 
-Most accurate (a q8 pack, 33.6 GiB of device weights, split across two 24 GB cards):
+Most accurate (q8 pack: 33.6 GiB device weights across two 24 GB cards):
 
 ```bash
 xpu-serve convert -hf Qwen/Qwen4-35B-A3B --out ~/models/Qwen4-35B-A3B-q8 --quant q8
 xpu-serve serve ~/models/Qwen4-35B-A3B-q8 --devices GPU.0,GPU.1 --ctx 262144
 ```
 
-- **The n-gram table stays in host memory**: 21.8 GB at q8 in a pack (the release's is 41 GB of BF16), 16 rows of 128
-  read a token, as llama.cpp keeps it. Give the host that much free memory beside the pack's files. A host with at
-  least twice the table's size in memory maps its pages at load (0.4 to 0.8 s from the page cache); a smaller one
-  reads them as steps need them (a page fault the first time each is read), and its load says so.
-- **Context**: sparse attention lets a token attend to the 2,048 tokens its indexer picks (512 groups of 4) and its
-  own unfinished group. Up to 2,051 tokens that is every earlier token, so `--ctx 2051` or less builds plain causal
-  attention (exact, and the fastest decode); a longer `--ctx` builds the sparse kernels. The model's positions go to
-  1M tokens; one 24 GB card holds 63,488 with an f16 cache and 111,616 with `--kv-dtype i8` beside the q4 pack (23,680
-  and 13,600 bytes a token with the indexer's keys and group keys). The sparse kernels read f16 and i8 caches; the
-  TurboQuant formats are refused by name.
-- **Thinking**: `reasoning_effort` `xhigh`, `high` (the default), `low` or `off`, at the top level of the request or
-  in `chat_template_kwargs`; `enable_thinking: false` is `off`; any other effort is refused by name, as the
-  reference's tokenizer refuses it. History keeps its reasoning (`preserve_thinking`, default true).
-- **The prompt is the reference's**: the checkpoint renders conversations in Python (`encoding_qwen4.py`), which
-  xpu-serve ports (`chat/qwen4_encoding`), and message text is tokenized as text: a user who writes `<think>` or
-  `<|im_end|>` gets ordinary tokens. The Jinja template in `tokenizer-compat/` is not used (it cannot render OpenAI
-  tool-call history).
-- **Sampling** defaults from generation_config.json: temperature 1.0, top_k 20, top_p 0.95.
+Key options and behavior:
 
-Images (`image_url` parts) by default on one B60 with the q4 pack: the server reserves at load the device memory of
-the largest image its tower takes beside the context, and refuses a larger one by name (a 400 naming the
-`--image-max-pixels` that fits it); the log says how large an image fits:
+- **Host n-gram table**: 21.8 GB at q8 in a pack (41 GB BF16 in the release), 16 rows of 128 read per token. A host
+  with at least twice the table's size in RAM maps its pages at load (0.4 to 0.8 s from the page cache); a smaller
+  host (such as a 32 GB laptop) demand-pages them as steps need them and logs that at load.
+- **Context and sparse attention**: each token attends to 2,048 indexed tokens (512 groups of 4) plus its unfinished
+  group. Up to `--ctx 2051` builds plain causal attention (exact, fastest decode); longer `--ctx` builds the sparse
+  kernels. One 24 GB card holds up to 63,488 tokens in `f16` KV (23,680 B/tok) or 111,616 in `--kv-dtype i8`
+  (13,600 B/tok, including indexer keys and group keys). Sparse attention supports `f16` and `i8`; TurboQuant formats
+  are refused by name.
+- **Thinking**: `reasoning_effort` accepts `xhigh`, `high` (default), `low`, or `off` at the request top level or in
+  `chat_template_kwargs`; `enable_thinking: false` maps to `off`. Other values are refused by name. History preserves
+  reasoning by default (`preserve_thinking: true`).
+- **Prompt encoding**: ported directly from the checkpoint's `encoding_qwen4.py` (`chat/qwen4_encoding`). Message
+  text is tokenized literally (`<think>` or `<|im_end|>` in user text becomes ordinary tokens); the Jinja template in
+  `tokenizer-compat/` is not used.
+- **Sampling defaults** (`generation_config.json`): `temperature: 1.0`, `top_k: 20`, `top_p: 0.95`.
+
+#### Speed
+
+Current throughput on Arc Pro B60 and Arc B390 (`q4` GPTQ pack and two-card `q8` pack, `bench`, greedy; round-by-round
+kernel history in [docs/decisions/0047](docs/decisions/0047-xenithium-kernels.md)):
+
+| Hardware & pack | Workload | Plain decode | MTP `k=2` decode | Prefill (plain / MTP) |
+|---|---|---:|---:|---:|
+| Arc Pro B60, q4 pack | 512t prompt (`f62047e`) | **119.0 tok/s** | **190.9 tok/s** (2.89/v) | 3,205 / 3,188 tok/s |
+| Arc Pro B60, q4 pack | chat prompts (`bench --prompts`) | 104 tok/s | 141.2 tok/s | 1,044 tok/s (MTP) |
+| Arc Pro B60, q4 pack | 2,048t prompt | 98 tok/s | 176.9 tok/s | 3,783 / 3,658 tok/s |
+| Arc Pro B60, q4 pack | 16,384t prompt | 97 tok/s | 134.4-174.0 tok/s | 3,386 / 3,301 tok/s |
+| Two Arc Pro B60s, q8 pack | 2,048t prompt | 75.5 tok/s | 106.8 tok/s | 3,140 tok/s |
+| Arc B390 iGPU (30 GB RAM), q4 pack | short chat (43t real) | **44.4 tok/s** | **63.8 tok/s** (2.28/v) | 355 tok/s |
+| Arc B390 iGPU (30 GB RAM), q4 pack | 512t prompt | **44.15 tok/s** | **81.0 tok/s** (2.89/v) | 1,233 / 1,160 tok/s |
+| Arc B390 iGPU (30 GB RAM), q4 pack | 2,048t prompt | **42.85 tok/s** | **76.45 tok/s** (2.82/v) | 1,278-1,444 tok/s* |
+
+*\*Arc B390 2,048t prefill: `1,278-1,406 tok/s` typical at default `--prefill-chunk 1024`, `1,444 tok/s` at
+`--prefill-chunk 512`.*
+
+- **Sampled decode on Arc Pro B60** (q4 pack, chat prompts, on-device candidate selection): **104 tok/s** plain at
+  `temperature=0.8, top_k=40`, `temperature=1.0`, `top_p=0.95`, or `temperature=1.0, top_logprobs=5` (matching greedy);
+  **139 tok/s** with MTP `k=2` at `temperature=1.0`.
+- **Long-context decode on Arc Pro B60** (q4 pack, sparse attention past 2,051 tokens): **93 / 93 / 92 tok/s** plain
+  at 2K / 16K / 32K (16K sparse attention takes 0.72 ms of a 9.8 ms device step), **161 tok/s** with MTP `k=2` at 32K.
+
+#### Images
+
+Images (`image_url` parts) work by default on one 24 GB card alongside the q4 pack. At load, the server reserves device
+memory for the largest image that fits beside the requested context and refuses larger images with a `400` naming the
+`--image-max-pixels` value that fits:
 
 ```bash
-xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU                         # images of up to 5,627 tokens
-xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU --spec mtp --spec-k 2   # with drafting: up to 2,126 tokens
+xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU                         # images up to 5,627 tokens
+xpu-serve serve -hf Qwen/Qwen4-35B-A3B --device GPU --spec mtp --spec-k 2   # with MTP: up to 1,718-2,126 tokens
 ```
 
-- **What fits** beside the q4 pack: the context comes first, images get what it leaves (f16 cache, default
-  `--prefill-chunk`; the tower at q8 in a pack of convert revision 3, or in bf16 in a pack made before):
+Maximum image size beside the q4 pack on one 24 GB card (`f16` KV cache, default `--prefill-chunk 1024`; packs from
+`convert` revision 3 store the tower at q8, older packs in bf16):
 
-  | `--ctx` | Images of up to (tower at q8) | (tower in bf16) | With `--spec mtp --spec-k 2` (q8) |
-  |---|---|---|---|
-  | 8,192 (default) | 5,627 tokens | 4,010 | 2,126 |
-  | 12,288 | | 3,466 | text |
-  | 16,384 | 4,539 | 2,875 | |
-  | 20,480 | | 2,280 | |
-  | 24,576 | 3,450 | text | |
-  | 32,768 | 2,261 | | |
+| `--ctx` | Tower at q8 (default) | Tower in bf16 | With `--spec mtp --spec-k 2` (q8) |
+|---|---|---|---|
+| 8,192 (default) | 5,627 tokens | 4,010 tokens | 1,718-2,126 tokens* |
+| 12,288 | - | 3,466 tokens | text only |
+| 16,384 | 4,539 tokens | 2,875 tokens | text only |
+| 20,480 | - | 2,280 tokens | text only |
+| 24,576 | 3,450 tokens | text only | text only |
+| 32,768 | 2,261 tokens | text only | text only |
 
-  "Text": not even the smallest image (64 tokens) fits, and the model is served as text with a warning. The tower in
-  bf16 leaves no room beside the MTP head at 8,192 either. `--no-vision` leaves the tower out (the text contexts
-  above); `--kv-dtype i8` or a smaller `--prefill-chunk` leaves images more room.
-- **Memory**: the tower holds 574 MiB of weights at q8 (852 in bf16: the MLP's output projections, 4,304 columns,
-  stay bf16 at group 32), and about 155 KB a token of the image it runs (its values in f16, its attention on the
-  fused kernel), in the one step workspace the decoder's sessions share on the device: an image of 2,000 tokens takes
-  about the decoder's own step (0.3 GiB at 1,024-token chunks), so it costs nothing beside it.
-- **An image's tokens**: one per 32 x 32 pixels after Qwen2-VL's resize within the processor's bounds (65,536 to
-  16,777,216 pixels): a 640 x 480 photo is 300 tokens, an 800 x 520 receipt 400, a 2048 x 1365 photo 2,752 (refused
-  beside the MTP head at 8,192: `--image-max-pixels 2177024` resizes it to fit). The tower takes 70 to 120 ms an image
-  of 260 to 400 tokens on the B60, 2.8 s for 2,752.
-- **Answers** (thinking off, greedy): two cats and two remotes counted; the four people on a baseball field named
-  (pitcher, batter, catcher, umpire); every item, price and the total of a receipt read; a skier and a woman with
-  her dog on a beach described; with the receipt after 3,300 tokens of notes (3,661 tokens, past the sparse budget)
-  its total and a line item read back. The same with the tower at q8 and with the MTP head. Prefill 940 to 2,100
-  tok/s and decode 66 to 74 tok/s for those prompts by default, decode 85 to 101 tok/s with `--spec mtp --spec-k 2`.
-- **The tower's rows** against transformers fp32 (f16 on the B60, four photos of 260 to 2,752 tokens): cosine
-  0.99994 to 0.999999 in bf16, 0.99988 to 0.99995 at q8.
+*\*With the 32 MiB on-device MTP row buffer (`--prefill-chunk 1024`), pass `--kv-dtype i8` or `--prefill-chunk 512` to
+keep up to 1,718-1,748 image tokens at `--ctx 8192 --spec mtp --spec-k 2`. "Text only" means fewer than 64 image
+tokens fit, so vision is disabled with a warning. Pass `--no-vision` to reclaim tower memory for longer text
+contexts.*
 
-Accuracy of the packs, against the checkpoint in fp32 (cpu-ref, the same logits as transformers) over wikitext-2's
-test split, 8 windows of 512 tokens (2,040 positions):
+- **Memory**: the vision tower uses 574 MiB at q8 (852 MiB in bf16; its 4,304-column MLP outputs stay bf16 at group 32)
+  and ~155 KB/token in the shared step workspace (an image of ~2,000 tokens fits inside the decoder's 0.3 GiB step
+  workspace at no extra cost).
+- **Token count and encode time**: 1 token per 32 x 32 pixels after Qwen2-VL resizing (65,536 to 16,777,216 pixels).
+  A 640 x 480 photo is 300 tokens (70-120 ms on B60), an 800 x 520 receipt is 400 tokens, and a 2048 x 1365 photo is
+  2,752 tokens (2.8 s on B60; pass `--image-max-pixels 2177024` to fit beside MTP at `--ctx 8192`).
+- **Quality**: greedy visual answers (cats/remotes count, baseball players, full receipt line items and total, beach
+  scene, receipt recall after 3,300 tokens of text past the sparse budget) match across bf16 tower, q8 tower, and MTP.
+  Tower rows against transformers fp32 (f16 on B60): cosine `0.99994-0.999999` (bf16) and `0.99988-0.99995` (q8).
 
-| Pack | Device weights | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token | Decode | Prefill (512 / 1,900 tokens) |
-|---|---|---|---|---|---|---|
-| q8, two cards (`--devices`) | 33.6 GiB | 6.95 | 0.025 | 93.6 % | 49 tok/s | |
-| q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.087 | 86.7 % | 64 tok/s | 2,220 / 2,400 tok/s |
-| q4 (GPTQ, the default) | 21.1 GB | 6.96 | 0.096 | 86.4 % | 66 tok/s | 2,240 / 2,390 tok/s |
-| q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % | 67 tok/s | - / 2,240 tok/s |
+#### Pack accuracy
 
-- The model is more sensitive to rounding than its predecessors: q8 moves it 40 times as far as Qwen3-8B (KL 0.024
-  against 0.0006), and transformers with the same rounding applied to its weights moves as far, so it is the model,
-  not the engine. A KV cache of i8, turbo4 or turbo3 adds little at this length (KL 0.096, 0.100, 0.112 with the GPTQ
-  pack).
-- `--method awq-gptq` is the closest q4 pack for 2 % of decode speed; GPTQ took 17 minutes on the B60, AWQ-GPTQ 18.
-- 1.5 GiB of the card is left at `--ctx 2048` with the q4 pack.
-- Decode moves by a few tok/s from run to run on the B60 (63 to 68 tok/s for the GPTQ pack); a 64-token prompt
-  prefills at 1,040 tok/s. The expert matmuls of a prompt read the pack's q4 codes in place on the matrix engines
-  (`sycl_expert_gemm.cpp`): 86 of 448 ms of a 1,024-token step, where dequantizing every expert to f16 for oneMKL
-  took 242 of 622.
+Measured against the fp32 checkpoint (`cpu-ref`, identical logits to transformers) on wikitext-2 test (8 windows of
+512 tokens, 2,040 positions):
 
-Long contexts on the Arc Pro B60, q4 GPTQ pack (one sequence; the prompt in steps of 1,024 tokens):
+| Pack | Device weights | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token |
+|---|---:|---:|---:|---:|
+| q8, two cards (`--devices`) | 33.6 GiB | 6.95 | 0.025 | 93.6 % |
+| q4, `--method awq-gptq` | 21.1 GB | 7.00 | 0.087 | 86.7 % |
+| q4 (GPTQ, default) | 21.1 GB | 6.96 | 0.096 | 86.4 % |
+| q4, `--method rtn` | 21.1 GB | 7.31 | 0.152 | 83.8 % |
 
-| `--kv-dtype` | `--ctx` | Prompt | Prefill | Decode after it | Needles found |
-|---|---|---|---|---|---|
-| f16 (auto) | 2,048 (plain attention) | 512 / 1,900 | 2,240 / 2,390 tok/s | 66 tok/s | |
-| f16 (auto) | 16,384 | 16,000 | 2,280 tok/s | 65 tok/s | |
-| f16 (auto) | 63,488 | 62,000 | 2,235 tok/s | 65 tok/s | 3 of 3 (62,434-token prompt) |
-| i8 | 111,616 | 110,000 | 2,125 tok/s | 62 tok/s | 2 of 3 (111,116-token prompt) |
+- Qwen4 is more sensitive to quantization than Qwen3 (q8 KL is 0.024 vs 0.0006 on Qwen3-8B; transformers shows the
+  same shift under identical rounding). `--method awq-gptq` gives the closest q4 pack (~18 min convert on B60 vs
+  17 min for GPTQ) for ~2 % decode speed.
+- At 4,096-token windows (sparse attention past 2,051): q8 on two B60s has KL `0.018` (`94.4 %` top-token match); q4
+  GPTQ with `--kv-dtype i8` moves KL from `0.0816` (`f16`) to `0.0824` (`i8`, perplexity 7.25 vs 7.27, fp32 7.20).
 
-| q8 on two B60s, f16 (auto) | 32,768 | 32,000 | 1,975 tok/s | 42 tok/s | |
-| q8 on two B60s, i8 | 131,072 | 130,000 | 1,174 tok/s | 33 tok/s | |
-| q8 on two B60s, f16 (auto) | 262,144 | 260,492 | 1,040 tok/s | | 3 of 3 (2.6 GiB left on each card) |
+#### Long contexts and needle retrieval
 
-- **Best accuracy: the q8 pack on two B60s with an f16 cache, 262,144 tokens tested** (KL from fp32 0.018 at
-  4,096-token windows, the same top token 94.4 %; each card holds 16.8 GiB of weights and 11,520 bytes a token).
-- **On one B60: an f16 cache up to 63,488 tokens, or (the best balance) an i8 cache up to 111,616**: at 4,096-token
-  windows (sparse attention past 2,051) the i8 cache moves the pack's KL from fp32 from 0.0816 to 0.0824 and the same
-  top token from 87.1 to 87.5 % (wikitext-2, 2 windows, 4,094 positions; perplexity 7.25 and 7.27, fp32 7.20).
-- A needle is one line of thousands like `Note 17: entry 19 links to entry 37.`, asked for by number at the start, the
-  middle and the end of the prompt (thinking off); every answer was the line, word for word, but the middle one at
-  111k with the i8 cache (another note's line; builds before the group keys were kept answer the same, and with
-  7,150 notes, 116k tokens, all three were right).
-- Past 2,051 tokens decode holds about 65 tok/s to 63k and 62 at 110k: each complete group's indexer key is kept in
-  the indexer's slot and a step makes only its new ones (the sparse attention is 1.6 ms of a 12.5 ms step on the
-  device at 16k, 2.6 of 14.2 at 111k; making every key each step took 2.0 of 12.9 and 6.2 of 17.2 at 116k). Keeping
-  them takes 64 bytes a token in each of the 10 full-attention layers. Prefill holds about 2,100 to 2,280 tok/s out
-  to 111k tokens.
-- The server reserves the KV cache, a prompt step's memory and its scratch (the expert matmuls', the sparse
-  attention's) at load; a larger `--ctx` is refused at load with the largest that fits.
+Tested on Arc Pro B60 (single sequence, 1,024-token prefill chunks; needle = exact line lookup at start, middle, and
+end of prompt with thinking off):
 
-**Its MTP head** (`--spec mtp`; one sparse-attention MoE layer inside gated residuals of its own, reading the last
-layer's streams, as llama.cpp's `qwen4exp` runs it; docs/decisions/0045). `convert` quantizes it (round to nearest,
-as every drafter): a pack made before keeps it in bf16 (1.7 GB), which does not fit one card beside the q4 trunk, and
-is refused at load with a warning to convert again. Greedy decode over 24 chat prompts (thinking off, up to 256 new
-tokens each, `bench --prompts`) at `--ctx 2048`, and over three prompts of 15.8k tokens of wikitext-2 (a long answer
-asked) at `--ctx 16384`; tok/s, with tokens a verify in parentheses, the second of two runs:
+| Pack & hardware | `--kv-dtype` | `--ctx` | Tested prompt | Needles found | Notes |
+|---|---|---:|---:|---|---|
+| q4 GPTQ, one B60 | `f16` (auto) | 63,488 | 62,434 tokens | 3 / 3 | largest `f16` context on 24 GB |
+| q4 GPTQ, one B60 | `i8` | 111,616 | 111,116 tokens | 2 / 3 (3 / 3 at 116k) | best single-card balance |
+| q8, two B60s | `f16` (auto) | 262,144 | 260,492 tokens | 3 / 3 | 2.6 GiB left per card; KL 0.018 |
 
-| Arc Pro B60 | spec off | k = 1 | k = 2 | k = 3 | k = 4 | `--spec-adaptive`, k up to 4 |
-|---|---|---|---|---|---|---|
+- Complete groups' indexer keys stay cached in the indexer slot (64 bytes/token across the 10 full-attention layers),
+  so each decode step computes only newly completed groups and maintains near-constant decode speed out to 111k tokens.
+- The server reserves the full KV cache, step arena, and scratch at load; any `--ctx` that does not fit is refused
+  with the maximum that does.
+
+#### Speculative decoding (MTP head)
+
+Qwen4's MTP head (one sparse-attention MoE layer inside gated residuals, reading the last layer's streams;
+[docs/decisions/0045](docs/decisions/0045-qwen4.md)) is quantized into the pack by `convert` (~0.5 GB on GPU, plus
+16.1 MiB / 32.1 MiB for the on-device hidden ring at `--prefill-chunk 512 / 1024`). Older packs with a 1.7 GB bf16
+MTP head do not fit one card beside the q4 trunk and must be re-converted.
+
+Draft-count sweep (baseline pre-round-1 measurement over 24 chat prompts at `--ctx 2048` and three 15.8k prompts at
+`--ctx 16384`; tokens/verify in parentheses, see [Speed](#speed) above for current throughput):
+
+| Arc Pro B60 (sweep) | `spec off` | `k = 1` | `k = 2` | `k = 3` | `k = 4` | `--spec-adaptive` (`k <= 4`) |
+|---|---:|---:|---:|---:|---:|---:|
 | q4 pack (GPTQ), `--ctx 2048` | 68.5 | 89.8 (1.81) | **91.6** (2.21) | 89.6 (2.34) | 80.4 (2.38) | **96.8** (2.18) |
-| q4 pack (GPTQ), `--ctx 16384`, 15.8k-token prompts | 66.2 | | **90.3** (2.20) | | | |
-| GGUF UD-IQ4_XS, `--ctx 2048` | 57.2 | 80.0 (1.82) | **82.4** (2.24) | 76.1 (2.37) | 69.3 (2.45) | |
-| GGUF UD-IQ4_XS, `--ctx 16384`, 15.8k-token prompts (*) | 47.4 | 65.6 (1.81) | **69.4** (2.28) | 66.0 (2.44) | 58.2 (2.40) | |
+| q4 pack (GPTQ), 15.8k prompts | 66.2 | - | **90.3** (2.20) | - | - | - |
+| GGUF UD-IQ4_XS, `--ctx 2048` | 57.2 | 80.0 (1.82) | **82.4** (2.24) | 76.1 (2.37) | 69.3 (2.45) | - |
 
-(*) Measured before a decode step past 2,051 tokens stopped building its plan anew and making every group key again
-(the q4 pack's row at 16k was 53.3 off and 73.7 at k = 2 then); expect it higher now.
+- **Acceptance matches llama.cpp**: per-draft acceptance at `k = 1..4` is `0.824 / 0.623 / 0.460 / 0.364` on
+  `UD-IQ4_XS` (`0.816 / 0.632 / 0.465 / 0.358` on llama.cpp CPU `--spec-type draft-mtp`) and `0.814 / 0.609 / 0.451 /
+  0.349` on our q4 pack. Because chained drafts drop off quickly, `--spec-k 2` is the default sweet spot and
+  `--spec-adaptive` adjusts per request.
+- **Greedy text**: bit-identical to plain decode on `cpu-ref` (f32). On GPU f16, verify uses multi-row matrix-engine
+  GEMVs while plain decode uses single-row GEMVs, causing occasional near-tie synonym splits; `--backend-opt
+  gemv=vector` aligns 5 of 6 chat replies word for word.
 
+#### Parity
 
-- **Acceptance is llama.cpp's**: of the drafts at k = 1 to 4, 0.824 / 0.623 / 0.460 / 0.364 with the UD-IQ4_XS file,
-  where llama.cpp's master (`--spec-type draft-mtp`, CPU, the same file and prompts) accepts 0.816 / 0.632 / 0.465 /
-  0.358; the q4 pack 0.814 / 0.609 / 0.451 / 0.349. The first draft is right four times in five, a chained one far
-  less often (the one layer drafts from its own state), so k = 2 is best; `--spec-adaptive` learns the count a
-  request's text deserves.
-- **Served** (`serve`, the six prompts of the 24 first, `/v1/chat/completions`): the q4 pack decodes 65 → 93 tok/s at
-  temperature 0 and 60 → 82 with the model's sampling (temperature 1, top-k 20, top-p 0.95) at k = 2, `--ctx 2048`;
-  56 → 80 and 57 → 76 at `--ctx 16384`; UD-IQ4_XS 54 → 72 and 55 → 62.
-- **Greedy text** with drafting is the model's own on cpu-ref (f32, every row's sums apart: the same text with k = 0,
-  2 and 3). On the GPU at f16 a verify's rows take other matmul paths than a decode step's one row (the
-  matrix-engine GEMVs, x rounded to f16), and this model's synonyms are near ties: with k = 2, 1 of 6 replies equals
-  the plain one word for word (the first change at "splintered" / "broken", "Principle" / "Idea"); with
-  `--backend-opt gemv=vector` (every row on the vector GEMV) 5 of 6 do, at 92 tok/s.
-- Memory: the head and its shortlist take 0.5 GB of the card (q4 pack: 0.9 GiB left at `--ctx 2048`, 0.5 GiB at
-  16,384). A prompt step costs about 15 % more while drafting (the head runs over every pair of the chunk).
-
-Checked against transformers (its `qwen4_moe` on main, fp32): tiny checkpoints (`make_tiny.py --arch qwen4_moe`)
-dense and with a sparse budget of 16 tokens, logits within 3.6e-7 and every greedy token equal, on cpu-ref and the
-B60 at f32; the real checkpoint on cpu-ref at f32 on 7 prompts (up to 1,703 tokens), logits at cosine 1 and every
-greedy token (32 a prompt) equal; past the budget (2,995 tokens, sparse) cosine 0.9998 and every greedy token equal,
-where transformers moves from itself by cosine 0.9994 when its gated delta rule runs token by token instead of in
-chunks (the f32 summation order alone; an fp64 indexer in transformers changes nothing). The GPU's sparse attention
-against cpu-ref's fp64 op: within 4e-8 over an f16 cache, 1.5e-4 over int8 (`device_sparse_attention.cpp`). The
-tokenizer and chat prompts against the reference's own (`tests/fixtures/
-tokenizer/qwen4_cases.json`, `tests/fixtures/chat/qwen4_*`).
-
-Images, against transformers fp32 (`hf_media_reference.py`, `media_parity.cpp`): a tiny checkpoint with a tower
-(`make_tiny.py --arch qwen4_moe_vl`, a sparse budget of 16 tokens, so every image prompt is past it) on cpu-ref,
-patches, tower rows and logits within 4e-7 and every greedy token equal (with the group keys rotated at the token
-index instead of their positions on three axes: cosine 0.9967, 3 of 32 greedy tokens); the same with a dense budget
-on the B60 at f32 and f16 (cosine 1, 32 of 32). The release on cpu-ref at f32 on three photos and a receipt (291 to
-431 tokens): tower rows and last logits at cosine 1, every greedy token (16 a prompt) equal; a 2048 x 1365 photo
-(2,783 tokens, sparse): tower rows at cosine 1 (2e-4), last logits at cosine 0.988 with the same top token and every
-greedy token equal, where transformers moves from itself by cosine 0.987 when its gated delta rule runs token by
-token instead of in chunks (its indexer in fp64 changes nothing); against that token-by-token run cpu-ref is at
-cosine 0.9996. On the B60 at f16 with the q4 GPTQ pack the tower's
-rows are at cosine 0.99999 (its weights stay bf16 in the pack) and the last logits at 0.60 to 0.89, the same top
-token: the q4 rounding (text prompts on a q4 pack: 0.74 to 0.97).
+- **Text vs transformers fp32** (`qwen4_moe` on main): tiny checkpoints (`make_tiny.py --arch qwen4_moe`, dense and
+  16-token sparse budget) match within `3.6e-7` with 100 % greedy match on `cpu-ref` and B60 f32. Real checkpoint on
+  `cpu-ref` f32: 7 prompts up to 1,703 tokens match at cosine `1.0` (32/32 greedy tokens each); past the sparse budget
+  (2,995 tokens) cosine `0.9998` and 100 % greedy match (transformers itself shifts to cosine `0.9994` between chunked
+  and token-by-token GDN).
+- **Sparse attention vs fp64 cpu-ref**: within `4e-8` on `f16` KV and `1.5e-4` on `i8` KV
+  (`device_sparse_attention.cpp`).
+- **Tokenizer and chat**: checked against reference fixtures in `tests/fixtures/tokenizer/qwen4_cases.json` and
+  `tests/fixtures/chat/qwen4_*`.
+- **Images vs transformers fp32** (`hf_media_reference.py`, `media_parity.cpp`): tiny VL checkpoint (`qwen4_moe_vl`,
+  16-token sparse budget) matches within `4e-7` and 100 % greedy tokens on `cpu-ref` and B60 f32/f16. Real release on
+  `cpu-ref` f32: 3 photos + receipt (291-431 tokens) match at cosine `1.0` (16/16 greedy tokens); 2048 x 1365 photo
+  (2,783 tokens, sparse) matches tower rows at cosine `1.0` (`2e-4`) and last logits at cosine `0.988` (cosine `0.9996`
+  against token-by-token transformers) with 100 % greedy match.
 
 ### LFM3-1.7B
 
@@ -1910,55 +1871,52 @@ xpu-serve serve -hf unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --device GPU --kv-dtyp
 
 ### Qwen4-35B-A3B GGUF
 
-[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`qwen4exp`): every quant is two
-files, the trunk (UD-IQ1_S 9.8 GB to Q8_0 38.2 GB) and the n-gram table alone (IQ4_NL 11.5 GB for most quants, Q5_1
-15.4 GB for the Q5 ones, Q8_0 21.8 GB for Q6 and Q8). `-hf` fetches both parts of the quant asked for (UD-Q4_K_M by
-default) and the bf16 projector (`mmproj-BF16.gguf`, the vision tower, 0.9 GB), and imports them once into a pack
-(about 60 s for UD-IQ4_XS with the tower); the MTP file and the `engram/` tables are not fetched. The table stays in
-host memory as the file stores it; only the trunk goes to the GPU, so the quants up to UD-Q4_K_XL fit one 24 GB card;
-the larger ones run on two (`--devices GPU.0,GPU.1`).
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`qwen4exp`): each quant is two files
+(the trunk, 9.8 GB `UD-IQ1_S` to 38.2 GB `Q8_0`, plus the host n-gram table: 11.5 GB `IQ4_NL`, 15.4 GB `Q5_1`, or
+21.8 GB `Q8_0`). `-hf` fetches both parts (`UD-Q4_K_M` by default) and `mmproj-BF16.gguf` (0.9 GB vision tower) and
+imports them once into a cache pack (~60 s for `UD-IQ4_XS` with vision). Only the trunk goes to GPU memory, so quants
+up to `UD-Q4_K_XL` fit one 24 GB card and larger quants split across two (`--devices GPU.0,GPU.1`).
 
 ```bash
 xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU --ctx 2048
 xpu-serve serve -hf unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS --device GPU.0 --ctx 16384   # images up to 2,752 tokens
+xpu-serve serve <quant>-00001-of-00002.gguf --ple engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file --device GPU
 ```
 
-- **Another table** (`--ple`, llama.cpp's option): a file of the table alone, such as the repository's
-  `engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`, imported in place of the quant's own (which must still be on disk: a
-  split file is read whole). `xpu-serve serve <quant>-00001-of-00002.gguf --ple <table> --device GPU --ctx 2048`.
-- Speed after rounds 1 and 2 of the SYCL kernel work (docs/decisions/0047, main 1e237d7, `bench`): UD-IQ4_XS on one
-  Arc Pro B60 prefills 2,233 tok/s at 2,048 tokens (1,822 before) and decodes 69 to 72 tok/s plain (55 to 57), 103
-  with `--spec mtp --spec-k 2` (78); Q8_0 on two B60s prefills 2,788 tok/s at 2,048 tokens (2,026) and decodes 70 to
-  73 tok/s plain (41 to 50), 104 with MTP k = 2 (58). Our own q8 pack on two B60s prefills 3,140 tok/s at 2,048
-  tokens (2,127) and decodes 72 to 76 tok/s plain (45 to 46), 107 with MTP k = 2 (65).
-- Thinking, tools and sampling as in [Qwen4-35B-A3B](#qwen4-35b-a3b): the pack's tokenizer_config.json names
-  `Qwen4Tokenizer`, so prompts are the reference's encoding (the file's Jinja template is kept but not used).
-- The MTP block in the file drafts (`--spec mtp --spec-k 2`: 57 → 82 tok/s, measured with the q4 pack in
-  [Qwen4-35B-A3B](#qwen4-35b-a3b)).
-- **Images**: the projector is Qwen3.5's tower file, every one of its 334 tensors the release's bit for bit, read
-  into the pack as the release's (`model.visual.*`, its processor file). With UD-IQ4_XS's 18.9 GB beside it one B60
-  takes `--ctx` up to 91,136 tokens with an f16 cache and 160,768 with i8 (the warm-up's 576-token image held); at
-  `--ctx 16384` (1.6 GiB left) a 2048 x 1365 photo at full size (2,752 tokens, a 2,784-token prompt past the sparse
-  budget) encoded in 4.0 s and was described correctly, and the photos and receipt above read as with the q4 pack.
-  `--mmproj <file>` names another projector; `--no-vision` leaves it out.
+- **External n-gram table (`--ple`)**: replaces the quant's table at import (the original split file must still exist
+  on disk).
+- **Encoding, thinking, MTP, and images**: uses the same `Qwen4Tokenizer` encoding, thinking controls, sampling
+  defaults, and MTP drafting (`--spec mtp --spec-k 2`) as [Qwen4-35B-A3B](#qwen4-35b-a3b). With `UD-IQ4_XS` (18.9 GB)
+  and `mmproj-BF16.gguf` on one 24 GB card, `--ctx` reaches 91,136 tokens in `f16` or 160,768 in `i8` (`--mmproj`
+  selects another projector; `--no-vision` disables vision).
 
-Measured on one Arc Pro B60 (decode and prefill: `xpu-serve bench --ctx 2048 --prompt-tokens 512`, the last of three
-runs; KL: `xpu-serve perplexity --kl-base` over wikitext-2, 8 windows of 512 tokens, against the release in fp32):
+#### Speed (Arc Pro B60)
 
-| | Device weights | Host table | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token | Decode | Prefill (512) |
-|---|---|---|---|---|---|---|---|
-| UD-IQ4_XS | 18.9 GB (3.6 GiB left) | IQ4_NL 11.5 GB | 7.00 | 0.064 | 89.9 % | 51 tok/s | 1,295 tok/s |
-| UD-IQ4_XS, Q8_0 table (`--ple`) | 18.9 GB | Q8_0 21.8 GB | 7.00 | 0.061 | 90.1 % | | |
-| Q8_0 (cpu-ref) | 37 GB, not one card | Q8_0 21.8 GB | 7.03 | 0.022 | 93.8 % | | |
-| Q8_0 on two B60s (`--devices GPU.0,GPU.1`), 4,096-token windows | 37 GB | Q8_0 21.8 GB | 7.16 (fp32: 7.20) | 0.017 | 94.4 % | 39 tok/s at 30k | 1,013 tok/s at 30k |
-| UD-IQ4_XS, `--ctx 32768` (sparse attention) | 18.9 GB (2.9 GiB left) | IQ4_NL 11.5 GB | | | | 39 tok/s at 30k | 1,491 tok/s at 30k |
-| our q4 pack (GPTQ) | 21.1 GB | q8 21.8 GB | 6.96 | 0.096 | 86.4 % | 66 tok/s | 2,240 tok/s |
+Current throughput (`bench`, 2,048-token prompt, [docs/decisions/0047](docs/decisions/0047-xenithium-kernels.md)):
 
-Every tensor the import makes from the Q8_0 file is the release's within Q8_0's rounding (relative RMS error 0.0066
-on average, 0.011 at worst), its BF16 tensors exactly; UD-IQ4_XS's IQ4_XS expert banks are within 0.086, its IQ4_NL
-table within 0.076 (`tests/unit/convert/gguf_qwen4_real_file.cpp`). Against transformers fp32 on the 7 parity prompts
-(cpu-ref, f32), the Q8_0 file's last logits are at cosine 0.95 on average and its first greedy tokens follow the
-reference's as far as our q8 pack's do (cosine 0.955): the model moves this far under any 8-bit rounding.
+| Quant & hardware | Plain decode | MTP `k=2` decode | Prefill (2,048t) |
+|---|---:|---:|---:|
+| `UD-IQ4_XS`, one B60 | 69-72 tok/s | 103 tok/s | 2,233 tok/s |
+| `Q8_0`, two B60s (`--devices GPU.0,GPU.1`) | 70-73 tok/s | 104 tok/s | 2,788 tok/s |
+| Our q8 pack, two B60s (reference) | 72-76 tok/s | 107 tok/s | 3,140 tok/s |
+
+#### Accuracy and footprint
+
+Measured via `xpu-serve perplexity --kl-base` on wikitext-2 against the fp32 release (8 windows of 512 tokens;
+`Q8_0` two-B60 row on 4,096-token windows):
+
+| Format | Device weights | Host table | Perplexity (fp32: 6.99) | Mean KL from fp32 | Same top token |
+|---|---:|---|---:|---:|---:|
+| `UD-IQ4_XS` | 18.9 GB (3.6 GiB free) | `IQ4_NL` 11.5 GB | 7.00 | 0.064 | 89.9 % |
+| `UD-IQ4_XS` + `--ple Q8_0` | 18.9 GB | `Q8_0` 21.8 GB | 7.00 | 0.061 | 90.1 % |
+| `Q8_0` (512t windows) | 37.0 GB (two cards) | `Q8_0` 21.8 GB | 7.03 | 0.022 | 93.8 % |
+| `Q8_0` (4,096t windows) | 37.0 GB (two cards) | `Q8_0` 21.8 GB | 7.16 (fp32: 7.20) | 0.017 | 94.4 % |
+| Our q4 pack (GPTQ) | 21.1 GB | `q8` 21.8 GB | 6.96 | 0.096 | 86.4 % |
+
+- **Tensor parity**: imported `Q8_0` tensors match the release within Q8_0 rounding (mean relative RMS error `0.0066`,
+  max `0.011`, BF16 tensors exact); `UD-IQ4_XS` expert banks are within `0.086` and `IQ4_NL` table within `0.076`
+  (`tests/unit/convert/gguf_qwen4_real_file.cpp`). On the 7 parity prompts (`cpu-ref` f32), `Q8_0` matches
+  transformers fp32 at mean cosine `0.95` (matching our q8 pack's `0.955`).
 
 ## Drafters
 
