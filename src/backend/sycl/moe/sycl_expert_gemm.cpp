@@ -59,6 +59,7 @@ typedef uint32_t codes16_v __attribute__((ext_vector_type(16), aligned(16)));  /
 typedef uint32_t codes8_v __attribute__((ext_vector_type(8), aligned(16)));
 typedef uint32_t codes4_v __attribute__((ext_vector_type(4), aligned(16)));
 typedef float float4_u __attribute__((ext_vector_type(4), aligned(16)));
+typedef float float4_unaligned __attribute__((ext_vector_type(4), aligned(4)));
 
 int64_t ceil_div(int64_t a, int64_t b) {
     return (a + b - 1) / b;
@@ -72,9 +73,9 @@ inline void split_half(float v, uint16_t zero, half& hi, half& lo) {
         v - static_cast<float>(sycl::bit_cast<half>(static_cast<uint16_t>(sycl::bit_cast<uint16_t>(hi) ^ zero))));
 }
 
-// Most passes a grouping can make: an expert's rows kPassRows at a time, its last pass the rows left over.
-int64_t max_passes(int64_t pairs, int64_t experts) {
-    return pairs / kPassRows + std::min(pairs, experts);
+// Most passes a grouping can make: an expert's rows pass_rows at a time, its last pass the rows left over.
+int64_t max_passes(int64_t pairs, int64_t experts, int32_t pass_rows = kPassRows) {
+    return pairs / pass_rows + std::min(pairs, experts);
 }
 
 // x's sums per group of columns as f16 pairs, a row [hi: padded groups | lo: padded groups]: the groups padded with
@@ -160,7 +161,7 @@ void place_pairs(sycl::queue& q, const I* idx, int64_t pairs, int64_t experts, i
 // counts and cursors in local memory (no atomics to device memory: one launch for a MoE block's both GEMMs).
 // idx [pairs] int32 ids in [0, E); order and place [pairs], the pass table as scan_experts writes it.
 void group_pairs(sycl::queue& q, const int32_t* idx, int64_t pairs, int64_t experts, int32_t* order, int32_t* place,
-                 int32_t* passes) {
+                 int32_t* passes, int32_t pass_rows = kPassRows) {
     q.submit([&](sycl::handler& cgh) {
         sycl::local_accessor<int32_t, 1> counts(sycl::range<1>(static_cast<size_t>(experts)), cgh);
         syclex::nd_launch(cgh, sycl::nd_range<1>(kScanItems, kScanItems), [=](sycl::nd_item<1> it) {
@@ -178,15 +179,15 @@ void group_pairs(sycl::queue& q, const int32_t* idx, int64_t pairs, int64_t expe
             for (int64_t e0 = 0; e0 < experts; e0 += kScanItems) {
                 const int64_t e = e0 + lid;
                 const int32_t c = e < experts ? counts[e] : 0;
-                const int32_t np = static_cast<int32_t>((c + kPassRows - 1) / kPassRows);
+                const int32_t np = static_cast<int32_t>((c + pass_rows - 1) / pass_rows);
                 const int32_t first = row_base + sycl::exclusive_scan_over_group(g, c, sycl::plus<int32_t>());
                 const int32_t p0 = pass_base + sycl::exclusive_scan_over_group(g, np, sycl::plus<int32_t>());
                 if (e < experts) {
                     for (int32_t j = 0; j < np; ++j) {
                         int32_t* entry = passes + 1 + (p0 + j) * kPassFields;
                         entry[0] = static_cast<int32_t>(e);
-                        entry[1] = first + j * kPassRows;
-                        entry[2] = std::min<int32_t>(kPassRows, c - j * kPassRows);
+                        entry[1] = first + j * pass_rows;
+                        entry[2] = std::min<int32_t>(pass_rows, c - j * pass_rows);
                     }
                 }
                 row_base += sycl::reduce_over_group(g, c, sycl::plus<int32_t>());
@@ -703,10 +704,16 @@ bool moe_w4a8_fits(const MoeBlockWeights& w) {
            w.hidden % 128 == 0 && w.inter % 128 == 0 && (w.gate_up.group == 64 || w.gate_up.group == 128);
 }
 
+int32_t moe_a8_pass_rows(int64_t pairs, int64_t experts) {
+    return pairs > experts * 36 ? 128 : 64;
+}
+
 struct MoeScratchA8 {
     size_t order, passes, xq, x_scales, x_sums, place, hq, h_scales, h_sums, y, bytes;
+    int32_t pass_rows;
     int64_t pairs_pad;
-    MoeScratchA8(const MoeBlockWeights& w, int64_t pairs) : pairs_pad(pairs + kPassRows) {
+    MoeScratchA8(const MoeBlockWeights& w, int64_t pairs)
+        : pass_rows(moe_a8_pass_rows(pairs, w.experts + 1)), pairs_pad(pairs + pass_rows) {
         const auto align = [](size_t v) { return (v + 63) / 64 * 64; };
         const auto p = static_cast<size_t>(pairs);
         const auto pp = static_cast<size_t>(pairs_pad);
@@ -714,7 +721,8 @@ struct MoeScratchA8 {
         const auto g_i = static_cast<size_t>(w.inter / w.gate_up.group);
         order = 0;
         passes = align(p * sizeof(int32_t));
-        xq = passes + align(static_cast<size_t>(1 + max_passes(pairs, w.experts + 1) * kPassFields) * sizeof(int32_t));
+        xq = passes + align(static_cast<size_t>(1 + max_passes(pairs, w.experts + 1, pass_rows) * kPassFields) *
+                            sizeof(int32_t));
         x_scales = xq + align(p * static_cast<size_t>(w.hidden));
         x_sums = x_scales + align(g_h * pp * sizeof(float));
         place = x_sums + align(g_h * pp * sizeof(float));
@@ -820,25 +828,79 @@ struct GatherXA8Kernel {
     }
 };
 
-template <QuantCode QC, int G, GemmMode MODE>
-struct ExpertGemmW4A8 {
+constexpr uint32_t kA8SignFlip = 0x88888888u;
+
+inline float8_v load_f8_unaligned(const float* p) {
+    const float4_unaligned lo = *reinterpret_cast<const float4_unaligned*>(p);
+    const float4_unaligned hi = *reinterpret_cast<const float4_unaligned*>(p + 4);
+    return float8_v{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
+}
+
+template <int MT>
+inline void load_a64_rows(long base, int width_m1, int height_m1, int col16, int32_t first, short8_v (&a0)[MT],
+                          short8_v (&a1)[MT]) {
+    if constexpr (MT == 4) {
+        const ushort64_v v = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(base, width_m1, height_m1, width_m1,
+                                                                                int2_v{col16, first});
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) {
+            ushort8_v u0, u1;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                u0[r] = v[mt * 8 + r];
+                u1[r] = v[32 + mt * 8 + r];
+            }
+            a0[mt] = __builtin_bit_cast(short8_v, u0);
+            a1[mt] = __builtin_bit_cast(short8_v, u1);
+        }
+    } else if constexpr (MT == 2) {
+        const ushort16_v v0 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(base, width_m1, height_m1, width_m1,
+                                                                                 int2_v{col16, first});
+        const ushort16_v v1 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(base, width_m1, height_m1, width_m1,
+                                                                                 int2_v{col16 + 16, first});
+        a0[0] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v0, v0, 0, 1, 2, 3, 4, 5, 6, 7));
+        a0[1] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v0, v0, 8, 9, 10, 11, 12, 13, 14, 15));
+        a1[0] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v1, v1, 0, 1, 2, 3, 4, 5, 6, 7));
+        a1[1] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v1, v1, 8, 9, 10, 11, 12, 13, 14, 15));
+    } else {
+        a0[0] = __builtin_bit_cast(short8_v, __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+                                                 base, width_m1, height_m1, width_m1, int2_v{col16, first}));
+        a1[0] = __builtin_bit_cast(short8_v, __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+                                                 base, width_m1, height_m1, width_m1, int2_v{col16 + 16, first}));
+    }
+}
+
+inline void load_b64_s4(long base, int width_m1, int height_m1, int col_dw, int row0, int4_v& b0, int4_v& b1) {
+    const uint8_v raw = __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(base, width_m1, height_m1, width_m1,
+                                                                               int2_v{col_dw, row0});
+    const uint4_v u0{raw[0] ^ kA8SignFlip, raw[1] ^ kA8SignFlip, raw[2] ^ kA8SignFlip, raw[3] ^ kA8SignFlip};
+    const uint4_v u1{raw[4] ^ kA8SignFlip, raw[5] ^ kA8SignFlip, raw[6] ^ kA8SignFlip, raw[7] ^ kA8SignFlip};
+    b0 = __builtin_bit_cast(int4_v, u0);
+    b1 = __builtin_bit_cast(int4_v, u1);
+}
+
+// W4A8 Gate + Up with fused SiLU * up -> int8 h quantization.
+// WM sub-groups along M (2 for 64-row passes, 4 for 128-row passes) x WN = 8 along N (128 features/WG). Each sub-group
+// computes both gate and up for its 16 features so A and its scales/sums are loaded once for both, and silu(g)*u stays
+// in registers across the single barrier that reduces per-group amax and sum.
+template <QuantCode QC, int G, int WM>
+struct ExpertGluW4A8 {
     static constexpr bool kAffine = QC == QuantCode::Q4;
-    static constexpr bool GLU = MODE == GemmMode::Glu;
-    static constexpr int kWgFeatures = GLU ? kFeatures / 2 : kFeatures;
-    static constexpr uint32_t kSignFlip = 0x88888888u;
-    static constexpr int kAmaxOff = (kSgs / 2) * kPassRows * kSg;
-    static constexpr int kSumOff = kAmaxOff + (kSgs / 2) * kPassRows;
+    static constexpr int kWn = 8;
+    static constexpr int kWgSgs = WM * kWn;
+    static constexpr int kWgFeatures = kWn * kSg;  // 128
+    static constexpr int kPassMax = WM * kPassRows;
+    static constexpr int kSumOff = kPassMax * kWn;
 
     const int8_t* xq;
     const float* x_scales;  // [K / G, pairs_pad]
     const float* x_sums;    // [K / G, pairs_pad]
-    ExpertRows rows;
+    ExpertRows gate;
     ExpertRows up;
     const int32_t* passes;
-    float* out;       // Ordered: [pairs, N]
-    int8_t* hq;       // Glu: [pairs, N]
-    float* h_scales;  // Glu: [N / G, pairs_pad]
-    float* h_sums;    // Glu: [N / G, pairs_pad]
+    int8_t* hq;       // [pairs, N]
+    float* h_scales;  // [N / G, pairs_pad]
+    float* h_sums;    // [N / G, pairs_pad]
     sycl::local_accessor<float, 1> slm;
     int64_t pairs, pairs_pad, n, k, blocks;
 
@@ -846,106 +908,80 @@ struct ExpertGemmW4A8 {
         return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<256>};
     }
 
-    static inline float8_v load_f8_unaligned(const float* p) {
-        const float4_u lo = *reinterpret_cast<const float4_u*>(p);
-        const float4_u hi = *reinterpret_cast<const float4_u*>(p + 4);
-        return float8_v{lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]};
-    }
-
     template <int MT>
-    static inline void load_a64(long base, int width_m1, int height_m1, int col16, int32_t first, short8_v (&a0)[MT],
-                                short8_v (&a1)[MT]) {
-        if constexpr (MT == 4) {
-            const ushort64_v v = __builtin_IB_subgroup_block_read_flat_u16_m32k16v2(base, width_m1, height_m1, width_m1,
-                                                                                    int2_v{col16, first});
-#pragma unroll
-            for (int mt = 0; mt < 4; ++mt) {
-                ushort8_v u0, u1;
-#pragma unroll
-                for (int r = 0; r < 8; ++r) {
-                    u0[r] = v[mt * 8 + r];
-                    u1[r] = v[32 + mt * 8 + r];
-                }
-                a0[mt] = __builtin_bit_cast(short8_v, u0);
-                a1[mt] = __builtin_bit_cast(short8_v, u1);
-            }
-        } else if constexpr (MT == 2) {
-            const ushort16_v v0 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(base, width_m1, height_m1,
-                                                                                     width_m1, int2_v{col16, first});
-            const ushort16_v v1 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
-                base, width_m1, height_m1, width_m1, int2_v{col16 + 16, first});
-            a0[0] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v0, v0, 0, 1, 2, 3, 4, 5, 6, 7));
-            a0[1] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v0, v0, 8, 9, 10, 11, 12, 13, 14, 15));
-            a1[0] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v1, v1, 0, 1, 2, 3, 4, 5, 6, 7));
-            a1[1] = __builtin_bit_cast(short8_v, __builtin_shufflevector(v1, v1, 8, 9, 10, 11, 12, 13, 14, 15));
-        } else {
-            a0[0] = __builtin_bit_cast(short8_v, __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
-                                                     base, width_m1, height_m1, width_m1, int2_v{col16, first}));
-            a1[0] = __builtin_bit_cast(short8_v, __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
-                                                     base, width_m1, height_m1, width_m1, int2_v{col16 + 16, first}));
-        }
-    }
-
-    static inline void load_b64(long base, int width_m1, int height_m1, int col_dw, int row0, int4_v& b0, int4_v& b1) {
-        const uint8_v raw = __builtin_IB_subgroup_block_read_flat_transpose_u32_k8(base, width_m1, height_m1, width_m1,
-                                                                                   int2_v{col_dw, row0});
-        const uint4_v u0{raw[0] ^ kSignFlip, raw[1] ^ kSignFlip, raw[2] ^ kSignFlip, raw[3] ^ kSignFlip};
-        const uint4_v u1{raw[4] ^ kSignFlip, raw[5] ^ kSignFlip, raw[6] ^ kSignFlip, raw[7] ^ kSignFlip};
-        b0 = __builtin_bit_cast(int4_v, u0);
-        b1 = __builtin_bit_cast(int4_v, u1);
-    }
-
-    template <int MT>
-    void gemm(const ExpertRows& er, int64_t expert, int64_t n0, int lane, int32_t first, float8_v (&acc)[MT]) const {
-        const bool alt = expert >= er.experts;
-        const QuantWeight& w = alt ? er.alt : er.bank;
-        const int64_t row_base = alt ? 0 : expert * er.per_expert + er.offset;
+    void gemm_pair(int64_t expert, int64_t n0, int lane, int32_t first, float8_v (&acc_g)[MT],
+                   float8_v (&acc_u)[MT]) const {
+        const bool alt = expert >= gate.experts;
+        const QuantWeight& wg = alt ? gate.alt : gate.bank;
+        const QuantWeight& wu = alt ? up.alt : up.bank;
+        const int64_t rb_g = alt ? 0 : expert * gate.per_expert + gate.offset;
+        const int64_t rb_u = alt ? 0 : expert * up.per_expert + up.offset;
         const int64_t groups = k / G;
-        const int64_t f_row = row_base + n0 + lane;
-        const half* w_scales = w.scales + f_row * groups;
-        const half* w_biases = kAffine ? w.biases + f_row * groups : w_scales;
+        const half* sg_ptr = wg.scales + (rb_g + n0 + lane) * groups;
+        const half* bg_ptr = kAffine ? wg.biases + (rb_g + n0 + lane) * groups : sg_ptr;
+        const half* su_ptr = wu.scales + (rb_u + n0 + lane) * groups;
+        const half* bu_ptr = kAffine ? wu.biases + (rb_u + n0 + lane) * groups : su_ptr;
 
         const auto base_a = reinterpret_cast<long>(xq);
         const int a_w = static_cast<int>(k) - 1;
         const int a_h = static_cast<int>(pairs) - 1;
-        const auto base_b = reinterpret_cast<long>(w.codes + row_base * (k / 2));
+        const auto base_bg = reinterpret_cast<long>(wg.codes + rb_g * (k / 2));
+        const auto base_bu = reinterpret_cast<long>(wu.codes + rb_u * (k / 2));
         const int b_w = static_cast<int>(k / 2) - 1;
         const int b_h = static_cast<int>(n) - 1;
 
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) acc[mt] = 0.0f;
+        for (int mt = 0; mt < MT; ++mt) {
+            acc_g[mt] = 0.0f;
+            acc_u[mt] = 0.0f;
+        }
 
         if constexpr (G == 128) {
             for (int64_t kk = 0; kk < k; kk += 128) {
                 const int64_t g = kk >> 7;
-                int8_v dot[MT];
+                int8_v dg[MT], du[MT];
 #pragma unroll
-                for (int mt = 0; mt < MT; ++mt) dot[mt] = 0;
+                for (int mt = 0; mt < MT; ++mt) {
+                    dg[mt] = 0;
+                    du[mt] = 0;
+                }
 #pragma unroll
                 for (int half_idx = 0; half_idx < 2; ++half_idx) {
                     const int64_t kh = kk + half_idx * 64;
                     short8_v a0[MT], a1[MT];
-                    load_a64<MT>(base_a, a_w, a_h, static_cast<int>(kh / 2), first, a0, a1);
+                    load_a64_rows<MT>(base_a, a_w, a_h, static_cast<int>(kh / 2), first, a0, a1);
                     int4_v b0, b1;
-                    load_b64(base_b, b_w, b_h, static_cast<int>(kh / 8), static_cast<int>(n0), b0, b1);
+                    load_b64_s4(base_bg, b_w, b_h, static_cast<int>(kh / 8), static_cast<int>(n0), b0, b1);
 #pragma unroll
                     for (int mt = 0; mt < MT; ++mt) {
-                        dot[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dot[mt], a0[mt], b0);
-                        dot[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dot[mt], a1[mt], b1);
+                        dg[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dg[mt], a0[mt], b0);
+                        dg[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dg[mt], a1[mt], b1);
+                    }
+                    load_b64_s4(base_bu, b_w, b_h, static_cast<int>(kh / 8), static_cast<int>(n0), b0, b1);
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        du[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(du[mt], a0[mt], b0);
+                        du[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(du[mt], a1[mt], b1);
                     }
                 }
-                const float ws = static_cast<float>(w_scales[g]);
-                const float wb = kAffine ? static_cast<float>(w_biases[g]) + 8.0f * ws : 0.0f;
+                const float wsg = static_cast<float>(sg_ptr[g]);
+                const float wbg = kAffine ? static_cast<float>(bg_ptr[g]) + 8.0f * wsg : 0.0f;
+                const float wsu = static_cast<float>(su_ptr[g]);
+                const float wbu = kAffine ? static_cast<float>(bu_ptr[g]) + 8.0f * wsu : 0.0f;
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
-                    const float8_v df = __builtin_convertvector(dot[mt], float8_v);
                     const float8_v as = load_f8_unaligned(x_scales + g * pairs_pad + first + mt * 8);
+                    const float8_v fg = __builtin_convertvector(dg[mt], float8_v) * as;
+                    const float8_v fu = __builtin_convertvector(du[mt], float8_v) * as;
                     if constexpr (kAffine) {
                         const float8_v asum = load_f8_unaligned(x_sums + g * pairs_pad + first + mt * 8);
-                        acc[mt] = __builtin_elementwise_fma(df * as, float8_v(ws),
-                                                            __builtin_elementwise_fma(asum, float8_v(wb), acc[mt]));
+                        acc_g[mt] = __builtin_elementwise_fma(
+                            fg, float8_v(wsg), __builtin_elementwise_fma(asum, float8_v(wbg), acc_g[mt]));
+                        acc_u[mt] = __builtin_elementwise_fma(
+                            fu, float8_v(wsu), __builtin_elementwise_fma(asum, float8_v(wbu), acc_u[mt]));
                     } else {
-                        acc[mt] = __builtin_elementwise_fma(df * as, float8_v(ws), acc[mt]);
+                        acc_g[mt] = __builtin_elementwise_fma(fg, float8_v(wsg), acc_g[mt]);
+                        acc_u[mt] = __builtin_elementwise_fma(fu, float8_v(wsu), acc_u[mt]);
                     }
                 }
             }
@@ -953,24 +989,38 @@ struct ExpertGemmW4A8 {
             for (int64_t kk = 0; kk < k; kk += 64) {
                 const int64_t g = kk >> 6;
                 short8_v a0[MT], a1[MT];
-                load_a64<MT>(base_a, a_w, a_h, static_cast<int>(kk / 2), first, a0, a1);
+                load_a64_rows<MT>(base_a, a_w, a_h, static_cast<int>(kk / 2), first, a0, a1);
                 int4_v b0, b1;
-                load_b64(base_b, b_w, b_h, static_cast<int>(kk / 8), static_cast<int>(n0), b0, b1);
-                const float ws = static_cast<float>(w_scales[g]);
-                const float wb = kAffine ? static_cast<float>(w_biases[g]) + 8.0f * ws : 0.0f;
+                load_b64_s4(base_bg, b_w, b_h, static_cast<int>(kk / 8), static_cast<int>(n0), b0, b1);
+                int8_v dg[MT];
 #pragma unroll
                 for (int mt = 0; mt < MT; ++mt) {
                     const int8_v z = 0;
-                    int8_v dot = __builtin_IB_sub_group16_idpas_s8_s4_8_8(z, a0[mt], b0);
-                    dot = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dot, a1[mt], b1);
-                    const float8_v df = __builtin_convertvector(dot, float8_v);
+                    dg[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(z, a0[mt], b0);
+                    dg[mt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dg[mt], a1[mt], b1);
+                }
+                load_b64_s4(base_bu, b_w, b_h, static_cast<int>(kk / 8), static_cast<int>(n0), b0, b1);
+                const float wsg = static_cast<float>(sg_ptr[g]);
+                const float wbg = kAffine ? static_cast<float>(bg_ptr[g]) + 8.0f * wsg : 0.0f;
+                const float wsu = static_cast<float>(su_ptr[g]);
+                const float wbu = kAffine ? static_cast<float>(bu_ptr[g]) + 8.0f * wsu : 0.0f;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int8_v z = 0;
+                    int8_v du = __builtin_IB_sub_group16_idpas_s8_s4_8_8(z, a0[mt], b0);
+                    du = __builtin_IB_sub_group16_idpas_s8_s4_8_8(du, a1[mt], b1);
                     const float8_v as = load_f8_unaligned(x_scales + g * pairs_pad + first + mt * 8);
+                    const float8_v fg = __builtin_convertvector(dg[mt], float8_v) * as;
+                    const float8_v fu = __builtin_convertvector(du, float8_v) * as;
                     if constexpr (kAffine) {
                         const float8_v asum = load_f8_unaligned(x_sums + g * pairs_pad + first + mt * 8);
-                        acc[mt] = __builtin_elementwise_fma(df * as, float8_v(ws),
-                                                            __builtin_elementwise_fma(asum, float8_v(wb), acc[mt]));
+                        acc_g[mt] = __builtin_elementwise_fma(
+                            fg, float8_v(wsg), __builtin_elementwise_fma(asum, float8_v(wbg), acc_g[mt]));
+                        acc_u[mt] = __builtin_elementwise_fma(
+                            fu, float8_v(wsu), __builtin_elementwise_fma(asum, float8_v(wbu), acc_u[mt]));
                     } else {
-                        acc[mt] = __builtin_elementwise_fma(df * as, float8_v(ws), acc[mt]);
+                        acc_g[mt] = __builtin_elementwise_fma(fg, float8_v(wsg), acc_g[mt]);
+                        acc_u[mt] = __builtin_elementwise_fma(fu, float8_v(wsu), acc_u[mt]);
                     }
                 }
             }
@@ -982,93 +1032,73 @@ struct ExpertGemmW4A8 {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int sgm = sgid / kWn;
+        const int sgn = sgid % kWn;
         const int64_t block = static_cast<int64_t>(it.get_group(0)) % blocks;
-        if constexpr (GLU) {
-            const int half_id = sgid % (kSgs / 2);
-            const bool is_up = sgid >= kSgs / 2;
-            const int64_t n0 = block * kWgFeatures + half_id * kSg;
-            const int64_t f = n0 + lane;
-            float8_v acc[MT];
-            gemm<MT>(is_up ? up : rows, expert, n0, lane, first, acc);
-            if (is_up) {
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                    for (int r = 0; r < kTm; ++r)
-                        slm[((half_id * kMaxMt + mt) * kTm + r) * kSg + lane] = acc[mt][r];
-                }
-            }
-            sycl::group_barrier(it.get_group());
-            if (!is_up) {
-#pragma unroll
-                for (int mt = 0; mt < MT; ++mt) {
-#pragma unroll
-                    for (int r = 0; r < kTm; ++r) {
-                        const int pr = mt * kTm + r;
-                        if (pr >= rows_in) break;
-                        const float gv = acc[mt][r];
-                        const float uv = slm[(half_id * kPassRows + pr) * kSg + lane];
-                        const float hv = gv / (1.0f + sycl::exp(-gv)) * uv;
-                        slm[(half_id * kPassRows + pr) * kSg + lane] = hv;
-                        const float amax16 = sycl::reduce_over_group(sg, sycl::fabs(hv), sycl::maximum<float>());
-                        const float sum16 = sycl::reduce_over_group(sg, hv, sycl::plus<float>());
-                        if (lane == 0) {
-                            slm[kAmaxOff + half_id * kPassRows + pr] = amax16;
-                            slm[kSumOff + half_id * kPassRows + pr] = sum16;
-                        }
-                    }
-                }
-            } else if (p_idx == 0 && block == 0 && half_id == 0) {
-                // Zero the trailing kPassRows padding rows of h_scales and h_sums once.
-                const int64_t groups = n / G;
-                for (int64_t g = 0; g < groups; ++g) {
-                    for (int pr = lane; pr < kPassRows; pr += kSg) {
-                        h_scales[g * pairs_pad + pairs + pr] = 0.0f;
-                        h_sums[g * pairs_pad + pairs + pr] = 0.0f;
-                    }
-                }
-            }
-            sycl::group_barrier(it.get_group());
-            if (!is_up) {
-                constexpr int kSubPerGroup = G / kSg;
-                const int grp_local = half_id / kSubPerGroup;
-                const int grp_first = grp_local * kSubPerGroup;
-                const int64_t g = block * (kWgFeatures / G) + grp_local;
-                for (int pr = 0; pr < rows_in; ++pr) {
-                    float amax = 0.0f;
-                    float sum = 0.0f;
-#pragma unroll
-                    for (int j = 0; j < kSubPerGroup; ++j) {
-                        amax = sycl::fmax(amax, slm[kAmaxOff + (grp_first + j) * kPassRows + pr]);
-                        sum += slm[kSumOff + (grp_first + j) * kPassRows + pr];
-                    }
-                    const float scale = amax * (1.0f / 127.0f);
-                    const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
-                    if (half_id == grp_first && lane == 0) {
-                        h_scales[g * pairs_pad + first + pr] = scale;
-                        h_sums[g * pairs_pad + first + pr] = sum;
-                    }
-                    const float hv = slm[(half_id * kPassRows + pr) * kSg + lane];
-                    const int qi = sycl::clamp(static_cast<int>(sycl::rint(hv * inv)), -127, 127);
-                    hq[(first + pr) * n + f] = static_cast<int8_t>(qi);
-                }
-            }
-            return;
-        } else {
-            (void)p_idx;
-            const int64_t n0 = block * kWgFeatures + sgid * kSg;
-            if (n0 >= n) return;
-            const int64_t f = n0 + lane;
-            float8_v acc[MT];
-            gemm<MT>(rows, expert, n0, lane, first, acc);
+        const int64_t n0 = block * kWgFeatures + sgn * kSg;
+        const int64_t f = n0 + lane;
+        const int m_off = sgm * (MT * kTm);
+        const int my_rows = sycl::clamp(rows_in - m_off, 0, MT * kTm);
+
+        float8_v hv[MT];
+        if (my_rows > 0) {
+            float8_v acc_u[MT];
+            gemm_pair<MT>(expert, n0, lane, first + m_off, hv, acc_u);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
                 for (int r = 0; r < kTm; ++r) {
                     const int pr = mt * kTm + r;
-                    if (pr >= rows_in) break;
-                    out[(first + pr) * n + f] = acc[mt][r];
+                    if (pr >= my_rows) break;
+                    const float gv = hv[mt][r];
+                    const float val = gv / (1.0f + sycl::exp(-gv)) * acc_u[mt][r];
+                    hv[mt][r] = val;
+                    const float amax16 = sycl::reduce_over_group(sg, sycl::fabs(val), sycl::maximum<float>());
+                    const float sum16 = sycl::reduce_over_group(sg, val, sycl::plus<float>());
+                    if (lane == 0) {
+                        slm[(m_off + pr) * kWn + sgn] = amax16;
+                        slm[kSumOff + (m_off + pr) * kWn + sgn] = sum16;
+                    }
                 }
+            }
+        }
+        if (p_idx == 0 && block == 0 && sgid == 0) {
+            const int64_t groups = n / G;
+            for (int64_t g = 0; g < groups; ++g) {
+                for (int pr = lane; pr < kPassMax; pr += kSg) {
+                    h_scales[g * pairs_pad + pairs + pr] = 0.0f;
+                    h_sums[g * pairs_pad + pairs + pr] = 0.0f;
+                }
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        if (my_rows <= 0) return;
+
+        constexpr int kSubPerGroup = G / kSg;
+        const int grp_local = sgn / kSubPerGroup;
+        const int grp_first = grp_local * kSubPerGroup;
+        const int64_t g = block * (kWgFeatures / G) + grp_local;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+            for (int r = 0; r < kTm; ++r) {
+                const int pr = mt * kTm + r;
+                if (pr >= my_rows) break;
+                float amax = 0.0f;
+                float sum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < kSubPerGroup; ++j) {
+                    amax = sycl::fmax(amax, slm[(m_off + pr) * kWn + grp_first + j]);
+                    sum += slm[kSumOff + (m_off + pr) * kWn + grp_first + j];
+                }
+                const float scale = amax * (1.0f / 127.0f);
+                const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                if (sgn == grp_first && lane == 0) {
+                    h_scales[g * pairs_pad + first + m_off + pr] = scale;
+                    h_sums[g * pairs_pad + first + m_off + pr] = sum;
+                }
+                const int qi = sycl::clamp(static_cast<int>(sycl::rint(hv[mt][r] * inv)), -127, 127);
+                hq[(first + m_off + pr) * n + f] = static_cast<int8_t>(qi);
             }
         }
     }
@@ -1078,9 +1108,9 @@ struct ExpertGemmW4A8 {
         if (p >= passes[0]) return;
         const int32_t* entry = passes + 1 + p * kPassFields;
         const int rows_in = entry[2];
-        if (rows_in <= kTm) {
+        if (rows_in <= WM * kTm) {
             pass<1>(it, p, entry[0], entry[1], rows_in);
-        } else if (rows_in <= 2 * kTm) {
+        } else if (rows_in <= WM * 2 * kTm) {
             pass<2>(it, p, entry[0], entry[1], rows_in);
         } else {
             pass<kMaxMt>(it, p, entry[0], entry[1], rows_in);
@@ -1088,37 +1118,205 @@ struct ExpertGemmW4A8 {
     }
 };
 
-template <QuantCode QC, int G>
+// W4A8 Down projection: WM sub-groups along M x WN = 8 along N, NT = 2 tiles (32 features) per sub-group -> 256
+// features/WG, 2x A reuse and WM-way B reuse with zero SLM and zero barriers.
+template <QuantCode QC, int G, int WM>
+struct ExpertDownW4A8 {
+    static constexpr bool kAffine = QC == QuantCode::Q4;
+    static constexpr int kWn = 8;
+    static constexpr int kNt = 2;
+    static constexpr int kWgSgs = WM * kWn;
+    static constexpr int kWgFeatures = kWn * kNt * kSg;  // 256
+
+    const int8_t* xq;
+    const float* x_scales;  // [K / G, pairs_pad]
+    const float* x_sums;    // [K / G, pairs_pad]
+    ExpertRows rows;
+    const int32_t* passes;
+    float* out;  // [pairs, N]
+    int64_t pairs, pairs_pad, n, k, blocks;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<256>};
+    }
+
+    template <int MT>
+    void pass(const sycl::nd_item<1>& it, int64_t expert, int32_t first, int rows_in) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int sgm = sgid / kWn;
+        const int sgn = sgid % kWn;
+        const int64_t block = static_cast<int64_t>(it.get_group(0)) % blocks;
+        const int64_t n0 = block * kWgFeatures + sgn * (kNt * kSg);
+        if (n0 >= n) return;
+        const int m_off = sgm * (MT * kTm);
+        const int my_rows = sycl::clamp(rows_in - m_off, 0, MT * kTm);
+        if (my_rows <= 0) return;
+
+        const bool alt = expert >= rows.experts;
+        const QuantWeight& w = alt ? rows.alt : rows.bank;
+        const int64_t row_base = alt ? 0 : expert * rows.per_expert + rows.offset;
+        const int64_t groups = k / G;
+        const half* ws0_p = w.scales + (row_base + n0 + lane) * groups;
+        const half* wb0_p = kAffine ? w.biases + (row_base + n0 + lane) * groups : ws0_p;
+        const half* ws1_p = w.scales + (row_base + n0 + kSg + lane) * groups;
+        const half* wb1_p = kAffine ? w.biases + (row_base + n0 + kSg + lane) * groups : ws1_p;
+
+        const auto base_a = reinterpret_cast<long>(xq);
+        const int a_w = static_cast<int>(k) - 1;
+        const int a_h = static_cast<int>(pairs) - 1;
+        const auto base_b = reinterpret_cast<long>(w.codes + row_base * (k / 2));
+        const int b_w = static_cast<int>(k / 2) - 1;
+        const int b_h = static_cast<int>(n) - 1;
+        const int32_t r_first = first + m_off;
+
+        float8_v acc[MT][kNt];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int nt = 0; nt < kNt; ++nt) acc[mt][nt] = 0.0f;
+
+        if constexpr (G == 128) {
+            for (int64_t kk = 0; kk < k; kk += 128) {
+                const int64_t g = kk >> 7;
+                int8_v dot[MT][kNt];
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                    for (int nt = 0; nt < kNt; ++nt) dot[mt][nt] = 0;
+#pragma unroll
+                for (int half_idx = 0; half_idx < 2; ++half_idx) {
+                    const int64_t kh = kk + half_idx * 64;
+                    short8_v a0[MT], a1[MT];
+                    load_a64_rows<MT>(base_a, a_w, a_h, static_cast<int>(kh / 2), r_first, a0, a1);
+#pragma unroll
+                    for (int nt = 0; nt < kNt; ++nt) {
+                        int4_v b0, b1;
+                        load_b64_s4(base_b, b_w, b_h, static_cast<int>(kh / 8), static_cast<int>(n0 + nt * kSg), b0,
+                                    b1);
+#pragma unroll
+                        for (int mt = 0; mt < MT; ++mt) {
+                            dot[mt][nt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dot[mt][nt], a0[mt], b0);
+                            dot[mt][nt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dot[mt][nt], a1[mt], b1);
+                        }
+                    }
+                }
+                const float ws0 = static_cast<float>(ws0_p[g]);
+                const float wb0 = kAffine ? static_cast<float>(wb0_p[g]) + 8.0f * ws0 : 0.0f;
+                const float ws1 = static_cast<float>(ws1_p[g]);
+                const float wb1 = kAffine ? static_cast<float>(wb1_p[g]) + 8.0f * ws1 : 0.0f;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const float8_v as = load_f8_unaligned(x_scales + g * pairs_pad + r_first + mt * 8);
+                    const float8_v f0 = __builtin_convertvector(dot[mt][0], float8_v) * as;
+                    const float8_v f1 = __builtin_convertvector(dot[mt][1], float8_v) * as;
+                    if constexpr (kAffine) {
+                        const float8_v asum = load_f8_unaligned(x_sums + g * pairs_pad + r_first + mt * 8);
+                        acc[mt][0] = __builtin_elementwise_fma(
+                            f0, float8_v(ws0), __builtin_elementwise_fma(asum, float8_v(wb0), acc[mt][0]));
+                        acc[mt][1] = __builtin_elementwise_fma(
+                            f1, float8_v(ws1), __builtin_elementwise_fma(asum, float8_v(wb1), acc[mt][1]));
+                    } else {
+                        acc[mt][0] = __builtin_elementwise_fma(f0, float8_v(ws0), acc[mt][0]);
+                        acc[mt][1] = __builtin_elementwise_fma(f1, float8_v(ws1), acc[mt][1]);
+                    }
+                }
+            }
+        } else {  // G == 64
+            for (int64_t kk = 0; kk < k; kk += 64) {
+                const int64_t g = kk >> 6;
+                short8_v a0[MT], a1[MT];
+                load_a64_rows<MT>(base_a, a_w, a_h, static_cast<int>(kk / 2), r_first, a0, a1);
+                int8_v dot[MT][kNt];
+#pragma unroll
+                for (int nt = 0; nt < kNt; ++nt) {
+                    int4_v b0, b1;
+                    load_b64_s4(base_b, b_w, b_h, static_cast<int>(kk / 8), static_cast<int>(n0 + nt * kSg), b0, b1);
+#pragma unroll
+                    for (int mt = 0; mt < MT; ++mt) {
+                        const int8_v z = 0;
+                        dot[mt][nt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(z, a0[mt], b0);
+                        dot[mt][nt] = __builtin_IB_sub_group16_idpas_s8_s4_8_8(dot[mt][nt], a1[mt], b1);
+                    }
+                }
+                const float ws0 = static_cast<float>(ws0_p[g]);
+                const float wb0 = kAffine ? static_cast<float>(wb0_p[g]) + 8.0f * ws0 : 0.0f;
+                const float ws1 = static_cast<float>(ws1_p[g]);
+                const float wb1 = kAffine ? static_cast<float>(wb1_p[g]) + 8.0f * ws1 : 0.0f;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const float8_v as = load_f8_unaligned(x_scales + g * pairs_pad + r_first + mt * 8);
+                    const float8_v f0 = __builtin_convertvector(dot[mt][0], float8_v) * as;
+                    const float8_v f1 = __builtin_convertvector(dot[mt][1], float8_v) * as;
+                    if constexpr (kAffine) {
+                        const float8_v asum = load_f8_unaligned(x_sums + g * pairs_pad + r_first + mt * 8);
+                        acc[mt][0] = __builtin_elementwise_fma(
+                            f0, float8_v(ws0), __builtin_elementwise_fma(asum, float8_v(wb0), acc[mt][0]));
+                        acc[mt][1] = __builtin_elementwise_fma(
+                            f1, float8_v(ws1), __builtin_elementwise_fma(asum, float8_v(wb1), acc[mt][1]));
+                    } else {
+                        acc[mt][0] = __builtin_elementwise_fma(f0, float8_v(ws0), acc[mt][0]);
+                        acc[mt][1] = __builtin_elementwise_fma(f1, float8_v(ws1), acc[mt][1]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+            for (int r = 0; r < kTm; ++r) {
+                const int pr = mt * kTm + r;
+                if (pr >= my_rows) break;
+                const int64_t row_off = (r_first + pr) * n + n0 + lane;
+                out[row_off] = acc[mt][0][r];
+                out[row_off + kSg] = acc[mt][1][r];
+            }
+        }
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int64_t p = static_cast<int64_t>(it.get_group(0)) / blocks;
+        if (p >= passes[0]) return;
+        const int32_t* entry = passes + 1 + p * kPassFields;
+        const int rows_in = entry[2];
+        if (rows_in <= WM * kTm) {
+            pass<1>(it, entry[0], entry[1], rows_in);
+        } else if (rows_in <= WM * 2 * kTm) {
+            pass<2>(it, entry[0], entry[1], rows_in);
+        } else {
+            pass<kMaxMt>(it, entry[0], entry[1], rows_in);
+        }
+    }
+};
+
+template <QuantCode QC, int G, int WM>
 void moe_gemm_w4a8_t(sycl::queue& q, const float* x, const int32_t* order, const int32_t* passes,
                      const ExpertRows& gate, const ExpertRows& up, const ExpertRows& down, int8_t* xq, float* x_scales,
                      float* x_sums, int8_t* hq, float* h_scales, float* h_sums, float* y, int64_t pairs,
                      int64_t pairs_pad, int64_t slots, int64_t experts, int64_t inter, int64_t hidden) {
+    constexpr int32_t kPassA8 = WM * kPassRows;
     // 1. Gather and quantize x into expert-ordered int8 + [groups, pairs_pad] scales and sums.
     const int64_t q_sgs = pairs_pad * (hidden / G);
     const size_t q_wgs = static_cast<size_t>((q_sgs + kQuantA8Sgs - 1) / kQuantA8Sgs);
     syclex::nd_launch(q, sycl::nd_range<1>(q_wgs * kQuantA8Sgs * kSg, kQuantA8Sgs * kSg),
                       GatherXA8Kernel<G>{x, order, xq, x_scales, x_sums, slots, pairs, pairs_pad, hidden});
     // 2. Gate + Up with fused SiLU * up -> int8 h quantization.
-    using GluK = ExpertGemmW4A8<QC, G, GemmMode::Glu>;
+    using GluK = ExpertGluW4A8<QC, G, WM>;
     const int64_t gu_blocks = ceil_div(inter, GluK::kWgFeatures);
-    const size_t gu_wgs = static_cast<size_t>(max_passes(pairs, experts) * gu_blocks);
+    const size_t gu_wgs = static_cast<size_t>(max_passes(pairs, experts, kPassA8) * gu_blocks);
     q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> slm(
-            sycl::range<1>(static_cast<size_t>(GluK::kSumOff + (kSgs / 2) * kPassRows)), cgh);
-        syclex::nd_launch(cgh, sycl::nd_range<1>(gu_wgs * kSgs * kSg, kSgs * kSg),
-                          GluK{xq, x_scales, x_sums, gate, up, passes, nullptr, hq, h_scales, h_sums, slm, pairs,
-                               pairs_pad, inter, hidden, gu_blocks});
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(static_cast<size_t>(2 * GluK::kSumOff)), cgh);
+        syclex::nd_launch(cgh, sycl::nd_range<1>(gu_wgs * GluK::kWgSgs * kSg, GluK::kWgSgs * kSg),
+                          GluK{xq, x_scales, x_sums, gate, up, passes, hq, h_scales, h_sums, slm, pairs, pairs_pad,
+                               inter, hidden, gu_blocks});
     });
     // 3. Down projection reading int8 h in expert order, writing f32 y in expert order.
-    using DownK = ExpertGemmW4A8<QC, G, GemmMode::Ordered>;
+    using DownK = ExpertDownW4A8<QC, G, WM>;
     const int64_t d_blocks = ceil_div(hidden, DownK::kWgFeatures);
-    const size_t d_wgs = static_cast<size_t>(max_passes(pairs, experts) * d_blocks);
-    q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> slm(sycl::range<1>(1), cgh);
-        syclex::nd_launch(cgh, sycl::nd_range<1>(d_wgs * kSgs * kSg, kSgs * kSg),
-                          DownK{hq, h_scales, h_sums, down, down, passes, y, nullptr, nullptr, nullptr, slm, pairs,
-                                pairs_pad, hidden, inter, d_blocks});
-    });
+    const size_t d_wgs = static_cast<size_t>(max_passes(pairs, experts, kPassA8) * d_blocks);
+    syclex::nd_launch(q, sycl::nd_range<1>(d_wgs * DownK::kWgSgs * kSg, DownK::kWgSgs * kSg),
+                      DownK{hq, h_scales, h_sums, down, passes, y, pairs, pairs_pad, hidden, inter, d_blocks});
 }
 
 }  // namespace
@@ -1202,14 +1400,19 @@ MoeGemmOut moe_gemm(sycl::queue& q, const float* x, const int32_t* idx, const Mo
         auto* h_scales = reinterpret_cast<float*>(base + at.h_scales);
         auto* h_sums = reinterpret_cast<float*>(base + at.h_sums);
         auto* y = reinterpret_cast<float*>(base + at.y);
-        group_pairs(q, idx, pairs, experts, order, place, passes);
-        const auto run_g = [&]<QuantCode QC>() {
-            if (w.gate_up.group == 64) {
-                return moe_gemm_w4a8_t<QC, 64>(q, x, order, passes, gate, up, down, xq, x_scales, x_sums, hq, h_scales,
-                                               h_sums, y, pairs, at.pairs_pad, slots, experts, w.inter, w.hidden);
+        group_pairs(q, idx, pairs, experts, order, place, passes, at.pass_rows);
+        const auto run_wm = [&]<QuantCode QC, int G>() {
+            if (at.pass_rows == 128) {
+                return moe_gemm_w4a8_t<QC, G, 4>(q, x, order, passes, gate, up, down, xq, x_scales, x_sums, hq,
+                                                 h_scales, h_sums, y, pairs, at.pairs_pad, slots, experts, w.inter,
+                                                 w.hidden);
             }
-            return moe_gemm_w4a8_t<QC, 128>(q, x, order, passes, gate, up, down, xq, x_scales, x_sums, hq, h_scales,
-                                            h_sums, y, pairs, at.pairs_pad, slots, experts, w.inter, w.hidden);
+            return moe_gemm_w4a8_t<QC, G, 2>(q, x, order, passes, gate, up, down, xq, x_scales, x_sums, hq, h_scales,
+                                             h_sums, y, pairs, at.pairs_pad, slots, experts, w.inter, w.hidden);
+        };
+        const auto run_g = [&]<QuantCode QC>() {
+            if (w.gate_up.group == 64) return run_wm.template operator()<QC, 64>();
+            return run_wm.template operator()<QC, 128>();
         };
         if (w.gate_up.biases != nullptr) {
             run_g.template operator()<QuantCode::Q4>();

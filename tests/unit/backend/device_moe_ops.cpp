@@ -72,8 +72,9 @@ TEST_SUITE("device moe ops" * doctest::skip(!dev::enabled())) {
         using xs::DType;
         using xs::test::moe::FusedCase;
         xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 32, 32, 4, 512, 256, true, {1, 9, 40}});
-        xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 64, 16, 4, 256, 512, true, {1, 33}});
-        xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 128, 64, 8, 256, 256, true, {1, 70}});
+        xs::test::moe::moe_block_fused(block_w4a8_env(), FusedCase{DType::Q4, 64, 16, 4, 256, 512, true, {1, 33, 200}});
+        xs::test::moe::moe_block_fused(block_w4a8_env(),
+                                       FusedCase{DType::Q4, 128, 16, 4, 256, 256, true, {1, 70, 200}});
     }
     TEST_CASE("div, softmax and reduce_sum") { xs::test::moe::div_softmax_reduce(device_env()); }
     TEST_CASE("top-k values and indices, ties to the lower index") { xs::test::moe::topk_rows(device_env()); }

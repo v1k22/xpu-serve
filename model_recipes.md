@@ -996,7 +996,7 @@ kernel history in [docs/decisions/0047](docs/decisions/0047-xenithium-kernels.md
 | Hardware & pack | Workload | Plain decode | MTP `k=2` decode | Prefill (plain / MTP) |
 |---|---|---:|---:|---:|
 | Arc Pro B60, q4 pack | 512t prompt (`f62047e`) | **119.0 tok/s** | **190.9 tok/s** (2.89/v) | 3,205 / 3,188 tok/s |
-| Arc Pro B60, q4 g128 (`w4a8=on`) | 512t / 2,048t prompt | **128.6 / 118.7 tok/s** | **179.0 tok/s** (2.54/v) | **4,305 / 4,647 tok/s** |
+| Arc Pro B60, q4 g128 (`w4a8=on`) | 512t / 2,048t prompt | **128.5 / 118.7 tok/s** | **179.0 tok/s** (2.54/v) | **4,417 / 5,051 tok/s** |
 | Arc Pro B60, q4 pack | chat prompts (`bench --prompts`) | 104 tok/s | 141.2 tok/s | 1,044 tok/s (MTP) |
 | Arc Pro B60, q4 pack | 2,048t prompt | 98 tok/s | 176.9 tok/s | 3,783 / 3,658 tok/s |
 | Arc Pro B60, q4 pack | 16,384t prompt | 97 tok/s | 134.4-174.0 tok/s | 3,386 / 3,301 tok/s |
@@ -1004,9 +1004,9 @@ kernel history in [docs/decisions/0047](docs/decisions/0047-xenithium-kernels.md
 | Arc B390 iGPU (30 GB RAM), q4 pack | short chat (43t real) | **44.4 tok/s** | **63.8 tok/s** (2.28/v) | 355 tok/s |
 | Arc B390 iGPU (30 GB RAM), q4 pack | 512t prompt | **44.15 tok/s** | **81.0 tok/s** (2.89/v) | 1,233 / 1,160 tok/s |
 | Arc B390 iGPU (30 GB RAM), q4 pack | 2,048t prompt | **42.85 tok/s** | **76.45 tok/s** (2.82/v) | 1,278-1,444 tok/s* |
-| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | short chat (43t real) | **49.2 tok/s** | **67.0 tok/s** (2.20/v) | **462 tok/s** (93.1 ms) |
-| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | 512t prompt | **48.8 tok/s** | **80.3 tok/s** (2.70/v) | **1,515 / 1,454 tok/s** |
-| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | 2,048t prompt | **47.1 tok/s** | **69.8 tok/s** (2.44/v) | **1,910 / 1,827 tok/s** |
+| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | short chat (43t real) | **49.4 tok/s** | **67.0 tok/s** (2.20/v) | **463 tok/s** (92.8 ms) |
+| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | 512t prompt | **48.9 tok/s** | **80.6 tok/s** (2.70/v) | **1,554 / 1,564 tok/s** |
+| Arc B390 iGPU (30 GB RAM), q4 g128 (`w4a8=on`) | 2,048t prompt | **47.5 tok/s** | **79.5 tok/s** (2.76/v) | **2,028 / 1,915 tok/s** |
 
 *\*Arc B390 2,048t prefill: `1,278-1,406 tok/s` typical at default `--prefill-chunk 1024`, `1,444 tok/s` at
 `--prefill-chunk 512`.*

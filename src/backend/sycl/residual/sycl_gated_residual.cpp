@@ -733,12 +733,14 @@ struct DownKernel {
     }
 };
 
-// Parts of K: enough work-groups for the device's threads (about a work-group of 17 sub-groups for every two compute
-// units twice over), each part whole steps of codes and at least four of them.
+// Parts of K: enough work-groups for the device's Xe-cores (about two 16-SG work-groups per Xe-core of 8 compute
+// units), avoiding excessive split-K partial traffic, each part whole steps of codes and at least four of them.
 int64_t down_k_parts(int64_t m, int64_t k, int64_t compute_units) {
     const int64_t blocks = ceil_div(m, kDownRows);
     int64_t parts = 1;
-    while (blocks * parts < compute_units && k % (2 * parts * kStep) == 0 && k / (2 * parts) >= 4 * kStep) parts *= 2;
+    while (blocks * parts * 4 < compute_units && k % (2 * parts * kStep) == 0 && k / (2 * parts) >= 4 * kStep) {
+        parts *= 2;
+    }
     return parts;
 }
 
