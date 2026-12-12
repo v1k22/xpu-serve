@@ -1,0 +1,14 @@
+{
+  "id": "k02_rope",
+  "name": "Multi-Section & Interleaved RoPE (FP32)",
+  "level": 1,
+  "category": "position_encoding",
+  "bottleneck": "memory_bw",
+  "entry_symbol": "launch_rope",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/attention/sycl_rope.cpp (rope)",
+  "compile_flags": [],
+  "notes": "FP32 RoPE matching xpu-serve's exact contract: partial rotary, multi-section & pair_axes M-RoPE, rotate-half & interleaved modes."
+}

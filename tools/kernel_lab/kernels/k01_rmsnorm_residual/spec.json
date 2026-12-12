@@ -1,0 +1,14 @@
+{
+  "id": "k01_rmsnorm_residual",
+  "name": "Fused RMSNorm + Residual Add (FP16)",
+  "level": 1,
+  "category": "norm_residual",
+  "bottleneck": "memory_bw",
+  "entry_symbol": "launch_rmsnorm_residual",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/residual/sycl_norm.cpp (add_rms_norm)",
+  "compile_flags": [],
+  "notes": "FP16 inputs/outputs with FP32 internal accumulation; 3 hidden odd/unaligned edge shapes + 5 GDDR6-bound perf shapes."
+}

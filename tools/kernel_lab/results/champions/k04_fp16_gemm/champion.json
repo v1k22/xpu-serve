@@ -1,0 +1,120 @@
+{
+  "kernel": "k04_fp16_gemm",
+  "track": "A",
+  "run_id": "k04_fp16_gemm_github-copilot-gemini-4-neon-high_20261211-201410",
+  "model": "github-copilot/gemini-4-neon:high",
+  "timestamp": "2026-12-11T20:20:58",
+  "gmean_us": 732.343,
+  "eval": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "stage": "done",
+    "compile_ok": true,
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_tiny_odd",
+        "desc": "17x19x33",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_nonpow2",
+        "desc": "63x129x97",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0001,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_tall_odd",
+        "desc": "131x77x257",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0004,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "sq_1024",
+        "desc": "1024x1024x1024",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 179.5472,
+        "jitter_pct": 9.3204,
+        "throughput": 11.9606
+      },
+      {
+        "tag": "prefill_m512_k4096",
+        "desc": "512x4096x4096",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0001,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 619.6346,
+        "jitter_pct": 1.6188,
+        "throughput": 27.7258
+      },
+      {
+        "tag": "prefill_m1024_k4096",
+        "desc": "1024x4096x4096",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0269,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 940.1498,
+        "jitter_pct": 0.7525,
+        "throughput": 36.5471
+      },
+      {
+        "tag": "prefill_m2048_k4096",
+        "desc": "2048x4096x4096",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 1668.8488,
+        "jitter_pct": 12.9832,
+        "throughput": 41.1778
+      },
+      {
+        "tag": "mlp_m512_n11008",
+        "desc": "512x11008x4096",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0001,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 1206.8268,
+        "jitter_pct": 0.7322,
+        "throughput": 38.2581
+      }
+    ]
+  }
+}

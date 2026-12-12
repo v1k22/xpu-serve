@@ -1,0 +1,17 @@
+{
+  "id": "k11_gated_delta_rule",
+  "name": "Gated DeltaNet Recurrent Rule (FP32, Qwen3.5/4 Linear Attention)",
+  "level": 3,
+  "category": "linear_attention",
+  "bottleneck": "state_bw_compute",
+  "entry_symbol": "launch_gated_delta",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/linear_attention/sycl_gated_delta.cpp (gated_delta)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/linear_attention/sycl_gated_delta.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 Qwen3.5/Qwen4 Gated DeltaNet recurrent state update (state [Hv, Dk, Dv], optional Q/K L2 norm, decode & multi-token recurrence)."
+}

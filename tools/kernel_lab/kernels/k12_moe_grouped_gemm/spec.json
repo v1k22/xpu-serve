@@ -1,0 +1,14 @@
+{
+  "id": "k12_moe_grouped_gemm",
+  "name": "MoE Token-Expert Grouping + Grouped Q4 Expert GEMM (FP32 Out)",
+  "level": 3,
+  "category": "moe",
+  "bottleneck": "irregular_bw_xmx_compute",
+  "entry_symbol": "launch_moe_grouped_gemm",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/moe/sycl_expert_gemm.cpp (expert_gemm_quant)",
+  "compile_flags": [],
+  "notes": "Level 3 MoE token-to-expert routing/grouping + grouped W4A16 expert GEMM over a Q4 expert bank [E, N, K/2] with zero float atomics."
+}

@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""xpu-serve Kernel Lab CLI:
+  - Track A (`sycl-bench`): closed-book 1-shot AI model benchmark & SOTA leaderboard (`run` / `bench`, `run-suite`)
+  - Track B (`kernel-lab`): iterative profiling-guided kernel optimizer for xpu-serve (`optimize` / `lab`)
+  - Lifecycle tools: `list`, `calibrate [--with-xpu-serve]`, `eval-file`, `leaderboard`/`rescore`, `champions`, `scaffold`
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+from lab.config import (
+    DEFAULT_HOST,
+    KERNELS_DIR,
+    discover_kernels,
+    load_device_profile,
+    load_kernel_spec,
+    resolve_gpu,
+    resolve_kernel_id,
+)
+from lab.remote_exec import eval_cpp_on_remote, sync_and_build_harness
+from lab.reporting import build_leaderboard, print_champions_table
+from lab.scaffold import scaffold_kernel
+from lab.scoring import compute_score, load_champion, scan_sota_ceilings
+from lab.tracks import calibrate_one, run_track_a_kernel, run_track_a_suite, run_track_b_optimize
+
+
+def cmd_list(args):
+    specs = discover_kernels(level=args.level)
+    if not specs:
+        print("No kernels found in kernels/.")
+        return
+    print(f"{'Kernel ID':30s} {'Lvl':>3s} {'Metric':>7s} {'Cal':>4s} {'LiveXS':>6s} {'Champ':>6s}  {'Name'}")
+    print("-" * 112)
+    for s in specs:
+        kid = s["id"]
+        cal = "yes" if (KERNELS_DIR / kid / "anchors.json").exists() else "no"
+        lxs = "yes" if s.get("has_xpu_serve_adapter") else "no"
+        ch = "yes" if load_champion(kid) else "no"
+        print(f"{kid:30s} {s['level']:3d} {s['metric_unit']:>7s} {cal:>4s} {lxs:>6s} {ch:>6s}  {s['name']}")
+
+
+def cmd_calibrate(args):
+    if args.all:
+        for s in discover_kernels():
+            calibrate_one(s["id"], args.host, args.container, args.gpu, with_xpu_serve=args.with_xpu_serve)
+    elif args.kernel:
+        calibrate_one(args.kernel, args.host, args.container, args.gpu, with_xpu_serve=args.with_xpu_serve)
+    else:
+        sys.exit("Specify a kernel ID or --all.")
+
+
+def cmd_eval_file(args):
+    kid = resolve_kernel_id(args.kernel)
+    kdir = KERNELS_DIR / kid
+    spec = load_kernel_spec(kid)
+    dev = load_device_profile(args.host)
+    container = args.container or dev["container"]
+    selector, lock_file = resolve_gpu(dev, args.gpu)
+    anchors = json.loads((kdir / "anchors.json").read_text())
+    ceilings = scan_sota_ceilings()
+    sota_us = ceilings.get(kid, {}).get("best_us")
+
+    sync_and_build_harness(args.host, container, selector, kdir, spec)
+    ev = eval_cpp_on_remote(
+        args.host, container, selector, lock_file, kdir, spec,
+        Path(args.cpp_path), f"eval_{kid}_{int(time.time())}",
+        allow_xmx_header=args.xmx_header,
+    )
+    sc = compute_score(ev, anchors, spec, dev, sota_us=sota_us)
+    print(json.dumps({"kernel": kid, "eval": ev, "scoring": sc}, indent=2))
+
+
+def main():
+    p = argparse.ArgumentParser(description="xpu-serve Kernel Lab (Track A sycl-bench + Track B kernel optimizer)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pl = sub.add_parser("list", help="List available kernels, calibration, live xpu-serve adapter, and champion status")
+    pl.add_argument("--level", default="all", help="Filter by level (1, 2, 3, or all)")
+
+    pc = sub.add_parser("calibrate", help="Calibrate naive, tuned, and optional live xpu-serve anchors on target GPU")
+    pc.add_argument("kernel", nargs="?", default=None, help="Kernel ID (e.g. k01 or k01_rmsnorm_residual)")
+    pc.add_argument("--all", action="store_true", help="Calibrate all kernels")
+    pc.add_argument("--with-xpu-serve", action="store_true", help="Also build & benchmark live xpu-serve ref_xpu_serve.cpp")
+    pc.add_argument("--host", default=DEFAULT_HOST)
+    pc.add_argument("--container", default=None)
+    pc.add_argument("--gpu", type=int, default=0)
+
+    pe = sub.add_parser("eval-file", help="Compile, verify, benchmark, and score a local .cpp file on target GPU")
+    pe.add_argument("kernel")
+    pe.add_argument("cpp_path")
+    pe.add_argument("--xmx-header", action="store_true", help="Allow #include \"xmx_intrinsics.hpp\"")
+    pe.add_argument("--host", default=DEFAULT_HOST)
+    pe.add_argument("--container", default=None)
+    pe.add_argument("--gpu", type=int, default=0)
+
+    for alias in ("run", "bench"):
+        pr = sub.add_parser(alias, help="Track A (sycl-bench): closed-book 1-shot LLM evaluation on one kernel")
+        pr.add_argument("--model", required=True)
+        pr.add_argument("--kernel", required=True)
+        pr.add_argument("--retries", type=int, default=1)
+        pr.add_argument("--timeout", type=int, default=900)
+        pr.add_argument("--label", default=None)
+        pr.add_argument("--host", default=DEFAULT_HOST)
+        pr.add_argument("--container", default=None)
+        pr.add_argument("--gpu", type=int, default=0)
+
+    ps = sub.add_parser("run-suite", help="Track A (sycl-bench): evaluate across multiple kernels with fast_p summary")
+    ps.add_argument("--model", required=True)
+    ps.add_argument("--level", default="all")
+    ps.add_argument("--kernels", default=None, help="Comma-separated kernel IDs (e.g. k01,k02,k10)")
+    ps.add_argument("--retries", type=int, default=1)
+    ps.add_argument("--timeout", type=int, default=900)
+    ps.add_argument("--host", default=DEFAULT_HOST)
+    ps.add_argument("--container", default=None)
+    ps.add_argument("--gpu", type=int, default=0)
+
+    for alias in ("optimize", "lab"):
+        po = sub.add_parser(alias, help="Track B (kernel-lab): iterative profiling-guided kernel optimizer")
+        po.add_argument("--model", required=True)
+        po.add_argument("--kernel", required=True)
+        po.add_argument("--rounds", type=int, default=4, help="Number of profiling-guided optimization rounds")
+        po.add_argument("--seed-from", choices=["scratch", "ref", "champion", "xpu-serve"], default="champion",
+                        help="Starting code seed for Round 1 (default: champion)")
+        po.add_argument("--xmx-header", action="store_true",
+                        help="Provide common/xmx_intrinsics.hpp (Xe2 DPAS & 2D block loads)")
+        po.add_argument("--no-promote", action="store_true",
+                        help="Do not auto-promote a faster valid kernel into results/champions/<kid>/")
+        po.add_argument("--timeout", type=int, default=900)
+        po.add_argument("--label", default=None)
+        po.add_argument("--host", default=DEFAULT_HOST)
+        po.add_argument("--container", default=None)
+        po.add_argument("--gpu", type=int, default=0)
+
+    for alias in ("leaderboard", "rescore"):
+        pb = sub.add_parser(alias, help="Deterministically recompute Track A SOTA-normalized leaderboard")
+        pb.add_argument("--host", default=DEFAULT_HOST)
+        pb.add_argument("--write-scorecards", action="store_true")
+
+    sub.add_parser("champions", help="Show current fastest candidate per kernel and xpu-serve port candidates")
+
+    psc = sub.add_parser("scaffold", help="Scaffold a new kernel benchmark under kernels/kNN_<name>/")
+    psc.add_argument("kernel_id", help="New kernel ID, e.g. k15_paged_kv_quant")
+    psc.add_argument("--name", required=True, help="Human-readable kernel name")
+    psc.add_argument("--level", type=int, choices=[1, 2, 3], default=2)
+    psc.add_argument("--category", default="general")
+    psc.add_argument("--bottleneck", default="memory_bw")
+    psc.add_argument("--metric", choices=["gbs", "tflops", "tops"], default="gbs")
+    psc.add_argument("--entry", required=True, help="C++ entry function symbol, e.g. launch_my_kernel")
+    psc.add_argument("--xpu-serve-ref", required=True, help="Path to counterpart in src/backend/sycl/...")
+    psc.add_argument("--with-live-adapter", action="store_true", help="Also generate ref_xpu_serve.cpp template")
+
+    args = p.parse_args()
+    if args.cmd == "list":
+        cmd_list(args)
+    elif args.cmd == "calibrate":
+        cmd_calibrate(args)
+    elif args.cmd == "eval-file":
+        cmd_eval_file(args)
+    elif args.cmd in ("run", "bench"):
+        run_track_a_kernel(
+            model=args.model, kid=args.kernel, retries=args.retries, timeout=args.timeout,
+            host=args.host, container_override=args.container, label=args.label, gpu_id=args.gpu,
+        )
+    elif args.cmd == "run-suite":
+        run_track_a_suite(args)
+    elif args.cmd in ("optimize", "lab"):
+        run_track_b_optimize(
+            model=args.model, kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
+            xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
+            host=args.host, container_override=args.container, label=args.label, gpu_id=args.gpu,
+        )
+    elif args.cmd in ("leaderboard", "rescore"):
+        build_leaderboard(host=args.host, write_scorecards=args.write_scorecards)
+    elif args.cmd == "champions":
+        print_champions_table()
+    elif args.cmd == "scaffold":
+        scaffold_kernel(
+            kid=args.kernel_id, name=args.name, level=args.level, category=args.category,
+            bottleneck=args.bottleneck, metric_kind=args.metric, entry_symbol=args.entry,
+            xpu_serve_ref=args.xpu_serve_ref, with_live_adapter=args.with_live_adapter,
+        )
+
+
+if __name__ == "__main__":
+    main()

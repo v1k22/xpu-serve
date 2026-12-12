@@ -1,0 +1,120 @@
+{
+  "kernel": "k12_moe_grouped_gemm",
+  "track": "A",
+  "run_id": "k12_moe_grouped_gemm_anthropic-claude-sonnet-5-5-high_20261211-212105",
+  "model": "anthropic/claude-sonnet-5-5:high",
+  "timestamp": "2026-12-11T21:22:29",
+  "gmean_us": 2775.517,
+  "eval": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "stage": "done",
+    "compile_ok": true,
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_small_affine_skew",
+        "desc": "T=13,k=2,E=8,N=72,K=128,g=32",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0015,
+        "max_rel": 1.0688,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_sym_g64_skew",
+        "desc": "T=19,k=3,E=12,N=96,K=256,g=64",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0008,
+        "max_rel": 0.5754,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_hot_experts",
+        "desc": "T=37,k=2,E=4,N=128,K=128,g=128",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.002,
+        "max_rel": 1.9589,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "moe_t256_e32_k4_g128",
+        "desc": "T=256,k=4,E=32,N=1024,K=2048,g=128",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0056,
+        "max_rel": 2.5986,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 1250.5167,
+        "jitter_pct": 13.17,
+        "throughput": 3.4346
+      },
+      {
+        "tag": "moe_t512_e64_k4_sym",
+        "desc": "T=512,k=4,E=64,N=1024,K=2048,g=128",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0029,
+        "max_rel": 2.8009,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 2289.1991,
+        "jitter_pct": 0.6554,
+        "throughput": 3.7524
+      },
+      {
+        "tag": "moe_t256_e64_k8_g64",
+        "desc": "T=256,k=8,E=64,N=1536,K=2048,g=64",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0061,
+        "max_rel": 5.4155,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 3433.1906,
+        "jitter_pct": 0.2091,
+        "throughput": 3.753
+      },
+      {
+        "tag": "moe_t512_e128_k8_sym",
+        "desc": "T=512,k=8,E=128,N=1024,K=2048,g=128",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0023,
+        "max_rel": 8.4005,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 4339.9298,
+        "jitter_pct": 0.3766,
+        "throughput": 3.9586
+      },
+      {
+        "tag": "moe_t1024_e32_k2_g128",
+        "desc": "T=1024,k=2,E=32,N=2048,K=2048,g=128",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0064,
+        "max_rel": 6.2817,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 3861.5868,
+        "jitter_pct": 2.3806,
+        "throughput": 4.4489
+      }
+    ]
+  }
+}

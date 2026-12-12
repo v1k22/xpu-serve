@@ -1,0 +1,14 @@
+{
+  "id": "k08_flash_attention_prefill",
+  "name": "Causal GQA FlashAttention (Prefill, FP16 QKV -> FP32 Out)",
+  "level": 2,
+  "category": "attention",
+  "bottleneck": "compute_slm_xmx",
+  "entry_symbol": "launch_flash_attention",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/attention/sycl_flash_attention.cpp (flash_attention)",
+  "compile_flags": [],
+  "notes": "Level 2 fused causal/full GQA FlashAttention with prefix cache support (N >= T), online softmax, and Xe2 XMX joint_matrix."
+}

@@ -1,0 +1,14 @@
+{
+  "id": "k14_gated_residual_write_norm",
+  "name": "4-Stream Gated Residual Write + RMSNorm (Qwen4 Hyper-Connections)",
+  "level": 3,
+  "category": "residual",
+  "bottleneck": "memory_bw_fusion",
+  "entry_symbol": "launch_gated_write_norm",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/residual/sycl_gated_residual.cpp (gated_write_norm)",
+  "compile_flags": [],
+  "notes": "Level 3 fused multi-stream residual update (r_out = r + gain*sigmoid(scale*v)*y) and per-stream RMSNorm to FP16 output."
+}

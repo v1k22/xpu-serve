@@ -1,0 +1,14 @@
+{
+  "id": "k05_q4_gemv",
+  "name": "Group-wise W4A16 Quantized GEMV (xpu-serve Q4 Layout)",
+  "level": 2,
+  "category": "quant_gemv",
+  "bottleneck": "memory_bw_bitops",
+  "entry_symbol": "launch_q4_gemv",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/gemm/sycl_gemv.cpp & sycl_gemv_rows.h (gemv_quant)",
+  "compile_flags": [],
+  "notes": "Level 2 decode/spec-verify W4A16 GEMV (M=1..8, group=32/64/128, affine & symmetric Q4) matching xpu-serve's exact QuantWeight nibble layout."
+}

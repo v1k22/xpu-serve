@@ -1013,3 +1013,82 @@ this order once it is done:
   parked for later (major rework); `--group 64 / 128` q4 defaults also parked for now.
 - **Models asked for later:** TODO.md's model table rows marked Later (Granite Docling v2 2B, Cohere Transcribe 2.0
   and its nano, Kokoro 82M, Ideogram 4.6 dev NF4, ZAYA1.5-8B-Diffusion); enable one only when asked.
+
+## 12. Kernel Lab (`tools/kernel_lab/` — `sycl-bench` + Agentic Kernel Optimizer)
+
+`tools/kernel_lab/` is `xpu-serve`'s integrated, live-execution, zero-LLM-judge SYCL 2020 kernel benchmark and optimization
+lab targeting Intel Xe2 GPUs (Arc Pro B60 via the isolated `sycl-bench` Docker container on `b60-dgpu`, `--network none`,
+dual-GPU `--gpu 0|1` with per-card `flock`).
+
+It has two strictly separated tracks under one unified CLI (`tools/kernel_lab/kernel_lab.py`):
+- **Track A (`sycl-bench` — Closed-Book 1-Shot Model Benchmark):** Evaluates frontier & local AI models closed-book
+  (`prompt.md` → `<code>...</code>` → up to `--retries 1`) across the 14-kernel suite (`k01`–`k14`, L1–L3), with
+  deterministic SOTA-normalized 0–100 scoring (`T_best = min(ref_tuned, fastest valid Track A run)`) and KernelBench `fast_p`.
+- **Track B (`kernel-lab` — Iterative Agentic Kernel Optimizer):** Multi-round profiling-guided optimization engine
+  (`optimize` / `lab`) that seeds from `champion`, `ref`, `xpu-serve`, or `scratch`, optionally supplies the documented Xe2
+  DPAS / 2D-block-load header (`common/xmx_intrinsics.hpp`, mirroring `src/backend/sycl/core/sycl_xmx.h`), feeds back
+  per-shape B60 latencies, throughputs, `% of HW peak`, and bottleneck analysis across rounds, keeps the strictly fastest
+  100%-correct kernel, and flags **`[PORT CANDIDATE FOR xpu-serve]`** whenever it beats `ref_tuned` or live `xpu-serve`.
+
+### Mandatory Rule: Convert Complex / Benchmark-Worthy Kernels Automatically
+
+Whenever kernel optimization work in `xpu-serve` becomes complex or benchmark-worthy — including:
+- a new op family or fused path (attention, GDN/linear attention, MoE, quantization/dequant, norm/residual),
+- a new XMX/DPAS/ESIMD/W4A8 path or non-trivial multi-shape dispatch, or
+- any hot kernel where >10% performance headroom is expected across diverse decode/prefill shapes —
+
+**convert it into a `tools/kernel_lab/` benchmark automatically** so we can both benchmark upcoming frontier models
+(Track A) and run multi-round AI optimization campaigns (Track B) to discover faster kernels for `xpu-serve`:
+
+1. **Scaffold in one command**:
+   ```bash
+   python3 tools/kernel_lab/kernel_lab.py scaffold kNN_<snake_name> \
+     --name "<Human Name>" --level 2 --category <area> --bottleneck <memory_bw|compute|...> \
+     --metric <gbs|tflops|tops> --entry launch_<name> \
+     --xpu-serve-ref "src/backend/sycl/<area>/<file>.cpp" --with-live-adapter
+   ```
+2. **Match `xpu-serve`'s production contract** in `kernel_api.hpp` (exact dtypes, packed layouts, dynamic runtime shapes)
+   and wire `ref_xpu_serve.cpp` (a thin ~10-line wrapper calling `xs::sycl_be::*`) so live `xpu-serve` baselines never drift.
+3. **Enforce harness hygiene** in `harness.cpp` using `common/bench_common.hpp`:
+   - USM device-only buffers (`sycl::malloc_device`), FP64 CPU reference verification.
+   - 2–3 **hidden odd/unaligned** edge shapes (not multiples of 8/16/32) + 4–5 diverse perf shapes exceeding B60's 18 MB L2
+     (or using `L2Flusher`), 200 ms GPU clock warm-up, 5 timed trials (median + jitter% `< 1%`).
+4. **Calibrate on B60** (`ref_naive`, `ref_tuned`, and live `xpu-serve` HEAD):
+   ```bash
+   python3 tools/kernel_lab/kernel_lab.py calibrate kNN_<snake_name> --with-xpu-serve --gpu 0
+   ```
+5. **Run Track A / Track B and promote winners**:
+   - Track A (`sycl-bench`): `python3 tools/kernel_lab/kernel_lab.py bench --model <m> --kernel kNN --gpu 0`
+   - Track B (`kernel-lab`): `python3 tools/kernel_lab/kernel_lab.py optimize --model <m> --kernel kNN --rounds 4 --seed-from champion [--xmx-header] --gpu 0`
+   - Inspect `python3 tools/kernel_lab/kernel_lab.py champions`. Whenever a champion beats live `xpu-serve` (`Port? = YES!`),
+     port the pattern from `tools/kernel_lab/results/champions/<kid>/best_candidate.cpp` into `src/backend/sycl/`, run
+     `xpu-serve` unit tests + `perplexity`/KL accuracy checks + `calibrate <kid> --with-xpu-serve` to confirm the live gain.
+
+### Live `xpu-serve` Calibration & Security Boundary
+
+- Root `CMakeLists.txt` exposes opt-in `option(XS_BUILD_KERNEL_LAB ... OFF)` (zero impact on standard builds).
+- With `-DXS_BUILD_KERNEL_LAB=ON`, `tools/kernel_lab/CMakeLists.txt` automatically discovers every `kernels/*/ref_xpu_serve.cpp`
+  and builds `xs_klab_ref_<kid>` linked against `xs_backend_sycl` **strictly for trusted live baseline calibration**.
+- Untrusted LLM candidates are compiled and executed **only** inside the isolated `sycl-bench` container (`--network none`),
+  linked strictly against `harness.o` (never `xs_backend_sycl`), and checked by `lab/llm.py` static anti-cheat rules.
+
+### Git Hygiene (Keep `xpu-serve` Repo Lean)
+
+- **Committed in `main`**: `tools/kernel_lab/results/runs_summary.json` (compact immutable raw metrics for deterministic
+  rescoring of all Track A runs), `track_b_summary.json`, `leaderboard.{md,json}`, and `results/champions/<kid>/` (**only
+  the single fastest valid candidate per kernel**: `best_candidate.cpp`, `champion.json`, `scorecard.md`).
+- **Gitignored**: `tools/kernel_lab/results/runs/` and `tools/kernel_lab/results/track_b/` (raw full LLM responses,
+  thinking traces, and intermediate per-attempt files). Keep them locally or archive to a separate branch if needed.
+
+### Quick CLI Reference
+
+```bash
+python3 tools/kernel_lab/kernel_lab.py list                                   # all kernels, cal/live-XS/champion status
+python3 tools/kernel_lab/kernel_lab.py champions                              # fastest candidate per kernel + Port? flag
+python3 tools/kernel_lab/kernel_lab.py leaderboard                            # recompute SOTA leaderboard from runs_summary.json
+python3 tools/kernel_lab/kernel_lab.py calibrate k10 --with-xpu-serve --gpu 0 # calibrate naive + tuned + live xpu-serve HEAD
+python3 tools/kernel_lab/kernel_lab.py eval-file k10 path/to/cand.cpp --gpu 0 # test any standalone kernel on B60
+python3 tools/kernel_lab/kernel_lab.py bench --model <m> --kernel k10 --gpu 0 # Track A closed-book 1-shot eval
+python3 tools/kernel_lab/kernel_lab.py run-suite --model <m> --level 2 --gpu 0
+python3 tools/kernel_lab/kernel_lab.py optimize --model <m> --kernel k10 --rounds 4 --seed-from champion --gpu 0
+```

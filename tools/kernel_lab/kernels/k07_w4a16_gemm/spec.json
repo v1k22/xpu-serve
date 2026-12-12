@@ -1,0 +1,14 @@
+{
+  "id": "k07_w4a16_gemm",
+  "name": "Tiled W4A16 Quantized GEMM (M=32..1024, xpu-serve Q4 Layout)",
+  "level": 2,
+  "category": "quant_gemm",
+  "bottleneck": "compute_dequant_xmx",
+  "entry_symbol": "launch_w4a16_gemm",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/gemm/sycl_quant_gemm.cpp (quant_gemm_tiled)",
+  "compile_flags": [],
+  "notes": "Level 2 prefill/batched W4A16 GEMM: Y [M, N] = X [M, K] (FP16) @ dequant(W)^T (group-wise Q4 affine/sym) -> FP32. Dequantizes W tiles into SLM/regs and computes on XMX."
+}

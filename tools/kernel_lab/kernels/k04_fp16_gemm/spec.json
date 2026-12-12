@@ -1,0 +1,14 @@
+{
+  "id": "k04_fp16_gemm",
+  "name": "Dense FP16 GEMM (A @ B^T, FP32 Accumulate)",
+  "level": 1,
+  "category": "gemm",
+  "bottleneck": "compute_xmx",
+  "entry_symbol": "launch_fp16_gemm",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/gemm/sycl_packed_gemm.cpp (packed_gemm)",
+  "compile_flags": [],
+  "notes": "Compute-bound FP16 GEMM (C = A @ B^T, FP32 acc); tests SLM tiling, register blocking, and Xe2 XMX joint_matrix on Arc Pro B60."
+}

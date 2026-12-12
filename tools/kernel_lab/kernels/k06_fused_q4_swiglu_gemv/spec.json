@@ -1,0 +1,14 @@
+{
+  "id": "k06_fused_q4_swiglu_gemv",
+  "name": "Fused Q4 Gate+Up GEMV + SwiGLU (xpu-serve Q4 Layout)",
+  "level": 2,
+  "category": "quant_gemv_fused",
+  "bottleneck": "memory_bw_fusion",
+  "entry_symbol": "launch_q4_swiglu_gemv",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/gemm/sycl_gemv.cpp (gemv_quant_glu) & sycl_xmx_gemv.cpp (gemv_quant_xmx_glu)",
+  "compile_flags": [],
+  "notes": "Level 2 fused MLP gate+up Q4 GEMV + SwiGLU activation: y = silu(x @ dequant(Wg)^T) * (x @ dequant(Wu)^T) with zero intermediate global write."
+}

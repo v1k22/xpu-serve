@@ -19,6 +19,7 @@ endif()
 option(XS_WITH_SYCL "Build the SYCL backend (needs the oneAPI DPC++ compiler, icpx, and oneMKL)" ${xs_sycl_default})
 set(XS_SYCL_TARGETS "" CACHE STRING "-fsycl-targets for the SYCL backend, e.g. intel_gpu_bmg_g21 (empty: JIT)")
 option(XS_BUILD_TESTS "Build unit tests" ON)
+option(XS_BUILD_KERNEL_LAB "Build Kernel Lab live xpu-serve reference runners" OFF)
 option(XS_WERROR "Treat warnings as errors" OFF)
 
 find_package(Threads REQUIRED)
@@ -52,6 +53,10 @@ add_subdirectory(src)
 if(XS_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+endif()
+
+if(XS_BUILD_KERNEL_LAB AND XS_WITH_SYCL)
+  add_subdirectory(tools/kernel_lab)
 endif()
 
 message(STATUS "xpu-serve ${PROJECT_VERSION}: SYCL backend = ${XS_WITH_SYCL}, tests = ${XS_BUILD_TESTS}")

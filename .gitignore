@@ -10,6 +10,9 @@ __pycache__/
 venv/
 # generated test fixtures that are too large to commit
 /tests/fixtures/generated/
+# Kernel Lab raw LLM transcripts & per-attempt dumps (only champions + compact summaries are committed)
+/tools/kernel_lab/results/runs/
+/tools/kernel_lab/results/track_b/
 # editors
 .vscode/
 .idea/

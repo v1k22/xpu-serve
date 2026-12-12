@@ -1,0 +1,219 @@
+# Kernel Lab — Track A (`sycl-bench`) Leaderboard
+
+- **Generated**: 2026-12-12T05:11:06 | **Target**: `Intel Arc Pro B60` (`b60-dgpu`)
+- **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
+  - Fail compile/correctness: `0.00`
+  - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
+  - Pass correctness, faster than `ref_naive`: `20 + 80 * ln(T_naive / T_cand) / ln(T_naive / T_best)` → `[20, 100]`
+- **Git Hygiene**: Only `runs_summary.json`, `leaderboard.*`, and winning `champions/<kid>/best_candidate.cpp` are tracked in git; full raw transcripts stay in gitignored `results/runs/` and `results/track_b/`.
+
+## Kernel Ceilings & Live `xpu-serve` Anchors
+
+| Kernel | Lvl | Metric | Naive (20 pts) | Tuned Ref | Live `xpu-serve` | Track A 100-pt Ceiling | Champion (Track A/B) |
+|---|:---:|:---:|---:|---:|---:|---:|---|
+| `k01_rmsnorm_residual` | L1 | GB/s | 230.96 us (261.1) | 156.16 us (386.2) | — | **156.16 us** (386.2) | [`deepseek/deepseek-flash:low` (TA, 156.19 us)](champions/k01_rmsnorm_residual/best_candidate.cpp) |
+| `k02_rope` | L1 | GB/s | 324.76 us (237.4) | 199.03 us (387.4) | — | **199.03 us** (387.4) | [`anthropic/claude-sonnet-5-5:high` (TA, 199.60 us)](champions/k02_rope/best_candidate.cpp) |
+| `k03_softmax_topk` | L1 | GB/s | 9672.81 us (2.4) | 255.67 us (91.1) | — | **255.67 us** (91.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 287.87 us)](champions/k03_softmax_topk/best_candidate.cpp) |
+| `k04_fp16_gemm` | L1 | TFLOPS | 23389.24 us (0.9) | 574.53 us (36.4) | — | **574.53 us** (36.4) | [`github-copilot/gemini-4-neon:high` (TA, 732.34 us)](champions/k04_fp16_gemm/best_candidate.cpp) |
+| `k05_q4_gemv` | L2 | GB/s | 781.72 us (50.3) | 127.65 us (308.1) | — | **127.65 us** (308.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 151.25 us)](champions/k05_q4_gemv/best_candidate.cpp) |
+| `k06_fused_q4_swiglu_gemv` | L2 | GB/s | 880.39 us (65.8) | 185.79 us (311.6) | — | **185.79 us** (311.6) | [`anthropic/claude-sonnet-5-5:high` (TA, 324.34 us)](champions/k06_fused_q4_swiglu_gemv/best_candidate.cpp) |
+| `k07_w4a16_gemm` | L2 | TFLOPS | 11132.13 us (1.1) | 623.93 us (19.3) | — | **623.93 us** (19.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 1351.65 us)](champions/k07_w4a16_gemm/best_candidate.cpp) |
+| `k08_flash_attention_prefill` | L2 | TFLOPS | 45789.99 us (0.2) | 2021.59 us (4.1) | — | **2021.59 us** (4.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4230.12 us)](champions/k08_flash_attention_prefill/best_candidate.cpp) |
+| `k09_gqa_decode_attention` | L2 | GB/s | 27199.99 us (2.2) | 539.99 us (109.8) | — | **539.99 us** (109.8) | [`anthropic/claude-sonnet-5-5:high` (TA, 855.19 us)](champions/k09_gqa_decode_attention/best_candidate.cpp) |
+| `k10_causal_conv1d_silu` | L2 | GB/s | 652.66 us (131.8) | 332.42 us (258.8) | 716.60 us (120.0) | **243.34 us** (353.5) | [`anthropic/claude-sonnet-5-5:low` (TB, 242.29 us)](champions/k10_causal_conv1d_silu/best_candidate.cpp) |
+| `k11_gated_delta_rule` | L3 | GB/s | 821.66 us (25.9) | 242.29 us (87.7) | 96.55 us (220.1) | **230.22 us** (92.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 230.22 us)](champions/k11_gated_delta_rule/best_candidate.cpp) |
+| `k12_moe_grouped_gemm` | L3 | TFLOPS | 59221.99 us (0.2) | 1002.22 us (10.7) | — | **1002.22 us** (10.7) | [`anthropic/claude-sonnet-5-5:high` (TA, 2775.52 us)](champions/k12_moe_grouped_gemm/best_candidate.cpp) |
+| `k13_w4a8_gemm` | L3 | TOPS | 108526.30 us (0.2) | 1719.30 us (16.1) | — | **1719.30 us** (16.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4427.10 us)](champions/k13_w4a8_gemm/best_candidate.cpp) |
+| `k14_gated_residual_write_norm` | L3 | GB/s | 614.42 us (216.7) | 338.67 us (393.1) | — | **338.67 us** (393.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 341.58 us)](champions/k14_gated_residual_write_norm/best_candidate.cpp) |
+
+## Model Summary (Track A — Latest Run per Kernel)
+
+| Model | Kernels | Compile | Correct | fast@1.0 (naive) | fast@0.8 (ref) | fast@1.0 (ref) | Mean SOTA Score |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `deepseek/deepseek-flash:low` | 1 | 100% | 100% | 100% | 100% | 0% | **99.97** |
+| `deepseek/deepseek-flash:max` | 1 | 100% | 100% | 100% | 100% | 0% | **99.68** |
+| `github-copilot/gemini-4-neon:high` | 1 | 100% | 100% | 100% | 0% | 0% | **94.76** |
+| `anthropic/claude-sonnet-5-5:high` | 14 | 100% | 100% | 100% | 50% | 14% | **88.48** |
+| `anthropic/claude-opus-5-5:high` | 3 | 100% | 100% | 100% | 67% | 0% | **84.17** |
+| `github-copilot/claude-fable-5.2:low` | 1 | 100% | 100% | 100% | 100% | 0% | **78.56** |
+| `github-copilot/gpt-6.2-astra:high` | 1 | 100% | 100% | 100% | 0% | 0% | **78.03** |
+| `anthropic/claude-opus-5-5:medium` | 1 | 100% | 100% | 100% | 0% | 0% | **72.95** |
+| `github-copilot/gpt-6.2-sol:high` | 1 | 100% | 100% | 100% | 0% | 0% | **69.14** |
+| `github-copilot/claude-fable-5.2:high` | 1 | 100% | 100% | 100% | 100% | 0% | **68.53** |
+| `github-copilot/gpt-6.2-astra:low` | 1 | 100% | 100% | 100% | 0% | 0% | **57.05** |
+| `anthropic/claude-opus-5-5:low` | 1 | 100% | 100% | 100% | 0% | 0% | **55.46** |
+| `deepseek/deepseek-flash:high` | 14 | 86% | 79% | 79% | 21% | 7% | **51.21** |
+| `github-copilot/gemini-4-hydrogen:high` | 1 | 100% | 100% | 100% | 0% | 0% | **47.46** |
+| `github-copilot/gpt-6-luna:high` | 1 | 100% | 100% | 100% | 0% | 0% | **39.11** |
+| `anthropic/claude-haiku-5-5:high` | 1 | 100% | 100% | 100% | 0% | 0% | **38.80** |
+| `opencode-go/hy4:high` | 1 | 100% | 100% | 100% | 0% | 0% | **31.66** |
+| `github-copilot/gpt-6-luna:max` | 1 | 100% | 100% | 100% | 0% | 0% | **27.82** |
+| `github-copilot/gpt-6.2-sol:low` | 1 | 100% | 100% | 100% | 0% | 0% | **27.57** |
+| `github-copilot/gemini-4-carbon:high` | 1 | 0% | 0% | 0% | 0% | 0% | **0.00** |
+| `xpu-serve/Qwen/Qwen3.5-4B:high` | 1 | 0% | 0% | 0% | 0% | 0% | **0.00** |
+| `xpu-serve/q4-g128:high` | 1 | 0% | 0% | 0% | 0% | 0% | **0.00** |
+
+## Per-Kernel Leaderboards (Click to Expand)
+
+<details>
+<summary><strong><code>k01_rmsnorm_residual</code></strong> (L1 — Fused RMSNorm + Residual Add (FP16)) · 11 model(s) · Ceiling: <code>156.16 us</code> (<code>386.2 GB/s</code>) · Leader: <code>deepseek/deepseek-flash:low</code> (<b>99.97</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `deepseek/deepseek-flash:low` | 1/2 | PASS | 156.19 | 386.2 | 1.48x | 100.0% | 99.97 | **99.97** |
+| 2 | `deepseek/deepseek-flash:max` | 1/2 | PASS | 156.41 | 385.6 | 1.48x | 99.8% | 99.68 | **99.68** |
+| 3 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 156.43 | 385.6 | 1.48x | 99.8% | 99.65 | **99.65** |
+| 4 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 156.79 | 384.7 | 1.47x | 99.6% | 99.18 | **99.18** |
+| 5 | `anthropic/claude-opus-5-5:high` | 1/2 | PASS | 157.47 | 383.0 | 1.47x | 99.2% | 98.29 | **98.29** |
+| 6 | `github-copilot/gpt-6-luna:high` | 1/2 | PASS | 210.35 | 286.7 | 1.10x | 74.2% | 39.11 | **39.11** |
+| 7 | `anthropic/claude-haiku-5-5:high` | 1/2 | PASS | 210.67 | 286.3 | 1.10x | 74.1% | 38.80 | **38.80** |
+| 8 | `opencode-go/hy4:high` | 1/2 | PASS | 218.15 | 276.5 | 1.06x | 71.6% | 31.66 | **31.66** |
+| 9 | `github-copilot/gpt-6-luna:max` | 1/2 | PASS | 222.29 | 271.3 | 1.04x | 70.3% | 27.82 | **27.82** |
+| 10 | `xpu-serve/Qwen/Qwen3.5-4B:high` | 2/2 | COMP_FAIL | — | — | 0.00x | 0.0% | 0.00 | **0.00** |
+| 11 | `xpu-serve/q4-g128:high` | 2/2 | COMP_FAIL | — | — | 0.00x | 0.0% | 0.00 | **0.00** |
+
+</details>
+
+<details>
+<summary><strong><code>k02_rope</code></strong> (L1 — Multi-Section & Interleaved RoPE (FP32)) · 5 model(s) · Ceiling: <code>199.03 us</code> (<code>387.4 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>99.54</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 2/2 | PASS | 199.60 | 386.3 | 1.63x | 99.7% | 99.54 | **99.54** |
+| 2 | `anthropic/claude-opus-5-5:high` | 1/2 | PASS | 217.17 | 355.0 | 1.50x | 91.6% | 85.75 | **85.75** |
+| 3 | `github-copilot/claude-fable-5.2:low` | 1/2 | PASS | 226.94 | 339.7 | 1.43x | 87.7% | 78.56 | **78.56** |
+| 4 | `github-copilot/claude-fable-5.2:high` | 1/2 | PASS | 241.31 | 319.5 | 1.35x | 82.5% | 68.53 | **68.53** |
+| 5 | `deepseek/deepseek-flash:high` | 2/2 | PASS | 270.08 | 285.5 | 1.20x | 73.7% | 50.12 | **50.12** |
+
+</details>
+
+<details>
+<summary><strong><code>k03_softmax_topk</code></strong> (L1 — Row Softmax + Deterministic Top-K Selection (FP32)) · 2 model(s) · Ceiling: <code>255.67 us</code> (<code>91.1 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>97.39</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 287.87 | 80.9 | 33.60x | 88.8% | 97.39 | **97.39** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 3085.10 | 7.5 | 3.14x | 8.3% | 45.16 | **45.16** |
+
+</details>
+
+<details>
+<summary><strong><code>k04_fp16_gemm</code></strong> (L1 — Dense FP16 GEMM (A @ B^T, FP32 Accumulate)) · 12 model(s) · Ceiling: <code>574.53 us</code> (<code>36.4 TFLOPS</code>) · Leader: <code>github-copilot/gemini-4-neon:high</code> (<b>94.76</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TFLOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `github-copilot/gemini-4-neon:high` | 1/2 | PASS | 732.34 | 28.6 | 31.94x | 78.5% | 94.76 | **94.76** |
+| 2 | `github-copilot/gpt-6.2-astra:high` | 1/2 | PASS | 1589.72 | 13.2 | 14.71x | 36.1% | 78.03 | **78.03** |
+| 3 | `anthropic/claude-opus-5-5:medium` | 1/2 | PASS | 2012.05 | 10.4 | 11.62x | 28.6% | 72.95 | **72.95** |
+| 4 | `github-copilot/gpt-6.2-sol:high` | 2/2 | PASS | 2400.24 | 8.7 | 9.74x | 23.9% | 69.14 | **69.14** |
+| 5 | `anthropic/claude-opus-5-5:high` | 1/2 | PASS | 2475.74 | 8.5 | 9.45x | 23.2% | 68.47 | **68.47** |
+| 6 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 2592.47 | 8.1 | 9.02x | 22.2% | 67.48 | **67.48** |
+| 7 | `github-copilot/gpt-6.2-astra:low` | 2/2 | PASS | 4202.57 | 5.0 | 5.57x | 13.7% | 57.05 | **57.05** |
+| 8 | `anthropic/claude-opus-5-5:low` | 2/2 | PASS | 4524.90 | 4.6 | 5.17x | 12.7% | 55.46 | **55.46** |
+| 9 | `github-copilot/gemini-4-hydrogen:high` | 1/2 | PASS | 6554.42 | 3.2 | 3.57x | 8.8% | 47.46 | **47.46** |
+| 10 | `github-copilot/gpt-6.2-sol:low` | 2/2 | PASS | 16473.35 | 1.3 | 1.42x | 3.5% | 27.57 | **27.57** |
+| 11 | `deepseek/deepseek-flash:high` | 2/2 | COMP_FAIL | — | — | 0.00x | 0.0% | 0.00 | **0.00** |
+| 12 | `github-copilot/gemini-4-carbon:high` | 2/2 | COMP_FAIL | — | — | 0.00x | 0.0% | 0.00 | **0.00** |
+
+</details>
+
+<details>
+<summary><strong><code>k05_q4_gemv</code></strong> (L2 — Group-wise W4A16 Quantized GEMV (xpu-serve Q4 Layout)) · 2 model(s) · Ceiling: <code>127.65 us</code> (<code>308.1 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>92.51</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 151.25 | 260.1 | 5.17x | 84.4% | 92.51 | **92.51** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 167.62 | 234.7 | 4.66x | 76.2% | 87.97 | **87.97** |
+
+</details>
+
+<details>
+<summary><strong><code>k06_fused_q4_swiglu_gemv</code></strong> (L2 — Fused Q4 Gate+Up GEMV + SwiGLU (xpu-serve Q4 Layout)) · 2 model(s) · Ceiling: <code>185.79 us</code> (<code>311.6 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>71.35</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 324.34 | 178.5 | 2.71x | 57.3% | 71.35 | **71.35** |
+| 2 | `deepseek/deepseek-flash:high` | 2/2 | PASS | 336.28 | 172.2 | 2.62x | 55.2% | 69.49 | **69.49** |
+
+</details>
+
+<details>
+<summary><strong><code>k07_w4a16_gemm</code></strong> (L2 — Tiled W4A16 Quantized GEMM (M=32..1024, xpu-serve Q4 Layout)) · 2 model(s) · Ceiling: <code>623.93 us</code> (<code>19.3 TFLOPS</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>78.54</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TFLOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 1351.65 | 8.9 | 8.24x | 46.2% | 78.54 | **78.54** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 4217.83 | 2.9 | 2.64x | 14.8% | 46.94 | **46.94** |
+
+</details>
+
+<details>
+<summary><strong><code>k08_flash_attention_prefill</code></strong> (L2 — Causal GQA FlashAttention (Prefill, FP16 QKV -> FP32 Out)) · 2 model(s) · Ceiling: <code>2021.59 us</code> (<code>4.1 TFLOPS</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>81.07</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TFLOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 4230.12 | 2.0 | 10.82x | 47.8% | 81.07 | **81.07** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 16373.96 | 0.5 | 2.80x | 12.3% | 46.37 | **46.37** |
+
+</details>
+
+<details>
+<summary><strong><code>k09_gqa_decode_attention</code></strong> (L2 — GQA Flash-Decoding Attention with Split-K (FP16 & INT8 KV Cache)) · 2 model(s) · Ceiling: <code>539.99 us</code> (<code>109.8 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>90.62</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 855.19 | 69.3 | 31.81x | 63.1% | 90.62 | **90.62** |
+| 2 | `deepseek/deepseek-flash:high` | 2/2 | WRONG | — | — | 0.00x | 0.0% | 0.00 | **0.00** |
+
+</details>
+
+<details>
+<summary><strong><code>k10_causal_conv1d_silu</code></strong> (L2 — Stateful Depthwise Causal Conv1D + SiLU (FP32)) · 2 model(s) · Ceiling: <code>243.34 us</code> (<code>353.5 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>100.00</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 243.34 | 353.5 | 2.68x | 136.6% | 136.99 | **100.00** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 278.98 | 308.4 | 2.34x | 119.2% | 120.78 | **88.92** |
+
+</details>
+
+<details>
+<summary><strong><code>k11_gated_delta_rule</code></strong> (L3 — Gated DeltaNet Recurrent Rule (FP32, Qwen3.5/4 Linear Attention)) · 2 model(s) · Ceiling: <code>230.22 us</code> (<code>92.3 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>100.00</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 230.22 | 92.3 | 3.57x | 105.2% | 103.35 | **100.00** |
+| 2 | `deepseek/deepseek-flash:high` | 2/2 | PASS | 693.89 | 30.6 | 1.18x | 34.9% | 31.07 | **30.63** |
+
+</details>
+
+<details>
+<summary><strong><code>k12_moe_grouped_gemm</code></strong> (L3 — MoE Token-Expert Grouping + Grouped Q4 Expert GEMM (FP32 Out)) · 2 model(s) · Ceiling: <code>1002.22 us</code> (<code>10.7 TFLOPS</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>80.02</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TFLOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 2775.52 | 3.9 | 21.34x | 36.1% | 80.02 | **80.02** |
+| 2 | `deepseek/deepseek-flash:high` | 2/2 | COMP_FAIL | — | — | 0.00x | 0.0% | 0.00 | **0.00** |
+
+</details>
+
+<details>
+<summary><strong><code>k13_w4a8_gemm</code></strong> (L3 — Dynamic Per-Group INT8 Activation Quant + W4A8 GEMM (FP32 Out)) · 2 model(s) · Ceiling: <code>1719.30 us</code> (<code>16.1 TOPS</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>81.75</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 4427.10 | 6.2 | 24.51x | 38.8% | 81.75 | **81.75** |
+| 2 | `deepseek/deepseek-flash:high` | 2/2 | PASS | 6250.20 | 4.4 | 17.36x | 27.5% | 75.09 | **75.09** |
+
+</details>
+
+<details>
+<summary><strong><code>k14_gated_residual_write_norm</code></strong> (L3 — 4-Stream Gated Residual Write + RMSNorm (Qwen4 Hyper-Connections)) · 2 model(s) · Ceiling: <code>338.67 us</code> (<code>393.1 GB/s</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>98.85</b>)</summary>
+
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 341.58 | 389.8 | 1.80x | 99.1% | 98.85 | **98.85** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 401.69 | 331.4 | 1.53x | 84.3% | 77.08 | **77.08** |
+
+</details>
+

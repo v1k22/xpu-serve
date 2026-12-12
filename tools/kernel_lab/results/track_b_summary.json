@@ -1,0 +1,18 @@
+[
+  {
+    "run_id": "tb_k10_smoke_verify",
+    "timestamp": "2026-12-12T05:10:57",
+    "kernel": "k10_causal_conv1d_silu",
+    "model": "anthropic/claude-sonnet-5-5:low",
+    "seed_from": "champion",
+    "xmx_header": false,
+    "rounds": 2,
+    "best_round": 1,
+    "best_gmean_us": 242.29,
+    "best_throughput": 355.06,
+    "ratio_vs_ref": 1.372,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 0.0756
+  }
+]

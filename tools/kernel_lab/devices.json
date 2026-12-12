@@ -1,0 +1,16 @@
+{
+  "b60-dgpu": {
+    "name": "Intel Arc Pro B60",
+    "arch": "Xe2-HPG (Battlemage)",
+    "container": "sycl-bench",
+    "device_selector": "level_zero:0",
+    "gpus": 2,
+    "xe_cores": 20,
+    "peak_gbs": 456.0,
+    "peak_fp16_tflops": 197.0,
+    "peak_int8_tops": 394.0,
+    "l2_mb": 18.0,
+    "slm_kb": 128,
+    "sub_group_sizes": [16, 32]
+  }
+}

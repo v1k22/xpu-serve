@@ -1,0 +1,14 @@
+{
+  "id": "k13_w4a8_gemm",
+  "name": "Dynamic Per-Group INT8 Activation Quant + W4A8 GEMM (FP32 Out)",
+  "level": 3,
+  "category": "quant_gemm",
+  "bottleneck": "compute_int8_xmx",
+  "entry_symbol": "launch_w4a8_gemm",
+  "metric_kind": "tops",
+  "metric_unit": "TOPS",
+  "peak_field": "peak_int8_tops",
+  "xpu_serve_ref": "src/backend/sycl/gemm/sycl_w4a8_gemm.cpp (w4a8_gemm)",
+  "compile_flags": [],
+  "notes": "Level 3 online per-(row, group) symmetric INT8 activation quantization + W4A8 quantized GEMM using Xe2 INT8 XMX joint_matrix."
+}

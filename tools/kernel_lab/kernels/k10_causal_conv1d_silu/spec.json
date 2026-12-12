@@ -1,0 +1,17 @@
+{
+  "id": "k10_causal_conv1d_silu",
+  "name": "Stateful Depthwise Causal Conv1D + SiLU (FP32)",
+  "level": 2,
+  "category": "linear_attention",
+  "bottleneck": "memory_bw_state",
+  "entry_symbol": "launch_causal_conv1d",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/linear_attention/sycl_causal_conv.cpp (causal_conv)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/linear_attention/sycl_causal_conv.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 2 stateful depthwise causal 1D convolution with rolling K-1 state window update and optional fused SiLU (Mamba / Qwen3.5 / Qwen4 GDN)."
+}

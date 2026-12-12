@@ -1,0 +1,14 @@
+{
+  "id": "k03_softmax_topk",
+  "name": "Row Softmax + Deterministic Top-K Selection (FP32)",
+  "level": 1,
+  "category": "head_routing",
+  "bottleneck": "reduction_slm",
+  "entry_symbol": "launch_softmax_topk",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/head/sycl_head.cpp & sycl_candidates.cpp (softmax, topk)",
+  "compile_flags": [],
+  "notes": "Fused row-wise numerically stable Softmax + Top-K selection (MoE routers width=64..512 and LLM vocab width=32k..152k, deterministic tie-breaking to lower index)."
+}
