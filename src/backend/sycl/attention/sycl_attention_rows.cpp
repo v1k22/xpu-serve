@@ -296,6 +296,346 @@ struct TurboRowsOf {
     using Rows = TurboRows<Bits, DPL>;
 };
 
+// Fast GQA decode/verify attention kernel for plain FP16 or per-row I8 KV caches (no window/softcap/bias/segments):
+// batches KB keys per sub-group step with coalesced vector loads, transposed butterfly XOR reduction across all
+// G * KB dot products simultaneously, cache-adjacent WG ordering, and rounded SLM merge (2.18-4.46x faster on B60).
+template <bool KV_I8, int DPL, int G, int kSgs = 8>
+struct DecodeRowsFastKernel {
+    static constexpr int D = DPL * kSubGroup;
+    static constexpr int kSlot = D + 2;
+    static constexpr int kWg = kSgs * kSubGroup;
+    static constexpr int GR = (G >= 8) ? 4 : G;
+    static constexpr int KB = (G >= 4) ? 2 : 4;
+    static constexpr int LOGKB = (KB == 2) ? 1 : 2;
+    static constexpr int P = G * KB;
+    static constexpr int LOGP = (P == 2) ? 1 : (P == 4) ? 2 : (P == 8) ? 3 : 4;
+    static constexpr int SH = 4 - LOGP;
+    static constexpr int W = (DPL % 8 == 0) ? 8 : ((DPL % 4 == 0) ? 4 : ((DPL % 2 == 0) ? 2 : 1));
+
+    const float* __restrict__ q_in;
+    const half* __restrict__ k_fp16;
+    const half* __restrict__ v_fp16;
+    const int8_t* __restrict__ k_i8;
+    const int8_t* __restrict__ v_i8;
+    const float* __restrict__ k_scales;
+    const float* __restrict__ v_scales;
+    float* __restrict__ out;
+    float* __restrict__ part;
+    sycl::local_accessor<float, 1> slm;
+    int T, Hq, Hkv, N, split, heads_per_wg;
+    float scale;
+    bool causal;
+
+    auto get(syclex::properties_tag) const {
+        if constexpr (G * DPL >= 24) {
+            return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<256>};
+        } else {
+            return syclex::properties{syclex::sub_group_size<kSubGroup>};
+        }
+    }
+
+    static inline int dim_idx(int lane, int e) {
+        return (e / W) * (W * kSubGroup) + lane * W + (e % W);
+    }
+
+    static inline void load_row(const half* fp, const int8_t* i8p, size_t row, int lane, float (&x)[DPL]) {
+        if constexpr (!KV_I8) {
+            const half* r = fp + row * D;
+            using HV = sycl::vec<half, W>;
+            #pragma unroll
+            for (int b = 0; b < DPL / W; ++b) {
+                const HV hv = *reinterpret_cast<const HV*>(r + b * (W * kSubGroup) + lane * W);
+                #pragma unroll
+                for (int i = 0; i < W; ++i) x[b * W + i] = static_cast<float>(hv[i]);
+            }
+        } else {
+            const int8_t* r = i8p + row * D;
+            using IV = sycl::vec<int8_t, W>;
+            #pragma unroll
+            for (int b = 0; b < DPL / W; ++b) {
+                const IV iv = *reinterpret_cast<const IV*>(r + b * (W * kSubGroup) + lane * W);
+                #pragma unroll
+                for (int i = 0; i < W; ++i) x[b * W + i] = static_cast<float>(iv[i]);
+            }
+        }
+    }
+
+    static inline float transpose_reduce(sycl::sub_group sg, int lane, float (&v)[P]) {
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            const int mask = 8 >> st;
+            if (st < LOGP) {
+                const int half_p = P >> (st + 1);
+                const bool hb = (lane & mask) != 0;
+                #pragma unroll
+                for (int i = 0; i < half_p; ++i) {
+                    const float a = v[i];
+                    const float b = v[i + half_p];
+                    const float send = hb ? a : b;
+                    const float keep = hb ? b : a;
+                    v[i] = keep + sycl::permute_group_by_xor(sg, send, static_cast<uint32_t>(mask));
+                }
+            } else {
+                v[0] += sycl::permute_group_by_xor(sg, v[0], static_cast<uint32_t>(mask));
+            }
+        }
+        return v[0];
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        constexpr float kNegInf = -std::numeric_limits<float>::infinity();
+        const int wg = static_cast<int>(it.get_group_linear_id());
+
+        const int tw = G / heads_per_wg;
+        const int tgroups = (T + tw - 1) / tw;
+        const int rr = (Hq / Hkv) / heads_per_wg;
+        const int inner = tgroups * rr;
+        const int wg_in = wg % inner;
+        const int rest = wg / inner;
+        const int sp = rest % split;
+        const int kh = rest / split;
+        const int tg = wg_in % tgroups;
+        const int cr = wg_in / tgroups;
+        const int t0 = tg * tw;
+        const int h0 = (kh * rr + cr) * heads_per_wg;
+
+        const sycl::sub_group sg = it.get_sub_group();
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+
+        int tk[G], last_j[G], head_row[G];
+        int hi_all = -1;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            tk[g] = t0 + g / heads_per_wg;
+            head_row[g] = tk[g] * Hq + h0 + (g % heads_per_wg);
+            last_j[g] = (tk[g] < T) ? (causal ? (N - T + tk[g]) : (N - 1)) : -1;
+            if (last_j[g] > hi_all) hi_all = last_j[g];
+        }
+
+        const int total_keys = hi_all + 1;
+        const int share = (total_keys > 0) ? ((total_keys + split - 1) / split) : 0;
+        const int lo = sp * share;
+        const int hi = sycl::min(hi_all, lo + share - 1);
+
+        const int idx = lane >> SH;
+        const int g_l = idx >> LOGKB;
+        const int kb_l = idx & (KB - 1);
+        int my_last = -1;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (g == g_l) my_last = last_j[g];
+        }
+        my_last = sycl::min(my_last, hi);
+
+        float qv[G][DPL];
+        float o[G][DPL];
+        const int max_row = T * Hq - 1;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const float* qr = q_in + static_cast<size_t>(sycl::min(head_row[g], max_row)) * D;
+            #pragma unroll
+            for (int e = 0; e < DPL; ++e) {
+                qv[g][e] = qr[dim_idx(lane, e)];
+                o[g][e] = 0.0f;
+            }
+        }
+        float m_run = kNegInf;
+        float l_run = 0.0f;
+
+        const int step = kSgs * KB;
+        for (int j0 = lo + sgid * KB; j0 <= hi; j0 += step) {
+            float kx[KB][DPL];
+            float vx[KB][DPL];
+            #pragma unroll
+            for (int kb = 0; kb < KB; ++kb) {
+                const int jj = sycl::min(j0 + kb, hi);
+                const size_t row = static_cast<size_t>(jj) * Hkv + kh;
+                load_row(k_fp16, k_i8, row, lane, kx[kb]);
+                load_row(v_fp16, v_i8, row, lane, vx[kb]);
+            }
+            float kf = scale;
+            float vs = 1.0f;
+            if constexpr (KV_I8) {
+                const int jl = sycl::min(j0 + kb_l, hi);
+                const size_t rl = static_cast<size_t>(jl) * Hkv + kh;
+                kf = k_scales[rl] * scale;
+                vs = v_scales[rl];
+            }
+
+            float pd[P];
+            #pragma unroll
+            for (int g = 0; g < G; ++g) {
+                #pragma unroll
+                for (int kb = 0; kb < KB; ++kb) {
+                    float d = 0.0f;
+                    #pragma unroll
+                    for (int e = 0; e < DPL; ++e) d = sycl::fma(qv[g][e], kx[kb][e], d);
+                    pd[g * KB + kb] = d;
+                }
+            }
+            float sc = transpose_reduce(sg, lane, pd) * kf;
+            const int jk = j0 + kb_l;
+            sc = (jk <= my_last) ? sc : kNegInf;
+
+            float bm = sc;
+            #pragma unroll
+            for (int b = 0; b < LOGKB; ++b) {
+                bm = sycl::fmax(bm, sycl::permute_group_by_xor(sg, bm, static_cast<uint32_t>((1 << SH) << b)));
+            }
+            const float m_new = sycl::fmax(m_run, bm);
+            const float corr = (m_new == m_run) ? 1.0f
+                               : ((m_run == kNegInf) ? 0.0f : sycl::native::exp(m_run - m_new));
+            const float p = (sc == kNegInf) ? 0.0f : sycl::native::exp(sc - m_new);
+            float lb = p;
+            #pragma unroll
+            for (int b = 0; b < LOGKB; ++b) {
+                lb += sycl::permute_group_by_xor(sg, lb, static_cast<uint32_t>((1 << SH) << b));
+            }
+            l_run = l_run * corr + lb;
+            m_run = m_new;
+            const float pvs = p * vs;
+
+            #pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float cg = sycl::group_broadcast(sg, corr, static_cast<uint32_t>((g * KB) << SH));
+                if (cg != 1.0f) {
+                    #pragma unroll
+                    for (int e = 0; e < DPL; ++e) o[g][e] *= cg;
+                }
+            }
+            #pragma unroll
+            for (int kb = 0; kb < KB; ++kb) {
+                #pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float pb = sycl::group_broadcast(sg, pvs, static_cast<uint32_t>((g * KB + kb) << SH));
+                    #pragma unroll
+                    for (int e = 0; e < DPL; ++e) {
+                        o[g][e] = sycl::fma(pb, vx[kb][e], o[g][e]);
+                    }
+                }
+            }
+        }
+
+        const int lid = static_cast<int>(it.get_local_linear_id());
+        const bool ml_writer = (kb_l == 0) && ((lane & ((1 << SH) - 1)) == 0);
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const int gi = g % GR;
+            const int rd = g / GR;
+            {
+                const size_t base = static_cast<size_t>(sgid * GR + gi) * kSlot;
+                #pragma unroll
+                for (int e = 0; e < DPL; ++e) {
+                    slm[base + dim_idx(lane, e)] = o[g][e];
+                }
+            }
+            if (gi == 0) {
+                if (ml_writer && (g_l / GR) == rd) {
+                    const size_t base = static_cast<size_t>(sgid * GR + (g_l % GR)) * kSlot;
+                    slm[base + D] = m_run;
+                    slm[base + D + 1] = l_run;
+                }
+            }
+            if (gi == GR - 1) {
+                sycl::group_barrier(it.get_group());
+                #pragma unroll
+                for (int gj = 0; gj < GR; ++gj) {
+                    const int gg = g - GR + 1 + gj;
+                    if (tk[gg] >= T) continue;
+                    float m_all = kNegInf;
+                    for (int sgi = 0; sgi < kSgs; ++sgi) {
+                        m_all = sycl::fmax(m_all, slm[static_cast<size_t>(sgi * GR + gj) * kSlot + D]);
+                    }
+                    for (int d = lid; d < D; d += kWg) {
+                        float acc = 0.0f;
+                        float denom = 0.0f;
+                        for (int sgi = 0; sgi < kSgs; ++sgi) {
+                            const size_t base = static_cast<size_t>(sgi * GR + gj) * kSlot;
+                            const float ms = slm[base + D];
+                            if (ms == kNegInf) continue;
+                            const float w = sycl::exp(ms - m_all);
+                            denom += slm[base + D + 1] * w;
+                            acc += slm[base + d] * w;
+                        }
+                        if (part == nullptr) {
+                            out[static_cast<size_t>(head_row[gg]) * D + d] = denom > 0.0f ? acc / denom : 0.0f;
+                        } else {
+                            float* pr = part + static_cast<size_t>(head_row[gg] * split + sp) * kSlot;
+                            pr[d] = acc;
+                            if (d == 0) {
+                                pr[D] = m_all;
+                                pr[D + 1] = denom;
+                            }
+                        }
+                    }
+                }
+                if (g != G - 1) {
+                    sycl::group_barrier(it.get_group());
+                }
+            }
+        }
+    }
+};
+
+bool attention_rows_fast_fits(const AttentionShape& s, const AttentionSegment* segs, int64_t count, const void* k,
+                              const void* v) {
+    if (segs != nullptr || count != 1) return false;
+    if (s.tokens <= 0 || s.kv_len <= 0 || s.q_heads <= 0 || s.kv_heads <= 0) return false;
+    if (s.head_dim != 32 && s.head_dim != 64 && s.head_dim != 128) return false;
+    if (reinterpret_cast<uintptr_t>(k) % 16 != 0 || reinterpret_cast<uintptr_t>(v) % 16 != 0) return false;
+    return s.window <= 0 && s.block <= 0 && s.softcap == 0.0f && s.key_bias == nullptr && s.groups == nullptr &&
+           s.rel == nullptr && s.sink == nullptr && !s.anchored && s.reach == nullptr;
+}
+
+template <bool KV_I8, int DPL, int G>
+void launch_decode_rows_fast_g(sycl::queue& q, const float* qp, const half* kf, const half* vf, const int8_t* ki,
+                               const int8_t* vi, const float* ks, const float* vs, float* out, float* part,
+                               const AttentionShape& s, int64_t split, const RowsLayout& layout) {
+    using Kernel = DecodeRowsFastKernel<KV_I8, DPL, G, 8>;
+    const int64_t units = attention_rows_units(s, layout);
+    const size_t total_wgs = static_cast<size_t>(units * split);
+    syclex::submit(q, [&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(static_cast<size_t>(8) * Kernel::GR * Kernel::kSlot), h);
+        syclex::nd_launch(h, sycl::nd_range<1>(total_wgs * Kernel::kWg, Kernel::kWg),
+                          Kernel{qp, kf, vf, ki, vi, ks, vs, out, part, slm, static_cast<int>(s.tokens),
+                                 static_cast<int>(s.q_heads), static_cast<int>(s.kv_heads), static_cast<int>(s.kv_len),
+                                 static_cast<int>(split), layout.heads, s.scale, s.causal});
+    });
+}
+
+template <bool KV_I8>
+bool try_attention_rows_fast(sycl::queue& q, const float* qp, const half* kf, const half* vf, const int8_t* ki,
+                             const int8_t* vi, const float* ks, const float* vs, float* out, const AttentionShape& s,
+                             int64_t split, float* part) {
+    const RowsLayout layout = attention_rows_layout(s);
+    if (layout.rows != 1 && layout.rows != 2 && layout.rows != 4 && layout.rows != 8) return false;
+    const auto dispatch_d = [&]<int DPL>() -> bool {
+        if (layout.rows * DPL > kRowsSharedValues) return false;
+        switch (layout.rows) {
+            case 8:
+                launch_decode_rows_fast_g<KV_I8, DPL, 8>(q, qp, kf, vf, ki, vi, ks, vs, out, part, s, split, layout);
+                return true;
+            case 4:
+                launch_decode_rows_fast_g<KV_I8, DPL, 4>(q, qp, kf, vf, ki, vi, ks, vs, out, part, s, split, layout);
+                return true;
+            case 2:
+                launch_decode_rows_fast_g<KV_I8, DPL, 2>(q, qp, kf, vf, ki, vi, ks, vs, out, part, s, split, layout);
+                return true;
+            case 1:
+                launch_decode_rows_fast_g<KV_I8, DPL, 1>(q, qp, kf, vf, ki, vi, ks, vs, out, part, s, split, layout);
+                return true;
+            default: return false;
+        }
+    };
+    switch (s.head_dim / kSubGroup) {
+        case 2: return dispatch_d.template operator()<2>();
+        case 4: return dispatch_d.template operator()<4>();
+        case 8: return dispatch_d.template operator()<8>();
+        default: return false;
+    }
+}
+
 }  // namespace
 
 RowsLayout attention_rows_layout(const AttentionShape& s) {
@@ -345,6 +685,12 @@ int64_t attention_rows_units(const AttentionShape& s, const RowsLayout& layout) 
 template <typename KV>
 void attention_rows(sycl::queue& q, const float* qp, const KV* k, const KV* v, float* out, const AttentionShape& s,
                     int64_t split, float* part, const AttentionSegment* segs, int64_t count) {
+    if constexpr (std::is_same_v<KV, half>) {
+        if (attention_rows_fast_fits(s, segs, count, k, v) &&
+            try_attention_rows_fast<false>(q, qp, k, v, nullptr, nullptr, nullptr, nullptr, out, s, split, part)) {
+            return;
+        }
+    }
     attention_rows_dispatch<FloatRowsOf<KV>::template Rows, FloatRowsOf<KV>::template Rows>(
         q, qp, out, s, split, part, [k]<int DPL>() { return FloatRows<KV, DPL>{k}; },
         [v]<int DPL>() { return FloatRows<KV, DPL>{v}; }, segs, count);
@@ -363,6 +709,13 @@ void attention_rows_quantized(sycl::queue& q, const float* qp, const KvQuantized
         };
     };
     if (kv.v.format == quant::KvFormat::I8) {
+        if (kv.k.format == quant::KvFormat::I8 && attention_rows_fast_fits(s, segs, count, kv.k.codes, kv.v.codes) &&
+            try_attention_rows_fast<true>(q, qp, nullptr, nullptr, reinterpret_cast<const int8_t*>(kv.k.codes),
+                                          reinterpret_cast<const int8_t*>(kv.v.codes),
+                                          reinterpret_cast<const float*>(kv.k.scales),
+                                          reinterpret_cast<const float*>(kv.v.scales), out, s, split, part)) {
+            return;
+        }
         return attention_rows_dispatch<I8Rows, I8Rows>(q, qp, out, s, split, part, i8(kv.k), i8(kv.v), segs, count);
     }
     XS_CHECK(s.head_dim % turbo::kGroup == 0, "sycl attention_rows: a TurboQuant KV format needs a head_dim that is a ",
