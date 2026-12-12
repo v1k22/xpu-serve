@@ -267,11 +267,17 @@ def run_track_a_kernel(
         final_eval = ev
         final_code = code
 
+        u_rnd = resp.get("usage") or {}
+        tok_str = (
+            f"tokens: in={u_rnd.get('input', 0)} out={u_rnd.get('output', 0)} "
+            f"reasoning={u_rnd.get('reasoning', 0)} cache_read={u_rnd.get('cacheRead', 0)} "
+            f"total={u_rnd.get('totalTokens', 0)} (${float(u_rnd.get('cost', 0.0) or 0.0):.4f})"
+        )
         if ev.get("compile_ok") and ev.get("all_correct"):
-            print(f"  Attempt {attempt}: compile=PASS, all_correct=True", flush=True)
+            print(f"  Attempt {attempt}: compile=PASS, all_correct=True | {tok_str}", flush=True)
             break
 
-        print(f"  Attempt {attempt}: FAILED at stage={ev.get('stage')}: {err_short}", flush=True)
+        print(f"  Attempt {attempt}: FAILED at stage={ev.get('stage')}: {err_short} | {tok_str}", flush=True)
         if attempt < max_attempts:
             retry_triggered = True
             retry_reason = f"Attempt {attempt} failed at {ev.get('stage')}: {err_short}"
@@ -562,6 +568,12 @@ def run_track_b_optimize(
         sc = compute_score(ev, anchors, spec, dev, sota_us=tuned_us)
         err_short = _short_error(ev)
         is_new_best = False
+        u_rnd = resp.get("usage") or {}
+        tok_str = (
+            f"tokens: in={u_rnd.get('input', 0)} out={u_rnd.get('output', 0)} "
+            f"reasoning={u_rnd.get('reasoning', 0)} cache_read={u_rnd.get('cacheRead', 0)} "
+            f"total={u_rnd.get('totalTokens', 0)} (${float(u_rnd.get('cost', 0.0) or 0.0):.4f})"
+        )
         if ev.get("compile_ok") and ev.get("all_correct") and sc["gmean_us"] > 0:
             if best_round is None or sc["gmean_us"] < best_round["gmean_us"]:
                 is_new_best = True
@@ -574,11 +586,12 @@ def run_track_b_optimize(
                 }
             print(
                 f"  Round {rnd}: PASS | {sc['gmean_us']:.2f} us | {sc['gmean_throughput']:.1f} {unit} "
-                f"({100.0 * sc['ratio_vs_ref']:.1f}% of ref){'  <-- NEW BEST' if is_new_best else ''}",
+                f"({100.0 * sc['ratio_vs_ref']:.1f}% of ref){'  <-- NEW BEST' if is_new_best else ''}\n"
+                f"    {tok_str}",
                 flush=True,
             )
         else:
-            print(f"  Round {rnd}: FAIL ({ev.get('stage')}): {err_short}", flush=True)
+            print(f"  Round {rnd}: FAIL ({ev.get('stage')}): {err_short}\n    {tok_str}", flush=True)
 
         rounds_log.append({
             "round": rnd,
@@ -701,6 +714,14 @@ def run_track_b_optimize(
             "all_correct": bool(r["all_correct"]),
             "gmean_us": round(float((r.get("scoring") or {}).get("gmean_us", 0.0)), 3) if r["all_correct"] else 0.0,
             "throughput": round(float((r.get("scoring") or {}).get("gmean_throughput", 0.0)), 2) if r["all_correct"] else 0.0,
+            "tokens": {
+                "input": int((r.get("usage") or {}).get("input", 0) or 0),
+                "output": int((r.get("usage") or {}).get("output", 0) or 0),
+                "reasoning": int((r.get("usage") or {}).get("reasoning", 0) or 0),
+                "cacheRead": int((r.get("usage") or {}).get("cacheRead", 0) or 0),
+                "total": int((r.get("usage") or {}).get("totalTokens", 0) or 0),
+                "cost": round(float((r.get("usage") or {}).get("cost", 0.0) or 0.0), 4),
+            },
             "error_short": r.get("error_short", ""),
         }
         for r in rounds_log

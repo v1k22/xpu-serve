@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T10:15:10",
+  "generated_at": "2026-12-12T10:37:22",
   "device_profile": "arc-pro-b60",
   "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
   "ceilings": {

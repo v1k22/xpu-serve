@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T10:15:10 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
+- **Generated**: 2026-12-12T10:37:22 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -300,4 +300,5 @@
 | `k15_mqa_attention_d256` | m3 | `github-copilot/gpt-6.2-astra:high` | `xpu-serve` | 3 | R1:307.8us → R2:93.0us → R3:94.9us | **92.97** | 14.8 TFLOPS | no |
 | `k15_mqa_attention_d256` | m4 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:349.2us → R2:71.9us → R3:231.8us | **71.86** | 19.1 TFLOPS | **YES!** |
 | `k15_mqa_attention_d256` | m5 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:112.5us → R2:141.5us → R3:FAIL | **112.52** | 12.2 TFLOPS | no |
+| `k15_mqa_attention_d256` | — | `deepseek/deepseek-flash:low` | `champion` | 5 | R1:110.9us → R2:FAIL → R3:85.4us → R4:83.0us → R5:136.4us | **82.97** | 16.5 TFLOPS | no |
 

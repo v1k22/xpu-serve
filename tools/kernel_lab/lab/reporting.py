@@ -179,11 +179,13 @@ def format_track_b_report(campaign: dict, anchors: dict, spec: dict, dev_profile
     lines += [
         "## Optimization Trajectory",
         "",
-        f"| Round | Compile | Correct | gmean (us) | Throughput ({unit}) | % of Ref | Anchor Score | LLM (s) | Notes |",
-        "|---:|:---:|:---:|---:|---:|---:|---:|---:|---|",
+        f"| Round | Compile | Correct | gmean (us) | Throughput ({unit}) | % of Ref | Anchor Score | LLM (s) | Tokens (in/out/total) | Notes |",
+        "|---:|:---:|:---:|---:|---:|---:|---:|---:|---:|---|",
     ]
     for r in campaign.get("rounds", []):
         sc = r.get("scoring") or {}
+        u = r.get("usage") or {}
+        tok_s = f"{u.get('input', 0)}/{u.get('output', 0)}/{u.get('totalTokens', 0)}"
         us_s = f"{sc['gmean_us']:.2f}" if r["all_correct"] else "—"
         tp_s = f"{sc['gmean_throughput']:.1f}" if r["all_correct"] else "—"
         ref_s = f"{100.0 * sc['ratio_vs_ref']:.1f}%" if r["all_correct"] else "—"
@@ -191,7 +193,7 @@ def format_track_b_report(campaign: dict, anchors: dict, spec: dict, dev_profile
         note = "NEW BEST" if r.get("is_new_best") else (r.get("error_short") or "")
         lines.append(
             f"| {r['round']} | {'PASS' if r['compile_ok'] else 'FAIL'} | {'PASS' if r['all_correct'] else 'FAIL'} | "
-            f"{us_s} | {tp_s} | {ref_s} | {anc_s} | {r['llm_seconds']:.1f} | {note[:90]} |"
+            f"{us_s} | {tp_s} | {ref_s} | {anc_s} | {r['llm_seconds']:.1f} | {tok_s} | {note[:90]} |"
         )
     lines.append("")
 

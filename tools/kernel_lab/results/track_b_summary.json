@@ -378,5 +378,65 @@
         "error_short": "No <code>...</code> block found in model response."
       }
     ]
+  },
+  {
+    "run_id": "tb_k15_mqa_attention_d256_deepseek-deepseek-flash-low_20261212-101820",
+    "slot": "",
+    "timestamp": "2026-12-12T10:37:22",
+    "kernel": "k15_mqa_attention_d256",
+    "model": "deepseek/deepseek-flash:low",
+    "seed_from": "champion",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 4,
+    "best_gmean_us": 82.975,
+    "best_throughput": 16.53,
+    "ratio_vs_ref": 8.491,
+    "ratio_vs_xpu_serve": 0.827,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 0.301,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 110.924,
+        "throughput": 12.36,
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "error_short": "1 shape(s) failed: edge_odd_split_bias (Mismatch in Out at idx=100 (got=0.167488, ref=0.143739))"
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 85.366,
+        "throughput": 16.07,
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 82.975,
+        "throughput": 16.53,
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 136.403,
+        "throughput": 10.05,
+        "error_short": ""
+      }
+    ]
   }
 ]
