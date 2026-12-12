@@ -1414,5 +1414,345 @@
         "error_short": ""
       }
     ]
+  },
+  {
+    "run_id": "tb_k19_flash256_attention_deepseek-deepseek-flash-max_20261212-134914",
+    "slot": "",
+    "timestamp": "2026-12-12T16:28:04",
+    "kernel": "k19_flash256_attention",
+    "model": "deepseek/deepseek-flash:max",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 20,
+    "best_round": 19,
+    "best_gmean_us": 1200.612,
+    "best_throughput": 29.44,
+    "ratio_vs_ref": 18.022,
+    "ratio_vs_xpu_serve": 0.746,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 2.5554,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 14325,
+          "output": 91324,
+          "reasoning": 80119,
+          "cacheRead": 0,
+          "total": 105649,
+          "cost": 0.1139
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797083699_424343/candidate.cpp:609:66: error: invalid operands to binary expression ('esimd::simd<float, kDPerSg>' and '"
+      },
+      {
+        "round": 2,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 13398,
+          "output": 221907,
+          "reasoning": 215772,
+          "cacheRead": 768,
+          "total": 236073,
+          "cost": 0.2703
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797084505_425273/candidate.cpp:271:30: error: no viable overloaded '='"
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 9730.175,
+        "throughput": 3.63,
+        "tokens": {
+          "input": 8534,
+          "output": 88004,
+          "reasoning": 81048,
+          "cacheRead": 768,
+          "total": 97306,
+          "cost": 0.1082
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 8843,
+          "output": 154914,
+          "reasoning": 147350,
+          "cacheRead": 768,
+          "total": 164525,
+          "cost": 0.1886
+        },
+        "error_short": "7 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=0 (got=0.0457895, ref=0.14824))"
+      },
+      {
+        "round": 5,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 8676,
+          "output": 109554,
+          "reasoning": 102091,
+          "cacheRead": 768,
+          "total": 118998,
+          "cost": 0.1341
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797086119_429932/candidate.cpp:196:20: error: automatic variable qualified with an address space"
+      },
+      {
+        "round": 6,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 8533,
+          "output": 76557,
+          "reasoning": 69505,
+          "cacheRead": 768,
+          "total": 85858,
+          "cost": 0.0944
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797086514_430861/candidate.cpp:349:40: error: unexpected type name 'int4_v': expected expression"
+      },
+      {
+        "round": 7,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 3916.477,
+        "throughput": 9.03,
+        "tokens": {
+          "input": 8573,
+          "output": 112492,
+          "reasoning": 104192,
+          "cacheRead": 768,
+          "total": 121833,
+          "cost": 0.1376
+        },
+        "error_short": ""
+      },
+      {
+        "round": 8,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 2850.169,
+        "throughput": 12.4,
+        "tokens": {
+          "input": 10377,
+          "output": 112035,
+          "reasoning": 103518,
+          "cacheRead": 768,
+          "total": 123180,
+          "cost": 0.1376
+        },
+        "error_short": ""
+      },
+      {
+        "round": 9,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10792,
+          "output": 91708,
+          "reasoning": 81718,
+          "cacheRead": 768,
+          "total": 103268,
+          "cost": 0.1133
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797088228_434271/candidate.cpp:124:7: error: unknown type name 'h16v'"
+      },
+      {
+        "round": 10,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10621,
+          "output": 67688,
+          "reasoning": 59231,
+          "cacheRead": 768,
+          "total": 79077,
+          "cost": 0.0844
+        },
+        "error_short": "5 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=176 (got=-0.0524735, ref=-0.0202127))"
+      },
+      {
+        "round": 11,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10669,
+          "output": 92386,
+          "reasoning": 83962,
+          "cacheRead": 768,
+          "total": 103823,
+          "cost": 0.1141
+        },
+        "error_short": "5 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=0 (got=-63.45, ref=0.0457801))"
+      },
+      {
+        "round": 12,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 2057.458,
+        "throughput": 17.18,
+        "tokens": {
+          "input": 10730,
+          "output": 61925,
+          "reasoning": 54622,
+          "cacheRead": 768,
+          "total": 73423,
+          "cost": 0.0775
+        },
+        "error_short": ""
+      },
+      {
+        "round": 13,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 23141.928,
+        "throughput": 1.53,
+        "tokens": {
+          "input": 10186,
+          "output": 87136,
+          "reasoning": 78707,
+          "cacheRead": 768,
+          "total": 98090,
+          "cost": 0.1076
+        },
+        "error_short": ""
+      },
+      {
+        "round": 14,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10214,
+          "output": 111883,
+          "reasoning": 104002,
+          "cacheRead": 768,
+          "total": 122865,
+          "cost": 0.1373
+        },
+        "error_short": "7 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=129 (got=-0.0461064, ref=0.0756656))"
+      },
+      {
+        "round": 15,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1669.947,
+        "throughput": 21.17,
+        "tokens": {
+          "input": 10048,
+          "output": 109600,
+          "reasoning": 100848,
+          "cacheRead": 768,
+          "total": 120416,
+          "cost": 0.1345
+        },
+        "error_short": ""
+      },
+      {
+        "round": 16,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10800,
+          "output": 102240,
+          "reasoning": 93675,
+          "cacheRead": 768,
+          "total": 113808,
+          "cost": 0.1259
+        },
+        "error_short": "7 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=12 (got=-0.167313, ref=0.0970688))"
+      },
+      {
+        "round": 17,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1361.376,
+        "throughput": 25.96,
+        "tokens": {
+          "input": 10628,
+          "output": 81161,
+          "reasoning": 72157,
+          "cacheRead": 768,
+          "total": 92557,
+          "cost": 0.1006
+        },
+        "error_short": ""
+      },
+      {
+        "round": 18,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 11341,
+          "output": 135699,
+          "reasoning": 126388,
+          "cacheRead": 768,
+          "total": 147808,
+          "cost": 0.1662
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797092163_446203/candidate.cpp:369:40: error: no matching function for call to 'fmax'"
+      },
+      {
+        "round": 19,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1200.612,
+        "throughput": 29.44,
+        "tokens": {
+          "input": 10994,
+          "output": 96215,
+          "reasoning": 87643,
+          "cacheRead": 768,
+          "total": 107977,
+          "cost": 0.1188
+        },
+        "error_short": ""
+      },
+      {
+        "round": 20,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 11461,
+          "output": 72582,
+          "reasoning": 63272,
+          "cacheRead": 768,
+          "total": 84811,
+          "cost": 0.0905
+        },
+        "error_short": "6 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=0 (got=0, ref=0.14824))"
+      }
+    ]
   }
 ]
