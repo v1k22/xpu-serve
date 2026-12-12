@@ -966,5 +966,105 @@
         "error_short": ""
       }
     ]
+  },
+  {
+    "run_id": "tb_k19_flash256_attention_openai-gpt-6.3-astra-high_20261212-131622",
+    "slot": "",
+    "timestamp": "2026-12-12T13:56:53",
+    "kernel": "k19_flash256_attention",
+    "model": "openai/gpt-6.3-astra:high",
+    "seed_from": "champion",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 2,
+    "best_gmean_us": 922.141,
+    "best_throughput": 38.33,
+    "ratio_vs_ref": 23.464,
+    "ratio_vs_xpu_serve": 0.971,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 4.3968,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 14659,
+          "output": 18815,
+          "reasoning": 6258,
+          "cacheRead": 0,
+          "total": 33474,
+          "cost": 0.8699
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797081799_422172/candidate.cpp:319:55: error: no viable overloaded '='"
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 922.141,
+        "throughput": 38.33,
+        "tokens": {
+          "input": 15316,
+          "output": 18724,
+          "reasoning": 6288,
+          "cacheRead": 0,
+          "total": 34040,
+          "cost": 0.8715
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 955.697,
+        "throughput": 36.98,
+        "tokens": {
+          "input": 15580,
+          "output": 21630,
+          "reasoning": 7249,
+          "cacheRead": 0,
+          "total": 37210,
+          "cost": 0.9898
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 962.078,
+        "throughput": 36.74,
+        "tokens": {
+          "input": 15608,
+          "output": 20433,
+          "reasoning": 6702,
+          "cacheRead": 0,
+          "total": 36041,
+          "cost": 0.9422
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 924.699,
+        "throughput": 38.22,
+        "tokens": {
+          "input": 20,
+          "output": 17925,
+          "reasoning": 5139,
+          "cacheRead": 15616,
+          "total": 33561,
+          "cost": 0.7234
+        },
+        "error_short": ""
+      }
+    ]
   }
 ]

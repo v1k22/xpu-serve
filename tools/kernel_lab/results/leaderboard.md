@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T13:14:59 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
+- **Generated**: 2026-12-12T13:56:53 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -329,4 +329,5 @@
 | `k19_flash256_attention` | — | `anthropic/claude-opus-5-5:low` | `xpu-serve` | 5 | R1:1138.5us → R2:1104.1us → R3:1069.7us → R4:1303.3us → R5:1385.0us | **1069.68** | 33.0 TFLOPS | **YES!** |
 | `k19_flash256_attention` | — | `deepseek/deepseek-flash:low` | `xpu-serve` | 10 | R1:FAIL → R2:79420.7us → R3:FAIL → R4:21293.8us → R5:FAIL → R6:FAIL → R7:42241.0us → R8:105100.8us → R9:68187.5us → R10:31989.8us | **21293.77** | 1.7 TFLOPS | no |
 | `k19_flash256_attention` | — | `anthropic/claude-sonnet-5-5:low` | `xpu-serve` | 10 | R1:41618.0us → R2:86330.6us → R3:34425.6us → R4:32645.1us → R5:139271.0us → R6:FAIL → R7:32642.6us → R8:139587.8us → R9:175054.3us → R10:244113.1us | **32642.62** | 1.1 TFLOPS | no |
+| `k19_flash256_attention` | — | `openai/gpt-6.3-astra:high` | `champion` | 5 | R1:FAIL → R2:922.1us → R3:955.7us → R4:962.1us → R5:924.7us | **922.14** | 38.3 TFLOPS | no |
 
