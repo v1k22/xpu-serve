@@ -1,0 +1,17 @@
+{
+  "id": "k22_dflash_selector",
+  "name": "Fused DFlash-2 Speculative Drafter Candidate Selector (FP16 Codebooks)",
+  "level": 2,
+  "category": "drafter",
+  "bottleneck": "slm_compute_bw",
+  "entry_symbol": "launch_dflash_selector",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/head/sycl_selector.cpp (dflash_selector)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/head/sycl_selector.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 2 fused 3-way drafter candidate scoring contraction (pred * hidden * succ + unary) for DFlash-2 speculative decoding without materializing [n, k, k, r]."
+}

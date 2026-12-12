@@ -1,0 +1,23 @@
+{
+  "id": "k23_xmx_gemv_verify",
+  "name": "Multi-Row Q4 XMX GEMV for MTP Speculative Verification (M=2..16)",
+  "level": 3,
+  "category": "gemv",
+  "bottleneck": "memory_bw_xmx",
+  "entry_symbol": "launch_xmx_gemv_verify",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/gemm/sycl_xmx_gemv.cpp (gemv_quant_xmx)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/gemm/sycl_xmx_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_quant_gemm.cpp",
+    "src/backend/sycl/gemm/sycl_gemv.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_kernels.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_layout.cpp",
+    "src/backend/sycl/moe/sycl_experts.cpp",
+    "src/tensor/block_format.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 multi-row (M=3..16) W4A16 XMX GEMV powering MTP speculative verification on Qwen3.5, Qwen3.8, and Qwen4."
+}

@@ -1,0 +1,18 @@
+{
+  "id": "k24_two_stage_head",
+  "name": "Two-Stage Certified Q8 Vocab LM-Head Argmax (Q4 Screen + Q8 Rescore)",
+  "level": 3,
+  "category": "head",
+  "bottleneck": "memory_bw_multi_pass",
+  "entry_symbol": "launch_two_stage_head_argmax",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/head/sycl_two_stage_head.cpp (two_stage_head_argmax)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/head/sycl_two_stage_head.cpp",
+    "src/backend/sycl/head/sycl_candidates.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 certified exact Q8 vocab lm_head argmax (N=152K..248K) accelerated by a Q4 bounded screen + top-1023 Q8 rescore for M=1..2 decode and MTP-1."
+}
