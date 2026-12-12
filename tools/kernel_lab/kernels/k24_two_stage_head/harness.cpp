@@ -16,18 +16,20 @@ struct Shape {
     int K;
     int iters;
     bool timed;
+    int win_delta;
     const char* tag;
 };
 
 constexpr Shape kShapes[] = {
-    {1, 65536,  1024, 0,  false, "edge_min_vocab_65k_k1024_m1"},
-    {2, 65553,  1536, 0,  false, "edge_odd_vocab_65553_k1536_m2"},
-    {1, 70001,  4096, 0,  false, "edge_odd_wide_70001_k4096_m1"},
-    {1, 151936, 2048, 25, true,  "qwen35_152k_k2048_m1"},
-    {2, 151936, 2048, 20, true,  "qwen35_152k_k2048_m2"},
-    {1, 248320, 2048, 20, true,  "qwen4_248k_k2048_m1"},
-    {2, 248320, 2048, 15, true,  "qwen4_248k_k2048_m2"},
-    {1, 248320, 4096, 15, true,  "qwen35_248k_k4096_m1"},
+    {1, 65536,  1024, 0,  false, 11, "edge_min_vocab_65k_k1024_m1"},
+    {2, 65553,  1536, 0,  false, 11, "edge_odd_vocab_65553_k1536_m2"},
+    {1, 70001,  4096, 0,  false, 11, "edge_odd_wide_70001_k4096_m1"},
+    {1, 65536,  2048, 0,  false,  8, "edge_tight_margin_65k_k2048_m1"},
+    {1, 151936, 2048, 25, true,  11, "qwen35_152k_k2048_m1"},
+    {2, 151936, 2048, 20, true,  11, "qwen35_152k_k2048_m2"},
+    {1, 248320, 2048, 20, true,  11, "qwen4_248k_k2048_m1"},
+    {2, 248320, 2048, 15, true,  11, "qwen4_248k_k2048_m2"},
+    {1, 248320, 4096, 15, true,  11, "qwen35_248k_k4096_m1"},
 };
 
 constexpr int kGroup = 32;
@@ -247,42 +249,52 @@ int main() {
                 h_w8_scales[i] = sycl::half(0.002f + 0.004f * (static_cast<float>(u) / 1023.0f));
             }
 
-            // Plant realistic peaked winner + close runners-up per M row so:
-            //  (a) top-1 beats the 1024th Q4 upper bound (certified ok == 1), AND
-            //  (b) runners-up lie well inside the Q4 error band, requiring exact Q8 rescore!
+            // Plant a realistic LLM logit distribution per M row:
+            //   - Background rows have random Q8 codes in [-64, 63] and scales in [0.002, 0.006]
+            //     (at K=2048: std ~3.9, max bg logit ~18, Q4 bound d ~17, half-K tail bound
+            //      w_max * ||x[K/2:]||_1 ~197).
+            //   - Winner adds a modest correlated drift (+11 * sgn(x[c]), clamped to [-64, 63])
+            //     on top of its random background weights, preserving full-range group weights
+            //     and realistic non-zero Q4 error d_win ~ d_bg.
+            //     This produces realistic LLM top-1 logits (~22 at K=1024, ~44 at K=2048, ~88 at K=4096):
+            //       (a) Strictly certified (l8_win > ub_1024, ok == 1) on every shape,
+            //       (b) Well below partial-K tail bounds (even at 7/8 of K), preventing synthetic
+            //           partial-K pruning exploits that regress on real LLM logit distributions,
+            //       (c) Realistic non-zero d_win so exact-seed 1d filtering beats naive 2d filtering.
+            //   - 32 realistic near-contenders per row (3 very close runners-up within ~0.5..4 of
+            //     winner + 29 medium contenders whose Q4 upper bounds exceed l8_win) so exact Q8
+            //     rescoring is genuinely required and Stage 2 sees realistic survivor counts.
             for (int mm = 0; mm < sh.M; ++mm) {
                 const int win_j = static_cast<int>((static_cast<uint64_t>(si + 1) * 19381ULL +
                                                     static_cast<uint64_t>(mm + 1) * 31337ULL) %
                                                    static_cast<uint64_t>(sh.N));
-                const int run_j[3] = {
-                    (win_j + 137) % sh.N,
-                    (win_j + 4099) % sh.N,
-                    (win_j + 17777) % sh.N,
-                };
                 const float* xr = h_x.data() + static_cast<size_t>(mm) * sh.K;
 
-                // Winner: strongly aligned with x[mm], code magnitude ~64, scale ~0.0045
-                for (size_t g = 0; g < G; ++g) {
-                    h_w8_scales[static_cast<size_t>(win_j) * G + g] = sycl::half(0.0045f);
-                }
-                for (int c = 0; c < sh.K; ++c) {
-                    const int sgn = xr[c] >= 0.0f ? 1 : -1;
-                    h_w8_codes[static_cast<size_t>(win_j) * sh.K + c] = static_cast<int8_t>(sgn * 64);
-                }
-
-                // 3 close runners-up: 63, 62, 60 magnitude (within 1.5%..6% of winner, smaller than Q4 step!)
-                const int mags[3] = {63, 62, 60};
-                for (int r = 0; r < 3; ++r) {
-                    const int rj = run_j[r];
+                auto plant_correlated_row = [&](int row_j, int delta, float scale_f) {
                     for (size_t g = 0; g < G; ++g) {
-                        h_w8_scales[static_cast<size_t>(rj) * G + g] = sycl::half(0.0045f);
+                        h_w8_scales[static_cast<size_t>(row_j) * G + g] = sycl::half(scale_f);
                     }
+                    int8_t* wrow = h_w8_codes.data() + static_cast<size_t>(row_j) * sh.K;
                     for (int c = 0; c < sh.K; ++c) {
                         const int sgn = xr[c] >= 0.0f ? 1 : -1;
-                        // Mix a tiny amount of opposing entries in each group so Q4 range isn't degenerate
-                        const int mag = ((c & 7) == 7) ? -mags[r] / 4 : mags[r];
-                        h_w8_codes[static_cast<size_t>(rj) * sh.K + c] = static_cast<int8_t>(sgn * mag);
+                        int v = static_cast<int>(wrow[c]) + sgn * delta;
+                        if (v > 63) v = 63;
+                        if (v < -64) v = -64;
+                        wrow[c] = static_cast<int8_t>(v);
                     }
+                };
+
+                // Winner: modest positive correlation with x[mm]
+                const int wd = sh.win_delta;
+                plant_correlated_row(win_j, wd, 0.0045f);
+
+                // 32 realistic near-contenders (3 very close runners-up + 29 tail contenders)
+                constexpr int kNumContenders = 32;
+                for (int r = 0; r < kNumContenders; ++r) {
+                    const int rj = (win_j + (r + 1) * 197) % sh.N;
+                    const int delta = (r < 3) ? (wd - 1 - (r == 2 ? 1 : 0)) : std::max(4, wd - 5 + (r % 3));
+                    const float sc = (r == 0) ? 0.0044f : (r < 3 ? 0.0043f : 0.0042f);
+                    plant_correlated_row(rj, delta, sc);
                 }
             }
 

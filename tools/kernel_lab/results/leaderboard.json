@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T16:28:04",
+  "generated_at": "2026-12-12T16:38:33",
   "device_profile": "arc-pro-b60",
   "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
   "ceilings": {
@@ -188,12 +188,12 @@
       "xpu_serve_throughput": 277.37
     },
     "k24_two_stage_head": {
-      "best_us": 1122.261,
-      "best_throughput": 285.51,
+      "best_us": 1124.329,
+      "best_throughput": 284.98,
       "best_source": "ref_tuned",
-      "ref_tuned_us": 1122.261,
-      "xpu_serve_us": 900.909,
-      "xpu_serve_throughput": 355.65
+      "ref_tuned_us": 1124.329,
+      "xpu_serve_us": 903.414,
+      "xpu_serve_throughput": 354.67
     }
   },
   "models": [

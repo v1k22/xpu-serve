@@ -4,16 +4,16 @@
   "metric_kind": "gbs",
   "metric_unit": "GB/s",
   "device_profile": "arc-pro-b60",
-  "calibrated_at": "2026-12-12T10:56:22",
+  "calibrated_at": "2026-12-12T16:37:39",
   "device": "Intel(R) Arc(TM) Pro B60 Graphics",
-  "naive_gmean_us": 2999.078,
-  "tuned_gmean_us": 1122.261,
-  "naive_gmean_throughput": 106.84,
-  "tuned_gmean_throughput": 285.51,
-  "naive_gmean_gbs": 106.84,
-  "tuned_gmean_gbs": 285.51,
-  "naive_max_jitter_pct": 12.06,
-  "tuned_max_jitter_pct": 1.19,
+  "naive_gmean_us": 2997.336,
+  "tuned_gmean_us": 1124.329,
+  "naive_gmean_throughput": 106.9,
+  "tuned_gmean_throughput": 284.98,
+  "naive_gmean_gbs": 106.9,
+  "tuned_gmean_gbs": 284.98,
+  "naive_max_jitter_pct": 0.09,
+  "tuned_max_jitter_pct": 0.58,
   "tuned_speedup_vs_naive": 2.67,
   "naive": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
@@ -64,6 +64,20 @@
         "effective_gbs": 0.0
       },
       {
+        "tag": "edge_tight_margin_65k_k2048_m1",
+        "desc": "M=1,N=65536,K=2048",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0,
+        "effective_gbs": 0.0
+      },
+      {
         "tag": "qwen35_152k_k2048_m1",
         "desc": "M=1,N=151936,K=2048",
         "timed": true,
@@ -72,10 +86,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1563.9653,
-        "jitter_pct": 12.0628,
-        "throughput": 132.7726,
-        "effective_gbs": 132.7726
+        "us": 1563.0372,
+        "jitter_pct": 0.0599,
+        "throughput": 132.8514,
+        "effective_gbs": 132.8514
       },
       {
         "tag": "qwen35_152k_k2048_m2",
@@ -86,10 +100,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 2892.5252,
-        "jitter_pct": 0.0491,
-        "throughput": 72.5615,
-        "effective_gbs": 72.5615
+        "us": 2891.2123,
+        "jitter_pct": 0.0461,
+        "throughput": 72.5944,
+        "effective_gbs": 72.5944
       },
       {
         "tag": "qwen4_248k_k2048_m1",
@@ -100,10 +114,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 2555.9307,
-        "jitter_pct": 0.0704,
-        "throughput": 132.2269,
-        "effective_gbs": 132.2269
+        "us": 2555.867,
+        "jitter_pct": 0.037,
+        "throughput": 132.2302,
+        "effective_gbs": 132.2302
       },
       {
         "tag": "qwen4_248k_k2048_m2",
@@ -114,10 +128,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 4724.1004,
-        "jitter_pct": 0.0907,
-        "throughput": 72.0131,
-        "effective_gbs": 72.0131
+        "us": 4720.1455,
+        "jitter_pct": 0.0925,
+        "throughput": 72.0734,
+        "effective_gbs": 72.0734
       },
       {
         "tag": "qwen35_248k_k4096_m1",
@@ -128,10 +142,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 4441.875,
-        "jitter_pct": 0.0612,
-        "throughput": 151.724,
-        "effective_gbs": 151.724
+        "us": 4437.4593,
+        "jitter_pct": 0.089,
+        "throughput": 151.875,
+        "effective_gbs": 151.875
       }
     ],
     "stage": "done",
@@ -186,6 +200,20 @@
         "effective_gbs": 0.0
       },
       {
+        "tag": "edge_tight_margin_65k_k2048_m1",
+        "desc": "M=1,N=65536,K=2048",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0,
+        "effective_gbs": 0.0
+      },
+      {
         "tag": "qwen35_152k_k2048_m1",
         "desc": "M=1,N=151936,K=2048",
         "timed": true,
@@ -194,10 +222,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 683.2836,
-        "jitter_pct": 0.5138,
-        "throughput": 303.9027,
-        "effective_gbs": 303.9027
+        "us": 677.2093,
+        "jitter_pct": 0.3681,
+        "throughput": 306.6286,
+        "effective_gbs": 306.6286
       },
       {
         "tag": "qwen35_152k_k2048_m2",
@@ -208,10 +236,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 893.8886,
-        "jitter_pct": 0.1101,
-        "throughput": 234.801,
-        "effective_gbs": 234.801
+        "us": 891.7367,
+        "jitter_pct": 0.1158,
+        "throughput": 235.3676,
+        "effective_gbs": 235.3676
       },
       {
         "tag": "qwen4_248k_k2048_m1",
@@ -222,10 +250,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1043.4923,
-        "jitter_pct": 0.7415,
-        "throughput": 323.8768,
-        "effective_gbs": 323.8768
+        "us": 1054.3448,
+        "jitter_pct": 0.2055,
+        "throughput": 320.543,
+        "effective_gbs": 320.543
       },
       {
         "tag": "qwen4_248k_k2048_m2",
@@ -236,10 +264,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1385.4788,
-        "jitter_pct": 0.0418,
-        "throughput": 245.5448,
-        "effective_gbs": 245.5448
+        "us": 1395.5021,
+        "jitter_pct": 0.1049,
+        "throughput": 243.7812,
+        "effective_gbs": 243.7812
       },
       {
         "tag": "qwen35_248k_k4096_m1",
@@ -250,17 +278,17 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 2016.0258,
-        "jitter_pct": 1.1854,
-        "throughput": 334.291,
-        "effective_gbs": 334.291
+        "us": 2022.0606,
+        "jitter_pct": 0.582,
+        "throughput": 333.2933,
+        "effective_gbs": 333.2933
       }
     ],
     "stage": "done",
     "compile_ok": true
   },
-  "xpu_serve_gmean_us": 900.909,
-  "xpu_serve_gmean_throughput": 355.65,
+  "xpu_serve_gmean_us": 903.414,
+  "xpu_serve_gmean_throughput": 354.67,
   "xpu_serve_max_jitter_pct": 0.27,
   "xpu_serve": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
@@ -311,6 +339,20 @@
         "effective_gbs": 0.0
       },
       {
+        "tag": "edge_tight_margin_65k_k2048_m1",
+        "desc": "M=1,N=65536,K=2048",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.0,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0,
+        "effective_gbs": 0.0
+      },
+      {
         "tag": "qwen35_152k_k2048_m1",
         "desc": "M=1,N=151936,K=2048",
         "timed": true,
@@ -319,10 +361,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 492.0982,
-        "jitter_pct": 0.2732,
-        "throughput": 421.9721,
-        "effective_gbs": 421.9721
+        "us": 494.8234,
+        "jitter_pct": 0.1988,
+        "throughput": 419.6481,
+        "effective_gbs": 419.6481
       },
       {
         "tag": "qwen35_152k_k2048_m2",
@@ -333,10 +375,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 764.3908,
-        "jitter_pct": 0.0617,
-        "throughput": 274.5794,
-        "effective_gbs": 274.5794
+        "us": 765.9423,
+        "jitter_pct": 0.1365,
+        "throughput": 274.0232,
+        "effective_gbs": 274.0232
       },
       {
         "tag": "qwen4_248k_k2048_m1",
@@ -347,10 +389,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 786.375,
-        "jitter_pct": 0.2007,
-        "throughput": 429.7732,
-        "effective_gbs": 429.7732
+        "us": 788.1521,
+        "jitter_pct": 0.1268,
+        "throughput": 428.8041,
+        "effective_gbs": 428.8041
       },
       {
         "tag": "qwen4_248k_k2048_m2",
@@ -361,10 +403,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1231.5966,
-        "jitter_pct": 0.1543,
-        "throughput": 276.2245,
-        "effective_gbs": 276.2245
+        "us": 1234.0787,
+        "jitter_pct": 0.2717,
+        "throughput": 275.6689,
+        "effective_gbs": 275.6689
       },
       {
         "tag": "qwen35_248k_k4096_m1",
@@ -375,10 +417,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1629.0645,
-        "jitter_pct": 0.1263,
-        "throughput": 413.6971,
-        "effective_gbs": 413.6971
+        "us": 1632.4345,
+        "jitter_pct": 0.1394,
+        "throughput": 412.843,
+        "effective_gbs": 412.843
       }
     ],
     "stage": "done",
