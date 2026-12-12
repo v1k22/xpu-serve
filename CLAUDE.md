@@ -1022,7 +1022,7 @@ supporting multi-GPU `--gpu 0|1` via `ONEAPI_DEVICE_SELECTOR=level_zero:<gpu>` a
 
 It has two strictly separated tracks under one unified CLI (`tools/kernel_lab/kernel_lab.py`):
 - **Track A (`sycl-bench` — Closed-Book 1-Shot Model Benchmark):** Evaluates frontier & local AI models closed-book
-  (`prompt.md` → `<code>...</code>` → up to `--retries 1`) across the kernel suite (`k01`–`k21`, L1–L3), with
+  (`prompt.md` → `<code>...</code>` → up to `--retries 1`) across the kernel suite (`k01`–`k24`, L1–L3), with
   deterministic SOTA-normalized 0–100 scoring (`T_best = min(ref_tuned, fastest valid Track A run)`) and KernelBench `fast_p`.
 - **Track B (`kernel-lab` — Iterative Agentic Kernel Optimizer):** Multi-round profiling-guided optimization engine
   (`optimize` / `lab`) that seeds from `champion`, `ref`, `xpu-serve`, or `scratch`, optionally supplies the documented Xe2
@@ -1063,6 +1063,11 @@ Whenever kernel optimization work in `xpu-serve` becomes complex or benchmark-wo
    - Inspect `python3 tools/kernel_lab/kernel_lab.py champions`. Whenever a champion beats live `xpu-serve` (`Port? = YES!`),
      port the pattern from `tools/kernel_lab/results/champions/<kid>/best_candidate.cpp` into `src/backend/sycl/`, run
      `xpu-serve` unit tests + `perplexity`/KL accuracy checks + `calibrate <kid> --with-xpu-serve` to confirm the live gain.
+   - **Mandatory Champion Chart Rule**: Before committing or updating any directory under `tools/kernel_lab/results/champions/<kid>/`,
+     ALWAYS ensure its `progress.png` optimization chart (per-round/experiment latency step-frontier with a dotted baseline line,
+     `autoresearch`-style) is freshly generated and embedded at the top of `scorecard.md` (`![Optimization Progress](progress.png)`).
+     `maybe_promote_champion()` generates it automatically via `lab/plotting.py`; if a champion directory or baseline (`anchors.json`)
+     is ever updated manually, run `python3 tools/kernel_lab/kernel_lab.py champions --refresh-plots` before committing.
 
 ### Live `xpu-serve` Calibration & Security Boundary
 
@@ -1077,7 +1082,7 @@ Whenever kernel optimization work in `xpu-serve` becomes complex or benchmark-wo
 
 - **Committed in `main`**: `tools/kernel_lab/results/runs_summary.json` (compact immutable raw metrics for deterministic
   rescoring of all Track A runs), `track_b_summary.json`, `leaderboard.{md,json}`, and `results/champions/<kid>/` (**only
-  the single fastest valid candidate per kernel**: `best_candidate.cpp`, `champion.json`, `scorecard.md`).
+  the single fastest valid candidate per kernel**: `best_candidate.cpp`, `champion.json`, `scorecard.md`, `progress.png`).
 - **Gitignored**: `tools/kernel_lab/results/runs/` and `tools/kernel_lab/results/track_b/` (raw full LLM responses,
   thinking traces, and intermediate per-attempt files). Keep them locally or archive to a separate branch if needed.
 
@@ -1086,6 +1091,7 @@ Whenever kernel optimization work in `xpu-serve` becomes complex or benchmark-wo
 ```bash
 python3 tools/kernel_lab/kernel_lab.py list                                   # all kernels, cal/live-XS/champion status
 python3 tools/kernel_lab/kernel_lab.py champions                              # fastest candidate per kernel + Port? flag
+python3 tools/kernel_lab/kernel_lab.py champions --refresh-plots              # regenerate progress.png & embed in every champion scorecard.md
 python3 tools/kernel_lab/kernel_lab.py leaderboard                            # recompute SOTA leaderboard from runs_summary.json
 python3 tools/kernel_lab/kernel_lab.py calibrate k10 --with-xpu-serve --gpu 0 # calibrate naive + tuned + live xpu-serve HEAD
 python3 tools/kernel_lab/kernel_lab.py eval-file k10 path/to/cand.cpp --gpu 0 # test any standalone kernel on B60
