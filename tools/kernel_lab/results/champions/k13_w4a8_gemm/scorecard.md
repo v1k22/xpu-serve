@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k13_w4a8_gemm` (Level 3 — Dynamic Per-Group INT8 Activation Quant + W4A8 GEMM (FP32 Out))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k13_w4a8_gemm_anthropic-claude-sonnet-5-5-high_20261211-212229` | **Date**: 2026-12-11T21:23:38 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 394 TOPS)

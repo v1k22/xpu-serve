@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k06_fused_q4_swiglu_gemv` (Level 2 — Fused Q4 Gate+Up GEMV + SwiGLU (xpu-serve Q4 Layout))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k06_fused_q4_swiglu_gemv_anthropic-claude-sonnet-5-5-high_20261211-211111` | **Date**: 2026-12-11T21:12:08 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

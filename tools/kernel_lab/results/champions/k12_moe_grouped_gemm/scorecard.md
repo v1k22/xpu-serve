@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k12_moe_grouped_gemm`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-opus-5-5:medium` | **Campaign ID**: `tb_k12_moe_grouped_gemm_anthropic-claude-opus-5-5-medium_20261212-073244` | **Date**: 2026-12-12T07:48:43
 - **Seed**: `champion` | **XMX Header**: `True` | **Rounds**: 5/5
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/moe/sycl_expert_gemm.cpp (expert_gemm_quant)`

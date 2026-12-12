@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k16_fused_fp16_geglu_gemm`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k16_fused_fp16_geglu_gemm_anthropic-claude-sonnet-5-5-high_20261212-062209` | **Date**: 2026-12-12T06:28:18
 - **Seed**: `champion` | **XMX Header**: `True` | **Rounds**: 3/3
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/gemm/sycl_geglu_gemm.cpp (geglu_gemm) & sycl_few_gemm.cpp (few_gemm_geglu)`

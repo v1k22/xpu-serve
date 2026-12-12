@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k10_causal_conv1d_silu`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:low` | **Campaign ID**: `tb_k10_smoke_verify` | **Date**: 2026-12-12T05:10:57
 - **Seed**: `champion` | **XMX Header**: `False` | **Rounds**: 2/2
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/linear_attention/sycl_causal_conv.cpp (causal_conv)`

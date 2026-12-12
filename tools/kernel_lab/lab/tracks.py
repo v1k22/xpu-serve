@@ -343,7 +343,9 @@ def run_track_a_kernel(
     # Update committed compact summary & auto-promote if strictly faster than current champion
     records = load_all_track_a_records()
     save_track_a_summary(records)
-    promoted, _ = maybe_promote_champion(kid, "A", run_id, model, now_iso, final_eval, final_cpp, md)
+    promoted, _ = maybe_promote_champion(
+        kid, "A", run_id, model, now_iso, final_eval, final_cpp, md, anchors=anchors, spec=spec
+    )
     if promoted:
         print(f"\n[CHAMPION PROMOTED] New fastest valid kernel saved to results/champions/{kid}/best_candidate.cpp")
     if scoring.get("beats_xpu_serve") or scoring.get("beats_ref"):
@@ -688,25 +690,6 @@ def run_track_b_optimize(
         ),
         "rounds": rounds_log,
     }
-    report_md = format_track_b_report(campaign, anchors, spec, dev)
-
-    if best_round and promote:
-        promoted, _ = maybe_promote_champion(
-            kid, "B", run_id, model, now_iso, best_round["eval"], best_cpp, report_md
-        )
-        campaign["promoted_champion"] = promoted
-        report_md = format_track_b_report(campaign, anchors, spec, dev)
-
-    (rdir / "campaign.json").write_text(json.dumps(campaign, indent=2) + "\n")
-    (rdir / "report.md").write_text(report_md)
-
-    # Append compact summary (including per-round trajectory) to committed track_b_summary.json
-    tb_list = []
-    if TRACK_B_SUMMARY_FILE.exists():
-        try:
-            tb_list = json.loads(TRACK_B_SUMMARY_FILE.read_text())
-        except Exception:
-            tb_list = []
     round_trajectory = [
         {
             "round": r["round"],
@@ -726,6 +709,27 @@ def run_track_b_optimize(
         }
         for r in rounds_log
     ]
+
+    if best_round and promote:
+        campaign["promoted_champion"] = True
+        cand_report_md = format_track_b_report(campaign, anchors, spec, dev)
+        promoted, _ = maybe_promote_champion(
+            kid, "B", run_id, model, now_iso, best_round["eval"], best_cpp, cand_report_md,
+            trajectory=round_trajectory, anchors=anchors, spec=spec,
+        )
+        campaign["promoted_champion"] = promoted
+    report_md = format_track_b_report(campaign, anchors, spec, dev)
+
+    (rdir / "campaign.json").write_text(json.dumps(campaign, indent=2) + "\n")
+    (rdir / "report.md").write_text(report_md)
+
+    # Append compact summary (including per-round trajectory) to committed track_b_summary.json
+    tb_list = []
+    if TRACK_B_SUMMARY_FILE.exists():
+        try:
+            tb_list = json.loads(TRACK_B_SUMMARY_FILE.read_text())
+        except Exception:
+            tb_list = []
     tb_list.append({
         "run_id": run_id,
         "slot": slot_label or "",

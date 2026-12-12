@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k11_gated_delta_rule` (Level 3 — Gated DeltaNet Recurrent Rule (FP32, Qwen3.5/4 Linear Attention))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k11_gated_delta_rule_anthropic-claude-sonnet-5-5-high_20261211-211618` | **Date**: 2026-12-11T21:17:23 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

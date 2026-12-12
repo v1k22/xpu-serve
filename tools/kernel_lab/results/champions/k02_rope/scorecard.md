@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k02_rope` (Level 1 — Multi-Section & Interleaved RoPE (FP32))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k02_rope_anthropic-claude-sonnet-5-5-high_20261211-190045` | **Date**: 2026-12-11T19:02:35 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

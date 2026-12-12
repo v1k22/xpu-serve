@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k09_gqa_decode_attention`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k09_gqa_decode_attention_anthropic-claude-sonnet-5-5-high_20261212-055900` | **Date**: 2026-12-12T06:14:17
 - **Seed**: `ref` | **XMX Header**: `False` | **Rounds**: 4/4
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/attention/sycl_attention_rows.cpp (attention_rows + attention_combine)`

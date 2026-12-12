@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k14_gated_residual_write_norm` (Level 3 — 4-Stream Gated Residual Write + RMSNorm (Qwen4 Hyper-Connections))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k14_gated_residual_write_norm_anthropic-claude-sonnet-5-5-high_20261211-211723` | **Date**: 2026-12-11T21:18:14 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

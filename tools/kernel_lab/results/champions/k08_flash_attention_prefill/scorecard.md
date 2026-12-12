@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k08_flash_attention_prefill`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k08_flash_attention_prefill_anthropic-claude-sonnet-5-5-high_20261212-055923` | **Date**: 2026-12-12T06:10:07
 - **Seed**: `ref` | **XMX Header**: `True` | **Rounds**: 3/3
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/attention/sycl_flash_attention.cpp (flash_attention)`

@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k07_w4a16_gemm`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k07_w4a16_gemm_anthropic-claude-sonnet-5-5-high_20261212-070142` | **Date**: 2026-12-12T07:06:47
 - **Seed**: `ref` | **XMX Header**: `True` | **Rounds**: 3/3
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/gemm/sycl_quant_gemm.cpp (quant_gemm_tiled)`

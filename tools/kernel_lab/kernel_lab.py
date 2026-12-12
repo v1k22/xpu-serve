@@ -22,6 +22,7 @@ from lab.config import (
     resolve_kernel_id,
 )
 from lab.executor import build_harness, eval_cpp_local
+from lab.plotting import refresh_all_champion_plots
 from lab.reporting import build_leaderboard, print_champions_table
 from lab.scaffold import scaffold_kernel
 from lab.scoring import compute_score, load_champion, scan_sota_ceilings
@@ -168,7 +169,9 @@ def main():
         pb.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         pb.add_argument("--write-scorecards", action="store_true")
 
-    sub.add_parser("champions", help="Show current fastest candidate per kernel and xpu-serve port candidates")
+    pch = sub.add_parser("champions", help="Show current fastest candidate per kernel and xpu-serve port candidates")
+    pch.add_argument("--refresh-plots", action="store_true",
+                     help="Generate/refresh progress.png and embed at top of scorecard.md for every champion")
 
     psc = sub.add_parser("scaffold", help="Scaffold a new kernel benchmark under kernels/kNN_<name>/")
     psc.add_argument("kernel_id", help="New kernel ID, e.g. k15_paged_kv_quant")
@@ -224,6 +227,9 @@ def main():
     elif args.cmd in ("leaderboard", "rescore"):
         build_leaderboard(device=args.device, write_scorecards=args.write_scorecards)
     elif args.cmd == "champions":
+        if args.refresh_plots:
+            n_plotted = refresh_all_champion_plots()
+            print(f"Refreshed progress charts for {n_plotted} champion(s).\n")
         print_champions_table()
     elif args.cmd == "scaffold":
         scaffold_kernel(

@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k05_q4_gemv` (Level 2 — Group-wise W4A16 Quantized GEMV (xpu-serve Q4 Layout))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k05_q4_gemv_anthropic-claude-sonnet-5-5-high_20261211-211009` | **Date**: 2026-12-11T21:11:11 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

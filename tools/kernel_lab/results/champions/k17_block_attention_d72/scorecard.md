@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k17_block_attention_d72`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k17_block_attention_d72_anthropic-claude-sonnet-5-5-high_20261212-065016` | **Date**: 2026-12-12T07:01:12
 - **Seed**: `champion` | **XMX Header**: `True` | **Rounds**: 3/3
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/attention/sycl_block_attention.cpp (block_attention_d72)`

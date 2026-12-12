@@ -303,6 +303,9 @@ def maybe_promote_champion(
     eval_res: dict,
     candidate_cpp: Path,
     scorecard_md: str,
+    trajectory: list[dict] | None = None,
+    anchors: dict | None = None,
+    spec: dict | None = None,
 ) -> tuple[bool, float]:
     """Promote candidate into committed results/champions/<kid>/ if strictly faster than current champion."""
     gm_us, _, _ = extract_timed_gmean(eval_res)
@@ -315,7 +318,6 @@ def maybe_promote_champion(
     cdir = CHAMPIONS_DIR / kid
     cdir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(candidate_cpp, cdir / "best_candidate.cpp")
-    (cdir / "scorecard.md").write_text(scorecard_md)
     compact_ev = {
         "device": eval_res.get("device", ""),
         "stage": eval_res.get("stage", "done"),
@@ -332,5 +334,22 @@ def maybe_promote_champion(
         "gmean_us": round(gm_us, 3),
         "eval": compact_ev,
     }
+    if trajectory:
+        meta["round_trajectory"] = trajectory
     (cdir / "champion.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    # Render autoresearch-style progress.png and embed it at the top of scorecard.md
+    final_md = scorecard_md
+    try:
+        from .plotting import ensure_progress_image_in_md, render_champion_progress
+
+        png = render_champion_progress(
+            kid, meta, trajectory=trajectory, scorecard_text=scorecard_md, anchors=anchors, spec=spec
+        )
+        if png is not None:
+            final_md = ensure_progress_image_in_md(scorecard_md)
+    except Exception as exc:
+        print(f"[champion] Warning: failed to render progress chart for {kid}: {exc}")
+
+    (cdir / "scorecard.md").write_text(final_md)
     return True, gm_us

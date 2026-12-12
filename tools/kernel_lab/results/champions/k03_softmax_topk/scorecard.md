@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k03_softmax_topk` (Level 1 — Row Softmax + Deterministic Top-K Selection (FP32))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
 - **Run ID**: `k03_softmax_topk_anthropic-claude-sonnet-5-5-high_20261211-210423` | **Date**: 2026-12-11T21:10:09 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

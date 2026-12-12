@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k18_adarmsnorm_gated_residual`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k18_adarmsnorm_gated_residual_anthropic-claude-sonnet-5-5-high_20261212-065028` | **Date**: 2026-12-12T06:52:58
 - **Seed**: `champion` | **XMX Header**: `False` | **Rounds**: 3/3
 - **Target `xpu-serve` Counterpart**: `src/models/pi05/pi05_policy.cpp (adaptive_norm + gated residual) & src/backend/sycl/residual/sycl_norm.cpp`

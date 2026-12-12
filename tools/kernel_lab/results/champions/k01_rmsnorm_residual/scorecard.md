@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k01_rmsnorm_residual` (Level 1 — Fused RMSNorm + Residual Add (FP16))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `deepseek/deepseek-flash:low` (resolved: `deepseek/deepseek-flash`)
 - **Run ID**: `k01_rmsnorm_residual_deepseek-deepseek-flash-low_20261211-180534` | **Date**: 2026-12-11T18:07:56 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)

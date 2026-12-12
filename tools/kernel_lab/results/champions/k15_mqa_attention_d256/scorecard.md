@@ -1,5 +1,8 @@
 # Track B (Kernel Lab) Optimization Report: `k15_mqa_attention_d256`
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `github-copilot/gemini-4-neon:high` | **Campaign ID**: `tb_k15_mqa_attention_d256_m4_github-copilot-gemini-4-neon-high_20261212-090457` | **Date**: 2026-12-12T09:30:11
 - **Seed**: `xpu-serve` | **XMX Header**: `True` | **Rounds**: 3/3
 - **Target `xpu-serve` Counterpart**: `src/backend/sycl/attention/sycl_mqa_attention.cpp (mqa_attention)`

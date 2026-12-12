@@ -1,5 +1,8 @@
 # SYCL-Bench Scorecard: `k04_fp16_gemm` (Level 1 — Dense FP16 GEMM (A @ B^T, FP32 Accumulate))
 
+![Optimization Progress](progress.png)
+
+
 - **Model**: `github-copilot/gemini-4-neon:high` (resolved: `github-copilot/gemini-4-neon`)
 - **Run ID**: `k04_fp16_gemm_github-copilot-gemini-4-neon-high_20261211-201410` | **Date**: 2026-12-11T20:20:58 | **Track**: `A`
 - **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 197 TFLOPS)
