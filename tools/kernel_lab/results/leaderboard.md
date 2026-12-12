@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T09:55:15 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
+- **Generated**: 2026-12-12T10:15:10 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -25,7 +25,7 @@
 | `k12_moe_grouped_gemm` | L3 | TFLOPS | 59221.99 us (0.2) | 1002.22 us (10.7) | 467.65 us (22.9) | **1002.22 us** (10.7) | [`anthropic/claude-opus-5-5:medium` (TB, 455.82 us)](champions/k12_moe_grouped_gemm/best_candidate.cpp) |
 | `k13_w4a8_gemm` | L3 | TOPS | 108526.30 us (0.2) | 1719.30 us (16.1) | 450.39 us (61.3) | **1719.30 us** (16.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4427.10 us)](champions/k13_w4a8_gemm/best_candidate.cpp) |
 | `k14_gated_residual_write_norm` | L3 | GB/s | 614.42 us (216.7) | 338.67 us (393.1) | 341.00 us (390.4) | **338.67 us** (393.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 341.58 us)](champions/k14_gated_residual_write_norm/best_candidate.cpp) |
-| `k15_mqa_attention_d256` | L3 | TFLOPS | 42854.38 us (0.0) | 704.53 us (1.9) | 89.77 us (15.3) | **704.53 us** (1.9) | [`github-copilot/gemini-4-neon:high` (TB, 71.86 us)](champions/k15_mqa_attention_d256/best_candidate.cpp) |
+| `k15_mqa_attention_d256` | L3 | TFLOPS | 42854.38 us (0.0) | 704.53 us (1.9) | 68.66 us (20.0) | **704.53 us** (1.9) | [`github-copilot/gemini-4-neon:high` (TB, 71.86 us)](champions/k15_mqa_attention_d256/best_candidate.cpp) |
 | `k16_fused_fp16_geglu_gemm` | L2 | TFLOPS | 160231.96 us (0.1) | 3588.17 us (3.5) | 323.65 us (38.6) | **3588.17 us** (3.5) | [`anthropic/claude-sonnet-5-5:high` (TB, 422.49 us)](champions/k16_fused_fp16_geglu_gemm/best_candidate.cpp) |
 | `k17_block_attention_d72` | L2 | TFLOPS | 9158.58 us (0.1) | 3037.73 us (0.4) | 65.07 us (19.0) | **3037.73 us** (0.4) | [`anthropic/claude-sonnet-5-5:high` (TB, 112.10 us)](champions/k17_block_attention_d72/best_candidate.cpp) |
 | `k18_adarmsnorm_gated_residual` | L1 | GB/s | 1222.00 us (11.5) | 32.96 us (425.6) | 32.37 us (433.4) | **32.96 us** (425.6) | [`anthropic/claude-sonnet-5-5:high` (TB, 31.67 us)](champions/k18_adarmsnorm_gated_residual/best_candidate.cpp) |
