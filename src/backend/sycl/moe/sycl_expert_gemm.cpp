@@ -1319,6 +1319,352 @@ void moe_gemm_w4a8_t(sycl::queue& q, const float* x, const int32_t* order, const
                       DownK{hq, h_scales, h_sums, down, passes, y, pairs, pairs_pad, hidden, inter, d_blocks});
 }
 
+// ---- Fast Q4 grouped GEMM path for expert_gemm_quant (SLM grouping + 64-row passes + direct FP16 nibble dequant +
+// 3-stage weight / 2-stage 2D-A prefetch into XMX fdpas_f_f_hf_hf_8_8, zero sums/bias DPAS pass) ----
+
+constexpr int kQ4PassRows = 64;
+constexpr int kQ4SgPerWg = 8;
+constexpr int kQ4WgN = kSg * kQ4SgPerWg;  // 128 cols per work-group
+constexpr int kQ4Chunk = 32;
+constexpr int kQ4NChunks = 4;
+constexpr int kQ4Bk = kQ4Chunk * kQ4NChunks;  // 128
+constexpr int kQ4ScanItems = 512;
+constexpr int64_t kQ4MaxSlmExperts = 8192;
+
+template <typename I>
+void group_pairs_q4(sycl::queue& q, const I* __restrict__ idx, int pairs, int experts, int32_t* __restrict__ order,
+                    int32_t* __restrict__ passes) {
+    q.submit([&](sycl::handler& cgh) {
+        sycl::local_accessor<int32_t, 1> counts(sycl::range<1>(static_cast<size_t>(experts)), cgh);
+        syclex::nd_launch(cgh, sycl::nd_range<1>(kQ4ScanItems, kQ4ScanItems), [=](sycl::nd_item<1> it) {
+            const auto g = it.get_group();
+            const int lid = static_cast<int>(it.get_local_linear_id());
+            using LocalAtomic = sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                                 sycl::access::address_space::local_space>;
+            for (int e = lid; e < experts; e += kQ4ScanItems) counts[e] = 0;
+            sycl::group_barrier(g);
+
+            for (int p = lid; p < pairs; p += kQ4ScanItems) {
+                LocalAtomic(counts[expert_of(idx, p, experts)]).fetch_add(1);
+            }
+            sycl::group_barrier(g);
+
+            int32_t row_base = 0;
+            int32_t pass_base = 0;
+            for (int e0 = 0; e0 < experts; e0 += kQ4ScanItems) {
+                const int e = e0 + lid;
+                const int32_t c = (e < experts) ? counts[e] : 0;
+                const int32_t np = (c + kQ4PassRows - 1) / kQ4PassRows;
+                const int32_t first = row_base + sycl::exclusive_scan_over_group(g, c, sycl::plus<int32_t>());
+                const int32_t p0 = pass_base + sycl::exclusive_scan_over_group(g, np, sycl::plus<int32_t>());
+                if (e < experts) {
+                    for (int32_t j = 0; j < np; ++j) {
+                        int32_t* entry = passes + 1 + (p0 + j) * kPassFields;
+                        entry[0] = e;
+                        entry[1] = first + j * kQ4PassRows;
+                        entry[2] = sycl::min<int32_t>(kQ4PassRows, c - j * kQ4PassRows);
+                    }
+                }
+                row_base += sycl::reduce_over_group(g, c, sycl::plus<int32_t>());
+                pass_base += sycl::reduce_over_group(g, np, sycl::plus<int32_t>());
+                sycl::group_barrier(g);
+                if (e < experts) counts[e] = first;
+            }
+            if (lid == 0) passes[0] = pass_base;
+            sycl::group_barrier(g);
+
+            for (int p = lid; p < pairs; p += kQ4ScanItems) {
+                const int32_t pos = LocalAtomic(counts[expert_of(idx, p, experts)]).fetch_add(1);
+                order[pos] = p;
+            }
+        });
+    });
+}
+
+// Gather x rows into FP16 with K permuted inside each 8-block: stored[2j+h] = orig[j+4h] (matches Q4 dword layout).
+template <bool HasInScales, bool PerSlot>
+void gather_x_q4_t(sycl::queue& q, const float* __restrict__ x, const float* __restrict__ in_scales, int slots,
+                   const int32_t* __restrict__ order, half* __restrict__ xh, int pairs, int k) {
+    using F4 = sycl::vec<float, 4>;
+    using H8 = sycl::vec<half, 8>;
+    const int k8 = k >> 3;
+    constexpr int kWg = 256;
+    const size_t total = static_cast<size_t>(pairs) * static_cast<size_t>(k8);
+    const size_t wgs = (total + kWg - 1) / kWg;
+    syclex::nd_launch(q, sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) {
+        const size_t idx = it.get_global_linear_id();
+        if (idx >= total) return;
+        const int row = static_cast<int>(idx / static_cast<size_t>(k8));
+        const int c8 = static_cast<int>(idx % static_cast<size_t>(k8));
+        const int p = order[row];
+        const int src_row = PerSlot ? p : (p / slots);
+        const float* src = x + static_cast<size_t>(src_row) * static_cast<size_t>(k) + (c8 << 3);
+        F4 a = *reinterpret_cast<const F4*>(src);
+        F4 b = *reinterpret_cast<const F4*>(src + 4);
+        if constexpr (HasInScales) {
+            const float* is = in_scales + (c8 << 3);
+            a *= *reinterpret_cast<const F4*>(is);
+            b *= *reinterpret_cast<const F4*>(is + 4);
+        }
+        const H8 o(static_cast<half>(a[0]), static_cast<half>(b[0]), static_cast<half>(a[1]), static_cast<half>(b[1]),
+                   static_cast<half>(a[2]), static_cast<half>(b[2]), static_cast<half>(a[3]), static_cast<half>(b[3]));
+        *reinterpret_cast<H8*>(xh + static_cast<size_t>(row) * static_cast<size_t>(k) + (c8 << 3)) = o;
+    });
+}
+
+void gather_x_q4(sycl::queue& q, const float* x, const float* in_scales, bool per_slot, int slots,
+                 const int32_t* order, half* xh, int pairs, int k) {
+    if (in_scales == nullptr) {
+        if (!per_slot) {
+            gather_x_q4_t<false, false>(q, x, nullptr, slots, order, xh, pairs, k);
+        } else {
+            gather_x_q4_t<false, true>(q, x, nullptr, slots, order, xh, pairs, k);
+        }
+    } else if (!per_slot) {
+        gather_x_q4_t<true, false>(q, x, in_scales, slots, order, xh, pairs, k);
+    } else {
+        gather_x_q4_t<true, true>(q, x, in_scales, slots, order, xh, pairs, k);
+    }
+}
+
+template <int J>
+inline uint32_t q4_nib_to_h2(uint32_t w) {
+    constexpr int sh = 6 - 4 * J;
+    uint32_t t;
+    if constexpr (sh >= 0) {
+        t = w << sh;
+    } else {
+        t = w >> (-sh);
+    }
+    return (t & 0x03C003C0u) | 0x3C003C00u;
+}
+
+inline void q4_dequant_word(uint32_t w, h2_v s2, h2_v c2, uint32_t* o) {
+    const h2_v v0 = __builtin_bit_cast(h2_v, q4_nib_to_h2<0>(w)) * s2 + c2;
+    const h2_v v1 = __builtin_bit_cast(h2_v, q4_nib_to_h2<1>(w)) * s2 + c2;
+    const h2_v v2 = __builtin_bit_cast(h2_v, q4_nib_to_h2<2>(w)) * s2 + c2;
+    const h2_v v3 = __builtin_bit_cast(h2_v, q4_nib_to_h2<3>(w)) * s2 + c2;
+    o[0] = __builtin_bit_cast(uint32_t, v0);
+    o[1] = __builtin_bit_cast(uint32_t, v1);
+    o[2] = __builtin_bit_cast(uint32_t, v2);
+    o[3] = __builtin_bit_cast(uint32_t, v3);
+}
+
+inline int8_v q4_make_b(uint32_t wa, uint32_t wb, h2_v s2, h2_v c2) {
+    uint32_t o[8];
+    q4_dequant_word(wa, s2, c2, o);
+    q4_dequant_word(wb, s2, c2, o + 4);
+    int8_v r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = static_cast<int>(o[i]);
+    return r;
+}
+
+inline ushort32_v q4_load_a32(const half* base, int k, int rows_total, int kx, int ry) {
+#ifdef __SYCL_DEVICE_ONLY__
+    const int2_v coord = {kx, ry};
+    return __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(reinterpret_cast<long>(base), k * 2 - 1, rows_total - 1,
+                                                             k * 2 - 1, coord);
+#else
+    (void)base;
+    (void)k;
+    (void)rows_total;
+    (void)kx;
+    (void)ry;
+    return ushort32_v{};
+#endif
+}
+
+inline short8_v q4_slice8(const ushort32_v& v, int mt) {
+    short8_v r;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = static_cast<short>(v[mt * 8 + i]);
+    return r;
+}
+
+inline float8_v q4_dpas_8x16x16(float8_v acc, short8_v a, int8_v b) {
+#ifdef __SYCL_DEVICE_ONLY__
+    return __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(acc, a, b);
+#else
+    (void)a;
+    (void)b;
+    return acc;
+#endif
+}
+
+template <int GPI>
+struct Q4WBlk {
+    uint4_v cv[kQ4NChunks];
+    h2_v s2[GPI];
+    h2_v c2[GPI];
+};
+
+template <bool Affine, int GS>
+struct ExpertGemmQ4Fast {
+    const half* __restrict__ xh;
+    const int32_t* __restrict__ order;
+    const int32_t* __restrict__ passes;
+    const uint8_t* __restrict__ codes;
+    const half* __restrict__ scales;
+    const half* __restrict__ biases;
+    float* __restrict__ out;
+    int n, k, groups, row_bytes, pairs;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<256>};
+    }
+
+    static constexpr int kGPI = (kQ4Bk / GS) > 0 ? (kQ4Bk / GS) : 1;
+    static constexpr int kCPG = GS / kQ4Chunk;
+
+    inline void scale_pair(const half* sp, const half* bp, int gi, h2_v& s2, h2_v& c2) const {
+        const float s = static_cast<float>(sp[gi]);
+        const float b = Affine ? static_cast<float>(bp[gi]) : -8.0f * s;
+        const _Float16 sv = static_cast<_Float16>(16.0f * s);
+        const _Float16 cv = static_cast<_Float16>(b - 16.0f * s);
+        s2 = h2_v{sv, sv};
+        c2 = h2_v{cv, cv};
+    }
+
+    template <int MT>
+    inline void run(int expert, int first_row, int rows, int lane, int n0) const {
+        constexpr int AH = MT / 4;
+        const int mtiles = (rows + 7) >> 3;
+        const int gn = n0 + lane;
+        const size_t wrow = static_cast<size_t>(expert) * static_cast<size_t>(n) + static_cast<size_t>(gn < n ? gn : 0);
+        const uint8_t* wp = codes + wrow * static_cast<size_t>(row_bytes);
+        const half* sp = scales + wrow * static_cast<size_t>(groups);
+        const half* bp = Affine ? (biases + wrow * static_cast<size_t>(groups)) : scales;
+
+        float8_v acc[MT];
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) acc[mt] = float8_v{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        auto load_w = [&](int k0, Q4WBlk<kGPI>& w) {
+#pragma unroll
+            for (int c = 0; c < kQ4NChunks; ++c) {
+                w.cv[c] = *reinterpret_cast<const uint4_v*>(wp + ((k0 + c * kQ4Chunk) >> 1));
+            }
+#pragma unroll
+            for (int g = 0; g < kGPI; ++g) scale_pair(sp, bp, k0 / GS + g, w.s2[g], w.c2[g]);
+        };
+
+        const int kfull = k & ~(kQ4Bk - 1);
+        const int kmaxa = k - 16;
+
+        Q4WBlk<kGPI> cur, nxt;
+        if (kfull > 0) {
+            load_w(0, cur);
+            load_w(sycl::min(kQ4Bk, kfull - kQ4Bk), nxt);
+        }
+
+        ushort32_v a_cur[AH];
+        if (kfull > 0) {
+#pragma unroll
+            for (int h = 0; h < AH; ++h) a_cur[h] = q4_load_a32(xh, k, pairs, 0, first_row + h * 32);
+        }
+
+        for (int k0 = 0; k0 < kfull; k0 += kQ4Bk) {
+            Q4WBlk<kGPI> nn;
+            load_w(sycl::min(k0 + 2 * kQ4Bk, kfull - kQ4Bk), nn);
+
+#pragma unroll
+            for (int s = 0; s < 2 * kQ4NChunks; ++s) {
+                const int c = s >> 1;
+                const int wi = (s & 1) * 2;
+                const int g = c / kCPG;
+                const int kx = sycl::min(k0 + (s + 1) * 16, kmaxa);
+                ushort32_v a_nxt[AH];
+#pragma unroll
+                for (int h = 0; h < AH; ++h) a_nxt[h] = q4_load_a32(xh, k, pairs, kx, first_row + h * 32);
+
+                const int8_v b = q4_make_b(cur.cv[c][wi], cur.cv[c][wi + 1], cur.s2[g], cur.c2[g]);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt < mtiles) {
+                        acc[mt] = q4_dpas_8x16x16(acc[mt], q4_slice8(a_cur[mt >> 2], mt & 3), b);
+                    }
+                }
+#pragma unroll
+                for (int h = 0; h < AH; ++h) a_cur[h] = a_nxt[h];
+            }
+            cur = nxt;
+            nxt = nn;
+        }
+
+        for (int kc = kfull; kc < k; kc += kQ4Chunk) {
+            const uint4_v w = *reinterpret_cast<const uint4_v*>(wp + (kc >> 1));
+            h2_v ts2, tc2;
+            scale_pair(sp, bp, kc / GS, ts2, tc2);
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                ushort32_v av[AH];
+#pragma unroll
+                for (int h = 0; h < AH; ++h) av[h] = q4_load_a32(xh, k, pairs, kc + hh * 16, first_row + h * 32);
+                const int8_v b = q4_make_b(w[hh * 2], w[hh * 2 + 1], ts2, tc2);
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt < mtiles) {
+                        acc[mt] = q4_dpas_8x16x16(acc[mt], q4_slice8(av[mt >> 2], mt & 3), b);
+                    }
+                }
+            }
+        }
+
+        const bool col_ok = gn < n;
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            if (mt < mtiles) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = mt * 8 + i;
+                    if (r < rows) {
+                        const size_t orig = static_cast<size_t>(order[first_row + r]);
+                        if (col_ok) out[orig * static_cast<size_t>(n) + static_cast<size_t>(gn)] = acc[mt][i];
+                    }
+                }
+            }
+        }
+    }
+
+    void operator()(sycl::nd_item<2> it) const {
+        const int pass_id = static_cast<int>(it.get_group(1));
+        if (pass_id >= passes[0]) return;
+
+        const int32_t* pinfo = passes + 1 + pass_id * kPassFields;
+        const int expert = pinfo[0];
+        const int first_row = pinfo[1];
+        const int rows = pinfo[2];
+
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sg_id = static_cast<int>(it.get_local_id(1)) / kSg;
+        const int n0 = (static_cast<int>(it.get_group(0)) * kQ4SgPerWg + sg_id) * kSg;
+        if (n0 >= n) return;
+
+        if (rows > 32) {
+            run<8>(expert, first_row, rows, lane, n0);
+        } else {
+            run<4>(expert, first_row, rows, lane, n0);
+        }
+    }
+};
+
+template <bool Affine, int GS>
+void launch_expert_gemm_q4_fast(sycl::queue& q, const half* xh, const int32_t* order, const int32_t* passes,
+                                const QuantWeight& w, float* out, int64_t pairs, int64_t experts, int64_t n,
+                                int64_t k) {
+    const int groups = static_cast<int>(k / GS);
+    const int row_bytes = static_cast<int>(k / 2);
+    const size_t n_blocks = static_cast<size_t>(ceil_div(n, kQ4WgN));
+    const size_t mp = static_cast<size_t>(max_passes(pairs, experts, kQ4PassRows));
+    using KType = ExpertGemmQ4Fast<Affine, GS>;
+    syclex::nd_launch(
+        q, sycl::nd_range<2>(sycl::range<2>(n_blocks, mp * (kQ4SgPerWg * kSg)), sycl::range<2>(1, kQ4SgPerWg * kSg)),
+        KType{xh, order, passes, w.codes, w.scales, w.biases, out, static_cast<int>(n), static_cast<int>(k), groups,
+              row_bytes, static_cast<int>(pairs)});
+}
+
 }  // namespace
 
 bool expert_gemm_quant_fits(const QuantWeight& w, int64_t pairs, int64_t experts, int64_t n, int64_t k) {
@@ -1344,11 +1690,32 @@ void expert_gemm_quant(sycl::queue& q, const float* x, bool per_slot, const Quan
              w.group, " at ", pairs, " pairs");
     const Scratch at(pairs, experts, k, w.group);
     char* base = static_cast<char*>(scratch);
-    auto* counts = reinterpret_cast<int32_t*>(base);
-    auto* offsets = reinterpret_cast<int32_t*>(base + at.offsets);
     auto* order = reinterpret_cast<int32_t*>(base + at.order);
     auto* passes = reinterpret_cast<int32_t*>(base + at.passes);
     auto* xh = reinterpret_cast<half*>(base + at.x);
+    if (w.q4 && experts <= kQ4MaxSlmExperts && n <= INT32_MAX && k <= INT32_MAX) {
+        group_pairs_q4(q, idx, static_cast<int>(pairs), static_cast<int>(experts), order, passes);
+        gather_x_q4(q, x, w.input_scales, per_slot, static_cast<int>(slots), order, xh, static_cast<int>(pairs),
+                    static_cast<int>(k));
+        const auto dispatch_gs = [&](auto affine_tag) {
+            constexpr bool kAffine = decltype(affine_tag)::value;
+            if (w.group == 32) {
+                launch_expert_gemm_q4_fast<kAffine, 32>(q, xh, order, passes, w, out, pairs, experts, n, k);
+            } else if (w.group == 64) {
+                launch_expert_gemm_q4_fast<kAffine, 64>(q, xh, order, passes, w, out, pairs, experts, n, k);
+            } else {
+                launch_expert_gemm_q4_fast<kAffine, 128>(q, xh, order, passes, w, out, pairs, experts, n, k);
+            }
+        };
+        if (w.biases != nullptr) {
+            dispatch_gs(std::true_type{});
+        } else {
+            dispatch_gs(std::false_type{});
+        }
+        return;
+    }
+    auto* counts = reinterpret_cast<int32_t*>(base);
+    auto* offsets = reinterpret_cast<int32_t*>(base + at.offsets);
     auto* sums = reinterpret_cast<half*>(base + at.sums);
     count_experts(q, idx, pairs, experts, counts);
     scan_experts(q, counts, experts, offsets, passes);
