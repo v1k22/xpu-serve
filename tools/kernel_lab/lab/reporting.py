@@ -10,6 +10,7 @@ from .config import (
     KERNELS_DIR,
     RESULTS_DIR,
     RUNS_DIR,
+    TRACK_B_SUMMARY_FILE,
     discover_kernels,
     load_device_profile,
 )
@@ -398,6 +399,44 @@ def build_leaderboard(device: str = DEFAULT_DEVICE, write_scorecards: bool = Fal
                 )
             md_lines.append("")
         md_lines += ["</details>", ""]
+
+    if TRACK_B_SUMMARY_FILE.exists():
+        try:
+            tb_campaigns = json.loads(TRACK_B_SUMMARY_FILE.read_text())
+        except Exception:
+            tb_campaigns = []
+        if tb_campaigns:
+            md_lines += [
+                "## Track B (`kernel-lab`) Optimization Campaigns (Round 1–N)",
+                "",
+                "| Kernel | Slot | Model | Seed | Rounds | Round 1–N Progression | Best (us) | Throughput | Port? |",
+                "|---|:---:|---|:---:|:---:|---|---:|---:|:---:|",
+            ]
+            for c in tb_campaigns:
+                kid_c = c.get("kernel", "")
+                u_c = specs_by_id.get(kid_c, {}).get("metric_unit", "")
+                traj = c.get("round_trajectory") or []
+                if traj:
+                    parts = []
+                    for r in traj:
+                        if r.get("all_correct"):
+                            parts.append(f"R{r['round']}:{r['gmean_us']:.1f}us")
+                        else:
+                            parts.append(f"R{r['round']}:FAIL")
+                    prog = " → ".join(parts)
+                else:
+                    prog = f"best@R{c.get('best_round', '—')}"
+                b_us = float(c.get("best_gmean_us", 0.0) or 0.0)
+                b_tp = float(c.get("best_throughput", 0.0) or 0.0)
+                us_s = f"**{b_us:.2f}**" if b_us > 0 else "FAIL"
+                tp_s = f"{b_tp:.1f} {u_c}".strip() if b_us > 0 else "—"
+                port_s = "**YES!**" if c.get("is_port_candidate") else "no"
+                slot_s = c.get("slot") or "—"
+                md_lines.append(
+                    f"| `{kid_c}` | {slot_s} | `{c.get('model', '')}` | `{c.get('seed_from', '')}` | "
+                    f"{c.get('rounds', '')} | {prog} | {us_s} | {tp_s} | {port_s} |"
+                )
+            md_lines.append("")
 
     md_text = "\n".join(md_lines) + "\n"
     (RESULTS_DIR / "leaderboard.md").write_text(md_text)

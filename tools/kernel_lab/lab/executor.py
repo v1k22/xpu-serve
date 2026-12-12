@@ -79,6 +79,8 @@ def _harness_obj_path(kid: str) -> Path:
 
 def build_harness(selector: str, kdir: Path, spec: dict) -> str:
     """Compile and cache harness.o for a kernel locally."""
+    if os.environ.get("KERNEL_LAB_EVAL_CMD"):
+        return "HARNESS_EXTERNAL"
     kid = kdir.name
     common_h = COMMON_DIR / "bench_common.hpp"
     api_h = kdir / "kernel_api.hpp"
@@ -150,6 +152,41 @@ def eval_cpp_local(
             "compile_ok": False,
             "all_correct": False,
             "error": err_static,
+        }
+
+    eval_hook = os.environ.get("KERNEL_LAB_EVAL_CMD")
+    if eval_hook:
+        hook_cmd = [
+            *shlex.split(eval_hook),
+            kid,
+            str(cpp_path),
+            selector,
+            "1" if allow_xmx_header else "0",
+        ]
+        try:
+            proc = subprocess.run(hook_cmd, capture_output=True, text=True, timeout=300)
+        except subprocess.TimeoutExpired:
+            return {
+                "stage": "runtime",
+                "compile_ok": False,
+                "all_correct": False,
+                "error": "External evaluator timed out after 300s.",
+            }
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m_eval = re.search(r"KERNEL_LAB_EVAL_JSON:(\{.*\})", out)
+        if m_eval:
+            return json.loads(m_eval.group(1))
+        m_bench = re.search(r"SYCL_BENCH_JSON:(\{.*\})", out)
+        if m_bench:
+            payload = json.loads(m_bench.group(1))
+            payload["stage"] = "done"
+            payload["compile_ok"] = True
+            return payload
+        return {
+            "stage": "runtime",
+            "compile_ok": False,
+            "all_correct": False,
+            "error": f"External evaluator produced no JSON (exit={proc.returncode}):\n{out[-3000:]}",
         }
 
     harness_o = _harness_obj_path(kid)

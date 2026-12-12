@@ -158,5 +158,225 @@
     "is_port_candidate": true,
     "promoted_champion": true,
     "cost": 2.3187
+  },
+  {
+    "run_id": "tb_k15_mqa_attention_d256_m1_anthropic-claude-sonnet-5-5-low_20261212-084509",
+    "slot": "m1",
+    "timestamp": "2026-12-12T08:48:24",
+    "kernel": "k15_mqa_attention_d256",
+    "model": "anthropic/claude-sonnet-5-5:low",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 2,
+    "best_gmean_us": 433.46,
+    "best_throughput": 3.16,
+    "ratio_vs_ref": 1.625,
+    "ratio_vs_xpu_serve": 0.207,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 0.2307,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 891.551,
+        "throughput": 1.54,
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 433.46,
+        "throughput": 3.16,
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 688.566,
+        "throughput": 1.99,
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k15_mqa_attention_d256_m2_anthropic-claude-sonnet-5-5-high_20261212-084854",
+    "slot": "m2",
+    "timestamp": "2026-12-12T08:55:30",
+    "kernel": "k15_mqa_attention_d256",
+    "model": "anthropic/claude-sonnet-5-5:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 1,
+    "best_gmean_us": 90.128,
+    "best_throughput": 15.22,
+    "ratio_vs_ref": 7.817,
+    "ratio_vs_xpu_serve": 0.996,
+    "is_port_candidate": false,
+    "promoted_champion": true,
+    "cost": 0.5648,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 90.128,
+        "throughput": 15.22,
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 140.931,
+        "throughput": 9.73,
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 91.845,
+        "throughput": 14.93,
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k15_mqa_attention_d256_m3_github-copilot-gpt-6.2-astra-high_20261212-085600",
+    "slot": "m3",
+    "timestamp": "2026-12-12T09:04:27",
+    "kernel": "k15_mqa_attention_d256",
+    "model": "github-copilot/gpt-6.2-astra:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 2,
+    "best_gmean_us": 92.972,
+    "best_throughput": 14.75,
+    "ratio_vs_ref": 7.578,
+    "ratio_vs_xpu_serve": 0.966,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 1.0994,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 307.818,
+        "throughput": 4.46,
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 92.972,
+        "throughput": 14.75,
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 94.934,
+        "throughput": 14.45,
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k15_mqa_attention_d256_m4_github-copilot-gemini-4-neon-high_20261212-090457",
+    "slot": "m4",
+    "timestamp": "2026-12-12T09:30:11",
+    "kernel": "k15_mqa_attention_d256",
+    "model": "github-copilot/gemini-4-neon:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 2,
+    "best_gmean_us": 71.855,
+    "best_throughput": 19.09,
+    "ratio_vs_ref": 9.805,
+    "ratio_vs_xpu_serve": 1.249,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 2.815,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 349.193,
+        "throughput": 3.93,
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 71.855,
+        "throughput": 19.09,
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 231.776,
+        "throughput": 5.92,
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k15_mqa_attention_d256_m5_github-copilot-gemini-4-neon-high_20261212-093041",
+    "slot": "m5",
+    "timestamp": "2026-12-12T09:55:15",
+    "kernel": "k15_mqa_attention_d256",
+    "model": "github-copilot/gemini-4-neon:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 1,
+    "best_gmean_us": 112.515,
+    "best_throughput": 12.19,
+    "ratio_vs_ref": 6.262,
+    "ratio_vs_xpu_serve": 0.798,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 2.6849,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 112.515,
+        "throughput": 12.19,
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 141.547,
+        "throughput": 9.69,
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "error_short": "No <code>...</code> block found in model response."
+      }
+    ]
   }
 ]

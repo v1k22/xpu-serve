@@ -417,7 +417,7 @@ def _load_seed_code(kid: str, seed_from: str, spec: dict) -> tuple[str, str]:
         if ref_str:
             p = REPO_ROOT / ref_str
             if p.exists():
-                return p.read_text()[:18000], ref_str
+                return p.read_text()[:32000], ref_str
         p = kdir / "ref_tuned.cpp"
         return (p.read_text(), "ref_tuned.cpp (fallback)") if p.exists() else ("", "")
     return "", ""
@@ -453,6 +453,8 @@ def run_track_b_optimize(
     device: str,
     label: str | None = None,
     gpu_id: int | None = None,
+    cooldown: int = 30,
+    slot_label: str | None = None,
 ) -> dict:
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
@@ -469,11 +471,13 @@ def run_track_b_optimize(
 
     ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     model_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", model).strip("-")
-    run_id = label or f"tb_{kid}_{model_slug}_{ts}"
+    slot_part = f"{slot_label}_" if slot_label else ""
+    run_id = label or f"tb_{kid}_{slot_part}{model_slug}_{ts}"
     rdir = TRACK_B_DIR / run_id
     rdir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[Track B | {kid}] Preparing harness ({device}, {selector})...")
+    slot_tag = f" | {slot_label}" if slot_label else ""
+    print(f"[Track B | {kid}{slot_tag}] Preparing harness ({device}, {selector})...", flush=True)
     build_harness(selector, kdir, spec)
 
     sys_prompt = (
@@ -589,6 +593,9 @@ def run_track_b_optimize(
         })
 
         if rnd < rounds:
+            if cooldown > 0:
+                print(f"  [Cooldown] Waiting {cooldown}s before Round {rnd + 1}/{rounds}...", flush=True)
+                time.sleep(cooldown)
             # Build trajectory summary + profiling feedback for next round
             traj_lines = ["| Round | Status | gmean (us) | Throughput | % of Ref | Note |", "|---:|:---:|---:|---:|---:|---|"]
             for rl in rounds_log:
@@ -680,15 +687,27 @@ def run_track_b_optimize(
     (rdir / "campaign.json").write_text(json.dumps(campaign, indent=2) + "\n")
     (rdir / "report.md").write_text(report_md)
 
-    # Append compact summary to committed track_b_summary.json
+    # Append compact summary (including per-round trajectory) to committed track_b_summary.json
     tb_list = []
     if TRACK_B_SUMMARY_FILE.exists():
         try:
             tb_list = json.loads(TRACK_B_SUMMARY_FILE.read_text())
         except Exception:
             tb_list = []
+    round_trajectory = [
+        {
+            "round": r["round"],
+            "compile_ok": bool(r["compile_ok"]),
+            "all_correct": bool(r["all_correct"]),
+            "gmean_us": round(float((r.get("scoring") or {}).get("gmean_us", 0.0)), 3) if r["all_correct"] else 0.0,
+            "throughput": round(float((r.get("scoring") or {}).get("gmean_throughput", 0.0)), 2) if r["all_correct"] else 0.0,
+            "error_short": r.get("error_short", ""),
+        }
+        for r in rounds_log
+    ]
     tb_list.append({
         "run_id": run_id,
+        "slot": slot_label or "",
         "timestamp": now_iso,
         "kernel": kid,
         "model": model,
@@ -699,11 +718,14 @@ def run_track_b_optimize(
         "best_gmean_us": best_round["gmean_us"] if best_round else 0.0,
         "best_throughput": best_round["scoring"]["gmean_throughput"] if best_round else 0.0,
         "ratio_vs_ref": best_round["scoring"]["ratio_vs_ref"] if best_round else 0.0,
+        "ratio_vs_xpu_serve": best_round["scoring"]["ratio_vs_xpu_serve"] if best_round else 0.0,
         "is_port_candidate": is_port,
         "promoted_champion": promoted,
         "cost": round(total_usage["cost"], 4),
+        "round_trajectory": round_trajectory,
     })
     TRACK_B_SUMMARY_FILE.write_text(json.dumps(tb_list, indent=2) + "\n")
+    build_leaderboard(device=device, write_scorecards=False)
 
     print("\n" + report_md)
     if promoted:
@@ -712,3 +734,66 @@ def run_track_b_optimize(
         print(f"[PORT CANDIDATE FOR xpu-serve] Target: {spec.get('xpu_serve_ref', 'n/a')}")
     print(f"Saved Track B campaign (gitignored) to {rdir}")
     return campaign
+
+
+def run_track_b_multi(
+    models: list[str],
+    kid: str,
+    rounds: int,
+    seed_from: str,
+    xmx_header: bool,
+    promote: bool,
+    timeout: int,
+    device: str,
+    label: str | None = None,
+    gpu_id: int | None = None,
+    cooldown: int = 30,
+) -> list[dict]:
+    """Run Track B sequentially across M models (duplicates allowed), with a cooldown between each model."""
+    campaigns: list[dict] = []
+    total = len(models)
+    for idx, model in enumerate(models, 1):
+        slot = f"m{idx}"
+        run_label = f"{label}_{slot}" if label else None
+        print(f"\n{'=' * 78}", flush=True)
+        print(f"[Track B Multi | {slot}/{total}] Kernel={kid} | Model={model} | Rounds={rounds} | Seed={seed_from}", flush=True)
+        print(f"{'=' * 78}", flush=True)
+        camp = run_track_b_optimize(
+            model=model,
+            kid=kid,
+            rounds=rounds,
+            seed_from=seed_from,
+            xmx_header=xmx_header,
+            promote=promote,
+            timeout=timeout,
+            device=device,
+            label=run_label,
+            gpu_id=gpu_id,
+            cooldown=cooldown,
+            slot_label=slot,
+        )
+        campaigns.append(camp)
+        if idx < total and cooldown > 0:
+            print(f"\n[Cooldown] Waiting {cooldown}s before next model (m{idx + 1}/{total}: {models[idx]})...", flush=True)
+            time.sleep(cooldown)
+
+    print(f"\n{'=' * 78}")
+    print(f"TRACK B MULTI-MODEL SUMMARY — Kernel: {kid} ({total} runs, {rounds} rounds each)")
+    print(f"{'=' * 78}")
+    print(f"{'Slot':4s} {'Model':38s} {'Best us':>9s} {'Best Rnd':>8s} {'Port?':>6s} {'Cost':>8s}  Round Trajectory")
+    print("-" * 110)
+    for idx, camp in enumerate(campaigns, 1):
+        best = camp.get("best") or {}
+        b_us = f"{best['gmean_us']:.2f}" if best else "FAIL"
+        b_rnd = str(best.get("round", "—")) if best else "—"
+        port = "YES!" if camp.get("is_port_candidate") else "no"
+        cost = f"${camp.get('total_usage', {}).get('cost', 0.0):.3f}"
+        r_parts = []
+        for r in camp.get("rounds", []):
+            if r["all_correct"]:
+                r_parts.append(f"R{r['round']}:{r['scoring']['gmean_us']:.1f}us")
+            else:
+                r_parts.append(f"R{r['round']}:FAIL({r['stage']})")
+        print(f"m{idx:<3d} {camp['model']:38s} {b_us:>9s} {b_rnd:>8s} {port:>6s} {cost:>8s}  {' -> '.join(r_parts)}")
+    print(f"{'=' * 78}")
+    return campaigns

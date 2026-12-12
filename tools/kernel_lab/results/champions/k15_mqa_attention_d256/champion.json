@@ -1,10 +1,10 @@
 {
   "kernel": "k15_mqa_attention_d256",
   "track": "B",
-  "run_id": "tb_k15_mqa_attention_d256_anthropic-claude-sonnet-5-5-high_20261212-062158",
-  "model": "anthropic/claude-sonnet-5-5:high",
-  "timestamp": "2026-12-12T06:32:20",
-  "gmean_us": 178.643,
+  "run_id": "tb_k15_mqa_attention_d256_m4_github-copilot-gemini-4-neon-high_20261212-090457",
+  "model": "github-copilot/gemini-4-neon:high",
+  "timestamp": "2026-12-12T09:30:11",
+  "gmean_us": 71.855,
   "eval": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "stage": "done",
@@ -30,7 +30,7 @@
         "timed": false,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 0.5582,
+        "max_rel": 0.3811,
         "bad_count": 0,
         "fail_msg": "",
         "us": 0.0,
@@ -56,12 +56,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 0.8087,
+        "max_rel": 1.0433,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 64.7536,
-        "jitter_pct": 6.8634,
-        "throughput": 6.1864
+        "us": 31.6675,
+        "jitter_pct": 5.2412,
+        "throughput": 12.6498
       },
       {
         "tag": "pi05_expert_2cam",
@@ -72,9 +72,9 @@
         "max_rel": 6.129,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 58.4809,
-        "jitter_pct": 1.1582,
-        "throughput": 5.0569
+        "us": 29.3433,
+        "jitter_pct": 5.343,
+        "throughput": 10.0783
       },
       {
         "tag": "pi05_expert_4cam",
@@ -82,12 +82,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 2.4745,
+        "max_rel": 4.0523,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 88.9362,
-        "jitter_pct": 5.6773,
-        "throughput": 5.6832
+        "us": 32.4127,
+        "jitter_pct": 6.887,
+        "throughput": 15.5941
       },
       {
         "tag": "pi05_vlm_prefix_3cam",
@@ -98,9 +98,9 @@
         "max_rel": 3.9156,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 596.6907,
-        "jitter_pct": 0.4659,
-        "throughput": 11.8232
+        "us": 196.0026,
+        "jitter_pct": 0.7971,
+        "throughput": 35.9935
       },
       {
         "tag": "pi05_vlm_prefix_4cam",
@@ -111,9 +111,9 @@
         "max_rel": 1.431,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 905.3562,
-        "jitter_pct": 2.2631,
-        "throughput": 12.6845
+        "us": 324.4817,
+        "jitter_pct": 1.7071,
+        "throughput": 35.3918
       }
     ]
   }

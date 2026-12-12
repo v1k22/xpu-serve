@@ -30,9 +30,12 @@ python3 tools/kernel_lab/kernel_lab.py eval-file k10 path/to/candidate.cpp --gpu
 python3 tools/kernel_lab/kernel_lab.py bench --model anthropic/claude-sonnet-5-5:high --kernel k10 --gpu 0
 python3 tools/kernel_lab/kernel_lab.py run-suite --model anthropic/claude-sonnet-5-5:high --level 2 --gpu 0
 
-# Track B (kernel-lab): multi-round agentic optimization seeded from champion/ref/xpu-serve
+# Track B (kernel-lab): multi-round agentic optimization (single or sequential multi-model with cooldown)
 python3 tools/kernel_lab/kernel_lab.py optimize --model anthropic/claude-opus-5-5:medium \
   --kernel k12 --rounds 5 --seed-from champion --xmx-header --gpu 0
+python3 tools/kernel_lab/kernel_lab.py optimize --kernel k15 --rounds 3 --cooldown 30 \
+  --seed-from xpu-serve --xmx-header --gpu 0 \
+  --models "anthropic/claude-sonnet-5-5:low,anthropic/claude-sonnet-5-5:high,github-copilot/gpt-6.2-astra:high,github-copilot/gemini-4-neon:high,github-copilot/gemini-4-neon:high"
 
 # Deterministically regenerate Track A leaderboard from results/runs_summary.json
 python3 tools/kernel_lab/kernel_lab.py leaderboard

@@ -25,7 +25,28 @@ from lab.executor import build_harness, eval_cpp_local
 from lab.reporting import build_leaderboard, print_champions_table
 from lab.scaffold import scaffold_kernel
 from lab.scoring import compute_score, load_champion, scan_sota_ceilings
-from lab.tracks import calibrate_one, run_track_a_kernel, run_track_a_suite, run_track_b_optimize
+from lab.tracks import (
+    calibrate_one,
+    run_track_a_kernel,
+    run_track_a_suite,
+    run_track_b_multi,
+    run_track_b_optimize,
+)
+
+
+def _parse_models(model_arg: str | None, models_arg: str | None) -> list[str]:
+    """Parse --model / --models (comma-separated, preserving order and duplicates)."""
+    raw_items: list[str] = []
+    for src in (model_arg, models_arg):
+        if not src:
+            continue
+        for part in src.split(","):
+            s = part.strip()
+            if s:
+                raw_items.append(s)
+    if not raw_items:
+        sys.exit("Specify --model <m> or --models m1,m2,...")
+    return raw_items
 
 
 def cmd_list(args):
@@ -103,28 +124,34 @@ def main():
 
     for alias in ("run", "bench"):
         pr = sub.add_parser(alias, help="Track A (sycl-bench): closed-book 1-shot LLM evaluation on one kernel")
-        pr.add_argument("--model", required=True)
+        pr.add_argument("--model", default=None, help="Single model (or comma-separated list)")
+        pr.add_argument("--models", default=None, help="Comma-separated list of models to run sequentially (duplicates allowed)")
         pr.add_argument("--kernel", required=True)
         pr.add_argument("--retries", type=int, default=1)
+        pr.add_argument("--cooldown", type=int, default=0, help="Cooldown seconds between consecutive models")
         pr.add_argument("--timeout", type=int, default=900)
         pr.add_argument("--label", default=None)
         pr.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         pr.add_argument("--gpu", type=int, default=0)
 
     ps = sub.add_parser("run-suite", help="Track A (sycl-bench): evaluate across multiple kernels with fast_p summary")
-    ps.add_argument("--model", required=True)
+    ps.add_argument("--model", default=None, help="Single model (or comma-separated list)")
+    ps.add_argument("--models", default=None, help="Comma-separated list of models to run sequentially")
     ps.add_argument("--level", default="all")
     ps.add_argument("--kernels", default=None, help="Comma-separated kernel IDs (e.g. k01,k02,k10)")
     ps.add_argument("--retries", type=int, default=1)
+    ps.add_argument("--cooldown", type=int, default=0, help="Cooldown seconds between consecutive models")
     ps.add_argument("--timeout", type=int, default=900)
     ps.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
     ps.add_argument("--gpu", type=int, default=0)
 
     for alias in ("optimize", "lab"):
         po = sub.add_parser(alias, help="Track B (kernel-lab): iterative profiling-guided kernel optimizer")
-        po.add_argument("--model", required=True)
+        po.add_argument("--model", default=None, help="Single model (or comma-separated list)")
+        po.add_argument("--models", default=None, help="Comma-separated list of models to run sequentially (duplicates allowed)")
         po.add_argument("--kernel", required=True)
-        po.add_argument("--rounds", type=int, default=4, help="Number of profiling-guided optimization rounds")
+        po.add_argument("--rounds", type=int, default=4, help="Number of profiling-guided optimization rounds per model")
+        po.add_argument("--cooldown", type=int, default=30, help="Cooldown seconds between rounds and between models (default: 30)")
         po.add_argument("--seed-from", choices=["scratch", "ref", "champion", "xpu-serve"], default="champion",
                         help="Starting code seed for Round 1 (default: champion)")
         po.add_argument("--xmx-header", action="store_true",
@@ -162,18 +189,38 @@ def main():
     elif args.cmd == "eval-file":
         cmd_eval_file(args)
     elif args.cmd in ("run", "bench"):
-        run_track_a_kernel(
-            model=args.model, kid=args.kernel, retries=args.retries, timeout=args.timeout,
-            device=args.device, label=args.label, gpu_id=args.gpu,
-        )
+        models = _parse_models(args.model, args.models)
+        for idx, m in enumerate(models, 1):
+            lbl = f"{args.label}_m{idx}" if (args.label and len(models) > 1) else args.label
+            run_track_a_kernel(
+                model=m, kid=args.kernel, retries=args.retries, timeout=args.timeout,
+                device=args.device, label=lbl, gpu_id=args.gpu,
+            )
+            if idx < len(models) and args.cooldown > 0:
+                print(f"[Cooldown] Waiting {args.cooldown}s before next model (m{idx + 1}/{len(models)})...", flush=True)
+                time.sleep(args.cooldown)
     elif args.cmd == "run-suite":
-        run_track_a_suite(args)
+        models = _parse_models(args.model, args.models)
+        for idx, m in enumerate(models, 1):
+            args.model = m
+            run_track_a_suite(args)
+            if idx < len(models) and args.cooldown > 0:
+                print(f"[Cooldown] Waiting {args.cooldown}s before next model (m{idx + 1}/{len(models)})...", flush=True)
+                time.sleep(args.cooldown)
     elif args.cmd in ("optimize", "lab"):
-        run_track_b_optimize(
-            model=args.model, kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
-            xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
-            device=args.device, label=args.label, gpu_id=args.gpu,
-        )
+        models = _parse_models(args.model, args.models)
+        if len(models) == 1:
+            run_track_b_optimize(
+                model=models[0], kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
+                xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
+                device=args.device, label=args.label, gpu_id=args.gpu, cooldown=args.cooldown,
+            )
+        else:
+            run_track_b_multi(
+                models=models, kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
+                xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
+                device=args.device, label=args.label, gpu_id=args.gpu, cooldown=args.cooldown,
+            )
     elif args.cmd in ("leaderboard", "rescore"):
         build_leaderboard(device=args.device, write_scorecards=args.write_scorecards)
     elif args.cmd == "champions":
