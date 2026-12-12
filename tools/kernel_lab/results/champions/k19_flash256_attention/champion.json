@@ -1,0 +1,120 @@
+{
+  "kernel": "k19_flash256_attention",
+  "track": "B",
+  "run_id": "tb_k19_flash256_attention_openai-gpt-6.3-astra-high_20261212-104700",
+  "model": "openai/gpt-6.3-astra:high",
+  "timestamp": "2026-12-12T11:07:32",
+  "gmean_us": 904.844,
+  "eval": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "stage": "done",
+    "compile_ok": true,
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_odd_fp16_g4",
+        "desc": "T=19,N=37,Hq=8,Hkv=2,D=256,FP16",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 2.3909,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_odd_i8_g6",
+        "desc": "T=23,N=53,Hq=12,Hkv=2,D=256,I8",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 10.7122,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_tiny_fp16_g8",
+        "desc": "T=7,N=31,Hq=16,Hkv=2,D=256,FP16",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 2.4741,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "qwen35_4b_t512_fp16",
+        "desc": "T=512,N=512,Hq=16,Hkv=4,D=256,FP16",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 1.9084,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 75.5168,
+        "jitter_pct": 16.2706,
+        "throughput": 28.4927
+      },
+      {
+        "tag": "qwen35_4b_t2048_fp16",
+        "desc": "T=2048,N=2048,Hq=16,Hkv=4,D=256,FP16",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 1.4009,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 818.0058,
+        "jitter_pct": 1.627,
+        "throughput": 42.0248
+      },
+      {
+        "tag": "qwen4_35b_t2048_fp16",
+        "desc": "T=2048,N=2048,Hq=16,Hkv=2,D=256,FP16",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 1.4626,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 887.8149,
+        "jitter_pct": 6.4215,
+        "throughput": 38.7204
+      },
+      {
+        "tag": "qwen4_35b_chunk_n8k_i8",
+        "desc": "T=2048,N=8192,Hq=16,Hkv=2,D=256,I8",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 2.6516,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 5736.5224,
+        "jitter_pct": 24.6501,
+        "throughput": 41.9304
+      },
+      {
+        "tag": "qwen38_27b_chunk_n4k",
+        "desc": "T=1024,N=4096,Hq=24,Hkv=4,D=256,FP16",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 1.9706,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 1927.9623,
+        "jitter_pct": 68.4923,
+        "throughput": 46.7887
+      }
+    ]
+  }
+}

@@ -438,5 +438,533 @@
         "error_short": ""
       }
     ]
+  },
+  {
+    "run_id": "tb_k19_flash256_attention_openai-gpt-6.3-astra-high_20261212-104700",
+    "slot": "",
+    "timestamp": "2026-12-12T11:07:32",
+    "kernel": "k19_flash256_attention",
+    "model": "openai/gpt-6.3-astra:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 3,
+    "best_gmean_us": 904.844,
+    "best_throughput": 39.06,
+    "ratio_vs_ref": 23.913,
+    "ratio_vs_xpu_serve": 1.258,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 2.407,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10261,
+          "output": 17703,
+          "reasoning": 8317,
+          "cacheRead": 0,
+          "total": 27964,
+          "cost": 0.7902
+        },
+        "error_short": "/tmp/xpu_serve_kernel_lab/work/eval_k19_flash256_attention_1797072830_404711/candidate.cpp:494:41: error: no matching member function for call to 'select'"
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1014.728,
+        "throughput": 34.83,
+        "tokens": {
+          "input": 12166,
+          "output": 15694,
+          "reasoning": 5258,
+          "cacheRead": 0,
+          "total": 27860,
+          "cost": 0.7251
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 904.844,
+        "throughput": 39.06,
+        "tokens": {
+          "input": 13584,
+          "output": 19576,
+          "reasoning": 7459,
+          "cacheRead": 0,
+          "total": 33160,
+          "cost": 0.8917
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k19_flash256_attention_anthropic-claude-opus-5-5-low_20261212-110802",
+    "slot": "",
+    "timestamp": "2026-12-12T11:16:38",
+    "kernel": "k19_flash256_attention",
+    "model": "anthropic/claude-opus-5-5:low",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 3,
+    "best_gmean_us": 1069.681,
+    "best_throughput": 33.04,
+    "ratio_vs_ref": 20.228,
+    "ratio_vs_xpu_serve": 1.064,
+    "is_port_candidate": true,
+    "promoted_champion": false,
+    "cost": 1.3099,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1138.524,
+        "throughput": 31.05,
+        "tokens": {
+          "input": 4,
+          "output": 9302,
+          "reasoning": 610,
+          "cacheRead": 0,
+          "total": 24606,
+          "cost": 0.2626
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1104.082,
+        "throughput": 32.01,
+        "tokens": {
+          "input": 4,
+          "output": 9327,
+          "reasoning": 639,
+          "cacheRead": 0,
+          "total": 22415,
+          "cost": 0.252
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1069.681,
+        "throughput": 33.04,
+        "tokens": {
+          "input": 4,
+          "output": 9358,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 22589,
+          "cost": 0.2533
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1303.286,
+        "throughput": 27.12,
+        "tokens": {
+          "input": 4,
+          "output": 10177,
+          "reasoning": 737,
+          "cacheRead": 0,
+          "total": 23833,
+          "cost": 0.2718
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1384.992,
+        "throughput": 25.52,
+        "tokens": {
+          "input": 4,
+          "output": 10091,
+          "reasoning": 725,
+          "cacheRead": 0,
+          "total": 23783,
+          "cost": 0.2703
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k19_flash256_attention_deepseek-deepseek-flash-low_20261212-111708",
+    "slot": "",
+    "timestamp": "2026-12-12T11:53:40",
+    "kernel": "k19_flash256_attention",
+    "model": "deepseek/deepseek-flash:low",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 10,
+    "best_round": 4,
+    "best_gmean_us": 21293.772,
+    "best_throughput": 1.66,
+    "ratio_vs_ref": 1.016,
+    "ratio_vs_xpu_serve": 0.053,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 0.4058,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10877,
+          "output": 19854,
+          "reasoning": 11542,
+          "cacheRead": 0,
+          "total": 30731,
+          "cost": 0.0271
+        },
+        "error_short": "External evaluator produced no JSON (exit=4):"
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 79420.682,
+        "throughput": 0.45,
+        "tokens": {
+          "input": 11313,
+          "output": 40262,
+          "reasoning": 36195,
+          "cacheRead": 768,
+          "total": 52343,
+          "cost": 0.0517
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 6035,
+          "output": 15751,
+          "reasoning": 11345,
+          "cacheRead": 768,
+          "total": 22554,
+          "cost": 0.0207
+        },
+        "error_short": "5 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=0 (got=0.292969, ref=0.14824))"
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 21293.772,
+        "throughput": 1.66,
+        "tokens": {
+          "input": 5870,
+          "output": 22140,
+          "reasoning": 17579,
+          "cacheRead": 768,
+          "total": 28778,
+          "cost": 0.0283
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 6628,
+          "output": 35815,
+          "reasoning": 31289,
+          "cacheRead": 768,
+          "total": 43211,
+          "cost": 0.045
+        },
+        "error_short": "No <code>...</code> block found in model response."
+      },
+      {
+        "round": 6,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 6204,
+          "output": 58682,
+          "reasoning": 52637,
+          "cacheRead": 768,
+          "total": 65654,
+          "cost": 0.0723
+        },
+        "error_short": "6 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=8 (got=-0.151466, ref=-0.207374))"
+      },
+      {
+        "round": 7,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 42241.013,
+        "throughput": 0.84,
+        "tokens": {
+          "input": 6491,
+          "output": 10166,
+          "reasoning": 5437,
+          "cacheRead": 768,
+          "total": 17425,
+          "cost": 0.0142
+        },
+        "error_short": ""
+      },
+      {
+        "round": 8,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 105100.757,
+        "throughput": 0.34,
+        "tokens": {
+          "input": 6726,
+          "output": 36980,
+          "reasoning": 32269,
+          "cacheRead": 768,
+          "total": 44474,
+          "cost": 0.0464
+        },
+        "error_short": ""
+      },
+      {
+        "round": 9,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 68187.53,
+        "throughput": 0.52,
+        "tokens": {
+          "input": 6754,
+          "output": 24941,
+          "reasoning": 20511,
+          "cacheRead": 768,
+          "total": 32463,
+          "cost": 0.032
+        },
+        "error_short": ""
+      },
+      {
+        "round": 10,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 31989.845,
+        "throughput": 1.1,
+        "tokens": {
+          "input": 6782,
+          "output": 55098,
+          "reasoning": 50719,
+          "cacheRead": 768,
+          "total": 62648,
+          "cost": 0.0682
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k19_flash256_attention_anthropic-claude-sonnet-5-5-low_20261212-115410",
+    "slot": "",
+    "timestamp": "2026-12-12T12:10:22",
+    "kernel": "k19_flash256_attention",
+    "model": "anthropic/claude-sonnet-5-5:low",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 10,
+    "best_round": 7,
+    "best_gmean_us": 32642.624,
+    "best_throughput": 1.08,
+    "ratio_vs_ref": 0.663,
+    "ratio_vs_xpu_serve": 0.035,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 0.6399,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 41617.984,
+        "throughput": 0.85,
+        "tokens": {
+          "input": 4,
+          "output": 4932,
+          "reasoning": 2322,
+          "cacheRead": 0,
+          "total": 20240,
+          "cost": 0.0876
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 86330.575,
+        "throughput": 0.41,
+        "tokens": {
+          "input": 4,
+          "output": 5424,
+          "reasoning": 1943,
+          "cacheRead": 0,
+          "total": 12583,
+          "cost": 0.0721
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 34425.603,
+        "throughput": 1.03,
+        "tokens": {
+          "input": 4,
+          "output": 5291,
+          "reasoning": 1992,
+          "cacheRead": 0,
+          "total": 12487,
+          "cost": 0.0709
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 32645.092,
+        "throughput": 1.08,
+        "tokens": {
+          "input": 4,
+          "output": 3763,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 11624,
+          "cost": 0.0573
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 139270.975,
+        "throughput": 0.25,
+        "tokens": {
+          "input": 4,
+          "output": 3612,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 11508,
+          "cost": 0.0559
+        },
+        "error_short": ""
+      },
+      {
+        "round": 6,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 4,
+          "output": 4105,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 12035,
+          "cost": 0.0609
+        },
+        "error_short": "3 shape(s) failed: edge_odd_fp16_g4 (Mismatch in Out at idx=7 (got=-0.00531133, ref=-0.0415376))"
+      },
+      {
+        "round": 7,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 32642.624,
+        "throughput": 1.08,
+        "tokens": {
+          "input": 4,
+          "output": 3651,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 11277,
+          "cost": 0.0556
+        },
+        "error_short": ""
+      },
+      {
+        "round": 8,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 139587.793,
+        "throughput": 0.25,
+        "tokens": {
+          "input": 4,
+          "output": 3549,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 11579,
+          "cost": 0.0556
+        },
+        "error_short": ""
+      },
+      {
+        "round": 9,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 175054.271,
+        "throughput": 0.2,
+        "tokens": {
+          "input": 4,
+          "output": 3988,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 12052,
+          "cost": 0.06
+        },
+        "error_short": ""
+      },
+      {
+        "round": 10,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 244113.069,
+        "throughput": 0.14,
+        "tokens": {
+          "input": 4,
+          "output": 4388,
+          "reasoning": 773,
+          "cacheRead": 0,
+          "total": 12490,
+          "cost": 0.0641
+        },
+        "error_short": ""
+      }
+    ]
   }
 ]
