@@ -1,0 +1,120 @@
+{
+  "kernel": "k15_mqa_attention_d256",
+  "track": "B",
+  "run_id": "tb_k15_mqa_attention_d256_anthropic-claude-sonnet-5-5-high_20261212-062158",
+  "model": "anthropic/claude-sonnet-5-5:high",
+  "timestamp": "2026-12-12T06:32:20",
+  "gmean_us": 178.643,
+  "eval": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "stage": "done",
+    "compile_ok": true,
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_odd_single_part",
+        "desc": "T=7,Hq=8,N1=37,N2=0,D=256",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 1.4248,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_odd_split_bias",
+        "desc": "T=5,Hq=8,N1=61,N2=19,D=256,bias",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.5582,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_hq4_split_bias",
+        "desc": "T=13,Hq=4,N1=129,N2=31,D=256,bias",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 1.08,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "pi05_expert_3cam",
+        "desc": "T=50,Hq=8,N1=928,N2=50,D=256,bias",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.8087,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 64.7536,
+        "jitter_pct": 6.8634,
+        "throughput": 6.1864
+      },
+      {
+        "tag": "pi05_expert_2cam",
+        "desc": "T=50,Hq=8,N1=672,N2=50,D=256,bias",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 6.129,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 58.4809,
+        "jitter_pct": 1.1582,
+        "throughput": 5.0569
+      },
+      {
+        "tag": "pi05_expert_4cam",
+        "desc": "T=50,Hq=8,N1=1184,N2=50,D=256,bias",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 2.4745,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 88.9362,
+        "jitter_pct": 5.6773,
+        "throughput": 5.6832
+      },
+      {
+        "tag": "pi05_vlm_prefix_3cam",
+        "desc": "T=928,Hq=8,N1=928,N2=0,D=256,bias",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 3.9156,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 596.6907,
+        "jitter_pct": 0.4659,
+        "throughput": 11.8232
+      },
+      {
+        "tag": "pi05_vlm_prefix_4cam",
+        "desc": "T=1184,Hq=8,N1=1184,N2=0,D=256",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 1.431,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 905.3562,
+        "jitter_pct": 2.2631,
+        "throughput": 12.6845
+      }
+    ]
+  }
+}

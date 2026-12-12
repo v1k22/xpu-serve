@@ -1,0 +1,120 @@
+{
+  "kernel": "k16_fused_fp16_geglu_gemm",
+  "track": "B",
+  "run_id": "tb_k16_fused_fp16_geglu_gemm_anthropic-claude-sonnet-5-5-high_20261212-062209",
+  "model": "anthropic/claude-sonnet-5-5:high",
+  "timestamp": "2026-12-12T06:28:18",
+  "gmean_us": 422.49,
+  "eval": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "stage": "done",
+    "compile_ok": true,
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_odd_small",
+        "desc": "M=17,N=37,K=96",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0002,
+        "max_rel": 0.0006,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_m50_odd_n",
+        "desc": "M=50,N=133,K=192",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0003,
+        "max_rel": 0.0027,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_m73_odd_n",
+        "desc": "M=73,N=257,K=128",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0002,
+        "max_rel": 0.0292,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "pi05_expert_m50",
+        "desc": "M=50,N=4096,K=1024",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0004,
+        "max_rel": 0.0016,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 57.6757,
+        "jitter_pct": 15.2689,
+        "throughput": 14.5444
+      },
+      {
+        "tag": "pi05_expert_m64",
+        "desc": "M=64,N=4096,K=1024",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 0.0006,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 47.1567,
+        "jitter_pct": 6.3698,
+        "throughput": 22.7697
+      },
+      {
+        "tag": "gemma_m256_n8k",
+        "desc": "M=256,N=8192,K=2048",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0002,
+        "max_rel": 0.0015,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 428.0267,
+        "jitter_pct": 3.374,
+        "throughput": 40.1374
+      },
+      {
+        "tag": "pi05_vlm_3cam_m928",
+        "desc": "M=928,N=16384,K=2048",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0002,
+        "max_rel": 0.0089,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 3029.7773,
+        "jitter_pct": 0.7739,
+        "throughput": 41.11
+      },
+      {
+        "tag": "pi05_vlm_4cam_m1184",
+        "desc": "M=1184,N=16384,K=2048",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0002,
+        "max_rel": 0.0058,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 3816.508,
+        "jitter_pct": 0.7219,
+        "throughput": 41.6385
+      }
+    ]
+  }
+}

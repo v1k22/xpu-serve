@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T06:14:31 | **Target**: `Intel Arc Pro B60` (`b60-dgpu`)
+- **Generated**: 2026-12-12T06:38:10 | **Target**: `Intel Arc Pro B60` (`b60-dgpu`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -18,15 +18,15 @@
 | `k05_q4_gemv` | L2 | GB/s | 781.72 us (50.3) | 127.65 us (308.1) | 99.69 us (394.6) | **127.65 us** (308.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 151.25 us)](champions/k05_q4_gemv/best_candidate.cpp) |
 | `k06_fused_q4_swiglu_gemv` | L2 | GB/s | 880.39 us (65.8) | 185.79 us (311.6) | 146.13 us (396.2) | **185.79 us** (311.6) | [`anthropic/claude-sonnet-5-5:high` (TA, 324.34 us)](champions/k06_fused_q4_swiglu_gemv/best_candidate.cpp) |
 | `k07_w4a16_gemm` | L2 | TFLOPS | 11132.13 us (1.1) | 623.93 us (19.3) | 385.24 us (31.2) | **623.93 us** (19.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 1351.65 us)](champions/k07_w4a16_gemm/best_candidate.cpp) |
-| `k08_flash_attention_prefill` | L2 | TFLOPS | 45789.99 us (0.2) | 2021.59 us (4.1) | 806.32 us (10.4) | **2021.59 us** (4.1) | [`anthropic/claude-sonnet-5-5:high` (TB, 467.40 us)](champions/k08_flash_attention_prefill/best_candidate.cpp) |
-| `k09_gqa_decode_attention` | L2 | GB/s | 27199.99 us (2.2) | 539.99 us (109.8) | 664.11 us (89.2) | **539.99 us** (109.8) | [`anthropic/claude-sonnet-5-5:high` (TB, 303.95 us)](champions/k09_gqa_decode_attention/best_candidate.cpp) |
+| `k08_flash_attention_prefill` | L2 | TFLOPS | 45789.99 us (0.2) | 2021.59 us (4.1) | 466.48 us (17.9) | **2021.59 us** (4.1) | [`anthropic/claude-sonnet-5-5:high` (TB, 467.40 us)](champions/k08_flash_attention_prefill/best_candidate.cpp) |
+| `k09_gqa_decode_attention` | L2 | GB/s | 27199.99 us (2.2) | 539.99 us (109.8) | 321.64 us (184.3) | **539.99 us** (109.8) | [`anthropic/claude-sonnet-5-5:high` (TB, 303.95 us)](champions/k09_gqa_decode_attention/best_candidate.cpp) |
 | `k10_causal_conv1d_silu` | L2 | GB/s | 652.67 us (131.8) | 330.38 us (260.4) | 241.91 us (355.6) | **243.34 us** (353.5) | [`anthropic/claude-sonnet-5-5:low` (TB, 242.29 us)](champions/k10_causal_conv1d_silu/best_candidate.cpp) |
 | `k11_gated_delta_rule` | L3 | GB/s | 821.66 us (25.9) | 242.29 us (87.7) | 96.55 us (220.1) | **230.22 us** (92.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 230.22 us)](champions/k11_gated_delta_rule/best_candidate.cpp) |
 | `k12_moe_grouped_gemm` | L3 | TFLOPS | 59221.99 us (0.2) | 1002.22 us (10.7) | 527.65 us (20.3) | **1002.22 us** (10.7) | [`anthropic/claude-sonnet-5-5:high` (TA, 2775.52 us)](champions/k12_moe_grouped_gemm/best_candidate.cpp) |
 | `k13_w4a8_gemm` | L3 | TOPS | 108526.30 us (0.2) | 1719.30 us (16.1) | 450.39 us (61.3) | **1719.30 us** (16.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4427.10 us)](champions/k13_w4a8_gemm/best_candidate.cpp) |
 | `k14_gated_residual_write_norm` | L3 | GB/s | 614.42 us (216.7) | 338.67 us (393.1) | 341.00 us (390.4) | **338.67 us** (393.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 341.58 us)](champions/k14_gated_residual_write_norm/best_candidate.cpp) |
-| `k15_mqa_attention_d256` | L3 | TFLOPS | 42854.38 us (0.0) | 704.53 us (1.9) | 89.77 us (15.3) | **704.53 us** (1.9) | — |
-| `k16_fused_fp16_geglu_gemm` | L2 | TFLOPS | 160231.96 us (0.1) | 3588.17 us (3.5) | 323.65 us (38.6) | **3588.17 us** (3.5) | — |
+| `k15_mqa_attention_d256` | L3 | TFLOPS | 42854.38 us (0.0) | 704.53 us (1.9) | 89.77 us (15.3) | **704.53 us** (1.9) | [`anthropic/claude-sonnet-5-5:high` (TB, 178.64 us)](champions/k15_mqa_attention_d256/best_candidate.cpp) |
+| `k16_fused_fp16_geglu_gemm` | L2 | TFLOPS | 160231.96 us (0.1) | 3588.17 us (3.5) | 323.65 us (38.6) | **3588.17 us** (3.5) | [`anthropic/claude-sonnet-5-5:high` (TB, 422.49 us)](champions/k16_fused_fp16_geglu_gemm/best_candidate.cpp) |
 
 ## Model Summary (Track A — Latest Run per Kernel)
 
@@ -35,7 +35,7 @@
 | `deepseek/deepseek-flash:low` | 1 | 100% | 100% | 100% | 100% | 0% | **99.97** |
 | `deepseek/deepseek-flash:max` | 1 | 100% | 100% | 100% | 100% | 0% | **99.68** |
 | `github-copilot/gemini-4-neon:high` | 1 | 100% | 100% | 100% | 0% | 0% | **94.76** |
-| `anthropic/claude-sonnet-5-5:high` | 14 | 100% | 100% | 100% | 50% | 14% | **88.48** |
+| `anthropic/claude-sonnet-5-5:high` | 16 | 100% | 100% | 100% | 44% | 12% | **88.92** |
 | `anthropic/claude-opus-5-5:high` | 3 | 100% | 100% | 100% | 67% | 0% | **84.17** |
 | `github-copilot/claude-fable-5.2:low` | 1 | 100% | 100% | 100% | 100% | 0% | **78.56** |
 | `github-copilot/gpt-6.2-astra:high` | 1 | 100% | 100% | 100% | 0% | 0% | **78.03** |
@@ -220,16 +220,20 @@
 </details>
 
 <details>
-<summary><strong><code>k15_mqa_attention_d256</code></strong> (L3 — Split-KV Multi-Query Attention (D=256, pi0.5 VLM & Action Expert)) · 0 model(s) · Ceiling: <code>704.53 us</code> (<code>1.9 TFLOPS</code>) · No models tested yet</summary>
+<summary><strong><code>k15_mqa_attention_d256</code></strong> (L3 — Split-KV Multi-Query Attention (D=256, pi0.5 VLM & Action Expert)) · 1 model(s) · Ceiling: <code>704.53 us</code> (<code>1.9 TFLOPS</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>89.87</b>)</summary>
 
-*No model runs recorded for this kernel yet.*
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TFLOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 1184.96 | 1.2 | 36.17x | 59.5% | 89.87 | **89.87** |
 
 </details>
 
 <details>
-<summary><strong><code>k16_fused_fp16_geglu_gemm</code></strong> (L2 — Fused FP16 Gate+Up GeGLU GEMM (pi0.5 VLM & Action Expert)) · 0 model(s) · Ceiling: <code>3588.17 us</code> (<code>3.5 TFLOPS</code>) · No models tested yet</summary>
+<summary><strong><code>k16_fused_fp16_geglu_gemm</code></strong> (L2 — Fused FP16 Gate+Up GeGLU GEMM (pi0.5 VLM & Action Expert)) · 1 model(s) · Ceiling: <code>3588.17 us</code> (<code>3.5 TFLOPS</code>) · Leader: <code>anthropic/claude-sonnet-5-5:high</code> (<b>94.09</b>)</summary>
 
-*No model runs recorded for this kernel yet.*
+| Rank | Model | Attempts | Status | gmean (us) | Throughput (TFLOPS) | vs Naive | vs Ref | Anchor Score | SOTA Score |
+|---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 4749.94 | 2.6 | 33.73x | 75.5% | 94.09 | **94.09** |
 
 </details>
 

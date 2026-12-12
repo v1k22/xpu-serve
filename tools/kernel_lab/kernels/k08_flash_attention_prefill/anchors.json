@@ -243,9 +243,9 @@
     "stage": "done",
     "compile_ok": true
   },
-  "xpu_serve_gmean_us": 806.315,
-  "xpu_serve_gmean_throughput": 10.38,
-  "xpu_serve_max_jitter_pct": 31.51,
+  "xpu_serve_gmean_us": 466.477,
+  "xpu_serve_gmean_throughput": 17.94,
+  "xpu_serve_max_jitter_pct": 48.56,
   "xpu_serve": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "metric_kind": "tflops",
@@ -297,12 +297,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0001,
-        "max_rel": 0.3784,
+        "max_rel": 0.0834,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 256.1008,
-        "jitter_pct": 31.507,
-        "throughput": 4.2008
+        "us": 60.9095,
+        "jitter_pct": 0.1235,
+        "throughput": 17.6629
       },
       {
         "tag": "prefill_t1024_d128",
@@ -310,12 +310,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0001,
-        "max_rel": 0.8591,
+        "max_rel": 0.5278,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 940.0398,
-        "jitter_pct": 13.0511,
-        "throughput": 9.1468
+        "us": 565.0009,
+        "jitter_pct": 9.2362,
+        "throughput": 15.2182
       },
       {
         "tag": "prefill_t2048_d128",
@@ -323,12 +323,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 2.2409,
+        "max_rel": 0.3461,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 3106.7147,
-        "jitter_pct": 19.6599,
-        "throughput": 11.0652
+        "us": 1846.766,
+        "jitter_pct": 21.2822,
+        "throughput": 18.6144
       },
       {
         "tag": "chunked_t512_n2048",
@@ -336,12 +336,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 0.2273,
+        "max_rel": 0.3921,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1483.7949,
-        "jitter_pct": 4.8283,
-        "throughput": 10.1339
+        "us": 1125.9031,
+        "jitter_pct": 48.5561,
+        "throughput": 13.3551
       },
       {
         "tag": "full_t1024_noncausal",
@@ -352,9 +352,9 @@
         "max_rel": 0.8885,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 307.1074,
-        "jitter_pct": 0.2703,
-        "throughput": 27.9705
+        "us": 308.6785,
+        "jitter_pct": 0.9237,
+        "throughput": 27.8281
       }
     ],
     "stage": "done",
