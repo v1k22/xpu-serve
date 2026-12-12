@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T13:56:53 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
+- **Generated**: 2026-12-12T15:32:50 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -34,7 +34,7 @@
 | `k21_gdn_scan` | L3 | GB/s | 53276.92 us (1.3) | 11455.48 us (6.2) | 812.81 us (87.1) | **11455.48 us** (6.2) | — |
 | `k22_dflash_selector` | L2 | GB/s | 89.42 us (13.3) | 21.25 us (55.8) | 29.28 us (40.5) | **21.25 us** (55.8) | — |
 | `k23_xmx_gemv_verify` | L3 | GB/s | 1906.50 us (7.2) | 520.10 us (26.5) | 49.75 us (277.4) | **520.10 us** (26.5) | — |
-| `k24_two_stage_head` | L3 | GB/s | 2999.08 us (106.8) | 1122.26 us (285.5) | 1185.99 us (270.2) | **1122.26 us** (285.5) | — |
+| `k24_two_stage_head` | L3 | GB/s | 2999.08 us (106.8) | 1122.26 us (285.5) | 1185.99 us (270.2) | **1122.26 us** (285.5) | [`openai/gpt-6.3-astra:high` (TB, 471.30 us)](champions/k24_two_stage_head/best_candidate.cpp) |
 
 ## Model Summary (Track A — Latest Run per Kernel)
 
@@ -330,4 +330,7 @@
 | `k19_flash256_attention` | — | `deepseek/deepseek-flash:low` | `xpu-serve` | 10 | R1:FAIL → R2:79420.7us → R3:FAIL → R4:21293.8us → R5:FAIL → R6:FAIL → R7:42241.0us → R8:105100.8us → R9:68187.5us → R10:31989.8us | **21293.77** | 1.7 TFLOPS | no |
 | `k19_flash256_attention` | — | `anthropic/claude-sonnet-5-5:low` | `xpu-serve` | 10 | R1:41618.0us → R2:86330.6us → R3:34425.6us → R4:32645.1us → R5:139271.0us → R6:FAIL → R7:32642.6us → R8:139587.8us → R9:175054.3us → R10:244113.1us | **32642.62** | 1.1 TFLOPS | no |
 | `k19_flash256_attention` | — | `openai/gpt-6.3-astra:high` | `champion` | 5 | R1:FAIL → R2:922.1us → R3:955.7us → R4:962.1us → R5:924.7us | **922.14** | 38.3 TFLOPS | no |
+| `k24_two_stage_head` | — | `anthropic/claude-sonnet-5-5:low` | `ref` | 5 | R1:1004.1us → R2:1004.5us → R3:1083.5us → R4:877.3us → R5:845.8us | **845.83** | 378.8 GB/s | **YES!** |
+| `k24_two_stage_head` | — | `openai/gpt-6.3-astra:high` | `ref` | 5 | R1:853.8us → R2:850.6us → R3:790.5us → R4:747.8us → R5:471.3us | **471.30** | 679.9 GB/s | **YES!** |
+| `k24_two_stage_head` | — | `github-copilot/gemini-4-neon:low` | `ref` | 8 | R1:7575.0us → R2:7521.3us → R3:1203.1us → R4:3037.1us → R5:1046.9us → R6:1164.8us → R7:1167.9us → R8:1156.7us | **1046.94** | 306.0 GB/s | **YES!** |
 

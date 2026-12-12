@@ -1066,5 +1066,353 @@
         "error_short": ""
       }
     ]
+  },
+  {
+    "run_id": "tb_k24_two_stage_head_anthropic-claude-sonnet-5-5-low_20261212-142125",
+    "slot": "",
+    "timestamp": "2026-12-12T14:27:39",
+    "kernel": "k24_two_stage_head",
+    "model": "anthropic/claude-sonnet-5-5:low",
+    "seed_from": "ref",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 5,
+    "best_gmean_us": 845.827,
+    "best_throughput": 378.81,
+    "ratio_vs_ref": 1.327,
+    "ratio_vs_xpu_serve": 1.402,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 0.5005,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1004.091,
+        "throughput": 319.11,
+        "tokens": {
+          "input": 4,
+          "output": 8182,
+          "reasoning": 1960,
+          "cacheRead": 0,
+          "total": 21033,
+          "cost": 0.1139
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1004.498,
+        "throughput": 318.98,
+        "tokens": {
+          "input": 4,
+          "output": 6537,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 18059,
+          "cost": 0.0942
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1083.519,
+        "throughput": 295.71,
+        "tokens": {
+          "input": 4,
+          "output": 6334,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 17891,
+          "cost": 0.0922
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 877.34,
+        "throughput": 365.21,
+        "tokens": {
+          "input": 4,
+          "output": 7143,
+          "reasoning": 901,
+          "cacheRead": 0,
+          "total": 18735,
+          "cost": 0.1004
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 845.827,
+        "throughput": 378.81,
+        "tokens": {
+          "input": 4,
+          "output": 7066,
+          "reasoning": 913,
+          "cacheRead": 0,
+          "total": 18689,
+          "cost": 0.0997
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k24_two_stage_head_openai-gpt-6.3-astra-high_20261212-142810",
+    "slot": "",
+    "timestamp": "2026-12-12T15:11:59",
+    "kernel": "k24_two_stage_head",
+    "model": "openai/gpt-6.3-astra:high",
+    "seed_from": "ref",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 5,
+    "best_gmean_us": 471.3,
+    "best_throughput": 679.85,
+    "ratio_vs_ref": 2.381,
+    "ratio_vs_xpu_serve": 2.516,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 4.6571,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 853.843,
+        "throughput": 375.26,
+        "tokens": {
+          "input": 8486,
+          "output": 19779,
+          "reasoning": 9875,
+          "cacheRead": 0,
+          "total": 28265,
+          "cost": 0.859
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 850.59,
+        "throughput": 376.69,
+        "tokens": {
+          "input": 13574,
+          "output": 19691,
+          "reasoning": 5943,
+          "cacheRead": 0,
+          "total": 33265,
+          "cost": 0.8962
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 790.538,
+        "throughput": 405.31,
+        "tokens": {
+          "input": 17444,
+          "output": 20087,
+          "reasoning": 4707,
+          "cacheRead": 0,
+          "total": 37531,
+          "cost": 0.943
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 747.815,
+        "throughput": 428.46,
+        "tokens": {
+          "input": 29,
+          "output": 22341,
+          "reasoning": 5677,
+          "cacheRead": 19072,
+          "total": 41442,
+          "cost": 0.9015
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 471.3,
+        "throughput": 679.85,
+        "tokens": {
+          "input": 20411,
+          "output": 22350,
+          "reasoning": 7162,
+          "cacheRead": 0,
+          "total": 42761,
+          "cost": 1.0573
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "tb_k24_two_stage_head_github-copilot-gemini-4-neon-low_20261212-151230",
+    "slot": "",
+    "timestamp": "2026-12-12T15:32:50",
+    "kernel": "k24_two_stage_head",
+    "model": "github-copilot/gemini-4-neon:low",
+    "seed_from": "ref",
+    "xmx_header": true,
+    "rounds": 8,
+    "best_round": 5,
+    "best_gmean_us": 1046.942,
+    "best_throughput": 306.04,
+    "ratio_vs_ref": 1.072,
+    "ratio_vs_xpu_serve": 1.133,
+    "is_port_candidate": true,
+    "promoted_champion": false,
+    "cost": 1.7217,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 7575.04,
+        "throughput": 42.3,
+        "tokens": {
+          "input": 10166,
+          "output": 13443,
+          "reasoning": 7978,
+          "cacheRead": 0,
+          "total": 23609,
+          "cost": 0.2321
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 7521.307,
+        "throughput": 42.6,
+        "tokens": {
+          "input": 9869,
+          "output": 14133,
+          "reasoning": 7941,
+          "cacheRead": 0,
+          "total": 24002,
+          "cost": 0.2416
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1203.067,
+        "throughput": 266.33,
+        "tokens": {
+          "input": 10630,
+          "output": 13791,
+          "reasoning": 7526,
+          "cacheRead": 0,
+          "total": 24421,
+          "cost": 0.2388
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 3037.095,
+        "throughput": 105.5,
+        "tokens": {
+          "input": 10747,
+          "output": 12753,
+          "reasoning": 6767,
+          "cacheRead": 0,
+          "total": 23500,
+          "cost": 0.2235
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1046.942,
+        "throughput": 306.04,
+        "tokens": {
+          "input": 10781,
+          "output": 10468,
+          "reasoning": 4196,
+          "cacheRead": 0,
+          "total": 21249,
+          "cost": 0.1894
+        },
+        "error_short": ""
+      },
+      {
+        "round": 6,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1164.841,
+        "throughput": 275.07,
+        "tokens": {
+          "input": 10830,
+          "output": 11595,
+          "reasoning": 4817,
+          "cacheRead": 0,
+          "total": 22425,
+          "cost": 0.2064
+        },
+        "error_short": ""
+      },
+      {
+        "round": 7,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1167.854,
+        "throughput": 274.36,
+        "tokens": {
+          "input": 10862,
+          "output": 12061,
+          "reasoning": 5815,
+          "cacheRead": 0,
+          "total": 22923,
+          "cost": 0.2135
+        },
+        "error_short": ""
+      },
+      {
+        "round": 8,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 1156.65,
+        "throughput": 277.02,
+        "tokens": {
+          "input": 10897,
+          "output": 9581,
+          "reasoning": 3099,
+          "cacheRead": 0,
+          "total": 20478,
+          "cost": 0.1764
+        },
+        "error_short": ""
+      }
+    ]
   }
 ]
