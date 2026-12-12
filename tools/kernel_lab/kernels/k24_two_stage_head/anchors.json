@@ -259,9 +259,9 @@
     "stage": "done",
     "compile_ok": true
   },
-  "xpu_serve_gmean_us": 1185.995,
-  "xpu_serve_gmean_throughput": 270.16,
-  "xpu_serve_max_jitter_pct": 0.16,
+  "xpu_serve_gmean_us": 900.909,
+  "xpu_serve_gmean_throughput": 355.65,
+  "xpu_serve_max_jitter_pct": 0.27,
   "xpu_serve": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "metric_kind": "gbs",
@@ -319,10 +319,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 684.9038,
-        "jitter_pct": 0.1562,
-        "throughput": 303.1838,
-        "effective_gbs": 303.1838
+        "us": 492.0982,
+        "jitter_pct": 0.2732,
+        "throughput": 421.9721,
+        "effective_gbs": 421.9721
       },
       {
         "tag": "qwen35_152k_k2048_m2",
@@ -333,10 +333,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1485.7368,
-        "jitter_pct": 0.0894,
-        "throughput": 141.2673,
-        "effective_gbs": 141.2673
+        "us": 764.3908,
+        "jitter_pct": 0.0617,
+        "throughput": 274.5794,
+        "effective_gbs": 274.5794
       },
       {
         "tag": "qwen4_248k_k2048_m1",
@@ -347,10 +347,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1046.4854,
-        "jitter_pct": 0.0694,
-        "throughput": 322.9504,
-        "effective_gbs": 322.9504
+        "us": 786.375,
+        "jitter_pct": 0.2007,
+        "throughput": 429.7732,
+        "effective_gbs": 429.7732
       },
       {
         "tag": "qwen4_248k_k2048_m2",
@@ -361,10 +361,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1189.2947,
-        "jitter_pct": 0.1116,
-        "throughput": 286.0495,
-        "effective_gbs": 286.0495
+        "us": 1231.5966,
+        "jitter_pct": 0.1543,
+        "throughput": 276.2245,
+        "effective_gbs": 276.2245
       },
       {
         "tag": "qwen35_248k_k4096_m1",
@@ -375,10 +375,10 @@
         "max_rel": 0.0,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1852.7624,
-        "jitter_pct": 0.0796,
-        "throughput": 363.7483,
-        "effective_gbs": 363.7483
+        "us": 1629.0645,
+        "jitter_pct": 0.1263,
+        "throughput": 413.6971,
+        "effective_gbs": 413.6971
       }
     ],
     "stage": "done",

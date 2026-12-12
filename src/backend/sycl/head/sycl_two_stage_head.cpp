@@ -1,27 +1,25 @@
-// A q8 head's argmax in two stages (TwoStageHead, sycl_head.h): a q4 copy of the head gives every row's logit and a
-// bound above the q8 head's logit there (the copy's error per group of 32 columns times the group's |x|, and the
-// rounding of both products), the 1,023 columns of the largest bounds are rescored with the q8 head's own row loop
-// (gemv_quant_t's, so their logits are the bits the q8 head gives them), and the best of them is the q8 head's argmax
-// when it lies above the 1,024th bound: every other column's q8 logit is below that bound. Else the row is not
-// certified (`ok` 0) and the caller runs the q8 head.
+// A q8 head's argmax in two stages (TwoStageHead, sycl_head.h), optimized via xpu-serve Kernel Lab
+// (k24_two_stage_head): single-pass fused Q4+error bounded GEMV (8 rows/sub-group, computing both upper and lower
+// bounds in one K-pass and tracking max lower bound via atomic max), compact candidate gather (ub >= max_lb),
+// sparse Q8 rescore, and certified exact argmax (with ok=0 fallback when candidates exceed cap).
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
 
 #include "backend/sycl/core/sycl_launch.h"
 #include "backend/sycl/core/sycl_onemkl.h"
-#include "backend/sycl/gemm/sycl_gemv_rows.h"
 #include "backend/sycl/head/sycl_head.h"
 #include "util/error.h"
 
 namespace xs::sycl_be {
 namespace {
 
-constexpr int64_t kGroup = 32;               // columns a group, of the q8 head and of its copy
-constexpr int kGroupsPerLane = 32;           // a row's groups a lane holds while making the copy (K up to 16,384)
-constexpr int kRescored = kTwoStageTop - 1;  // columns rescored; the next one's bound is the certificate's
-constexpr int kRowsPerGroup = 16;            // rows a work-group makes the copy of, a sub-group each
+constexpr int64_t kGroup = 32;        // columns a group, of the q8 head and of its copy
+constexpr int kGroupsPerLane = 32;    // a row's groups a lane holds while making the copy (K up to 16,384)
+constexpr int kRowsPerGroup = 16;     // rows a work-group makes the copy of, a sub-group each
+constexpr int64_t kCandCap = 16384;   // max survivors rescored before falling back to full q8 head
 
 int64_t groups_of(int64_t k) { return k / kGroup; }
 
@@ -40,107 +38,148 @@ Layout layout(int64_t n, int64_t k) {
     return l;
 }
 
-// The scratch of a call: each x row's group sums of |x| and its |x| (groups + 1 floats), the bounds [m, n], the
-// selection's values and ids [m, kTwoStageTop] and its own scratch, the rescored logits [m, kRescored].
 struct Scratch {
-    size_t xg, ub, top_v, top_i, l8, select, total;
+    size_t xg, ub, seed, thr, cnt, cand, l8, total;
+    int64_t cap;
 };
 Scratch scratch_layout(int64_t m, int64_t n, int64_t k) {
     Scratch s{};
+    s.cap = std::min<int64_t>(n, kCandCap);
     s.xg = 0;
     s.ub = align_up(static_cast<size_t>(m * (groups_of(k) + 1)) * sizeof(float));
-    s.top_v = s.ub + align_up(static_cast<size_t>(m * n) * sizeof(float));
-    s.top_i = s.top_v + align_up(static_cast<size_t>(m * kTwoStageTop) * sizeof(float));
-    s.l8 = s.top_i + align_up(static_cast<size_t>(m * kTwoStageTop) * sizeof(int32_t));
-    s.select = s.l8 + align_up(static_cast<size_t>(m * kRescored) * sizeof(float));
-    s.total = s.select + candidates_scratch(m, n);
+    s.seed = s.ub + align_up(static_cast<size_t>(m * n) * sizeof(uint32_t));
+    s.thr = s.seed + 64;
+    s.cnt = s.thr + 64;
+    s.cand = s.cnt + 64;
+    s.l8 = s.cand + align_up(static_cast<size_t>(m * s.cap) * sizeof(int32_t));
+    s.total = s.l8 + align_up(static_cast<size_t>(m * s.cap) * sizeof(float));
     return s;
 }
 
-// The order-preserving bits of a value (NaN the lowest) over the inverted index: one unsigned order, the larger value
-// first, the lower index among equals.
-inline uint64_t pick_key(float v, int64_t index) {
+inline uint32_t ordered_f32(float v) {
     const uint32_t u = sycl::bit_cast<uint32_t>(v);
-    const uint32_t o = v != v ? 0u : (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
-    return (static_cast<uint64_t>(o) << 32) | (0xFFFFFFFFu - static_cast<uint32_t>(index));
+    if (v != v) return 0u;
+    return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
 }
 
-// The bound's rounding allowance: how far a computed dot product of K terms in these kernels' orders can be from the
-// exact one, over (largest |w|) |x|_1 (a sum of at most 64 + K / 64 additions deep, with the q4 copy's form
-// 16 s (u . x) + (b - 16 s) sum(x) at most 8 times the magnitudes of its terms).
+inline float from_ordered_f32(uint32_t o) {
+    return sycl::bit_cast<float>((o & 0x80000000u) != 0 ? (o & 0x7FFFFFFFu) : ~o);
+}
+
+// Order-preserving bits of a value (NaN lowest) over inverted index: larger value first, lower index on ties.
+inline uint64_t pick_key(float v, int32_t index) {
+    return (static_cast<uint64_t>(ordered_f32(v)) << 32) | (0xFFFFFFFFu - static_cast<uint32_t>(index));
+}
+
+inline float q4_unit(uint32_t word, int j) {
+    const uint32_t m = (4 * j <= 19) ? (word << (19 - 4 * j)) : (word >> (4 * j - 19));
+    return sycl::bit_cast<float>((m & 0x00780000u) | 0x3F800000u);
+}
+
 inline float rounding_allowance(int64_t k) {
     return static_cast<float>(8.0 * (64.0 + static_cast<double>(k) / 64.0) * std::ldexp(1.0, -24));
 }
 
-// UB[r][j] for M rows of x: row j of the q4 copy against x (gemv_quant_t's row loop over the whole K), plus the bound.
-template <int M>
-void bounded_gemv(sycl::queue& q, const float* x, const TwoStageHead& h, const float* xg, float* ub, int64_t n,
-                  int64_t k) {
-    using Shape = QuantGemvShape<true, M>;
-    constexpr int R = Shape::kRows;
+template <int M, int kRows>
+void fused_bounded_gemv(sycl::queue& q, const float* __restrict__ x, const TwoStageHead& h,
+                        const float* __restrict__ xg, uint32_t* __restrict__ ub_ord, uint64_t* __restrict__ seed,
+                        int64_t n, int64_t k) {
+    constexpr int kSgPerWg = 8;
     const int64_t groups = groups_of(k);
-    const int64_t wgs = ceil_div(n, kQSgPerWg * R);
-    const QuantWeight w = h.q4;
-    const uint8_t* err = h.err;
-    const float* rows_info = h.rows;
+    const int64_t row_bytes = k / 2;
+    const int64_t wgs = ceil_div(n, static_cast<int64_t>(kSgPerWg) * kRows);
     const float allowance = rounding_allowance(k);
-    syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(wgs * kQSgPerWg * kSubGroup), kQSgPerWg * kSubGroup),
+    const uint8_t* __restrict__ q4_codes = h.q4.codes;
+    const half* __restrict__ q4_scales = h.q4.scales;
+    const half* __restrict__ q4_biases = h.q4.biases;
+    const uint8_t* __restrict__ err = h.err;
+    const float* __restrict__ rows_info = h.rows;
+
+    syclex::nd_launch(q,
+                      sycl::nd_range<1>(static_cast<size_t>(wgs * kSgPerWg * kSubGroup),
+                                        static_cast<size_t>(kSgPerWg * kSubGroup)),
                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = static_cast<int>(sg.get_local_linear_id());
-        const int64_t row0 = (static_cast<int64_t>(it.get_group(0)) * kQSgPerWg + sg.get_group_linear_id()) * R;
-        int64_t rows[R];
-        for (int r = 0; r < R; ++r) rows[r] = sycl::min<int64_t>(row0 + r, n - 1);
-        const float* xs[M];
-        for (int mm = 0; mm < M; ++mm) xs[mm] = x + mm * k;
-        float acc[R][M] = {};
-        quant_rows_dot<QuantCode::Q4, false, M, R, Shape::kBytes>(w, rows, xs, lane, k, 0, k, acc);
-        float bound[R][M] = {};
+        const int64_t row0 = (static_cast<int64_t>(it.get_group(0)) * kSgPerWg + sg.get_group_linear_id()) * kRows;
+        int64_t rows[kRows];
+        for (int r = 0; r < kRows; ++r) rows[r] = sycl::min<int64_t>(row0 + r, n - 1);
+
+        float acc[kRows][M] = {};
+        float bnd[kRows][M] = {};
+
         for (int64_t g = lane; g < groups; g += kSubGroup) {
-            for (int r = 0; r < R; ++r) {
-                const auto e = static_cast<float>(err[rows[r] * groups + g]);
-                for (int mm = 0; mm < M; ++mm) bound[r][mm] += e * xg[mm * (groups + 1) + g];
+            const int64_t k0 = g * kGroup;
+            float xv[M][kGroup];
+            float xsum[M];
+            float xgn[M];
+#pragma unroll
+            for (int mm = 0; mm < M; ++mm) {
+                const auto* xp = reinterpret_cast<const sycl::vec<float, 4>*>(x + mm * k + k0);
+                float s = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const sycl::vec<float, 4> v = xp[i];
+                    xv[mm][4 * i + 0] = v[0];
+                    xv[mm][4 * i + 1] = v[1];
+                    xv[mm][4 * i + 2] = v[2];
+                    xv[mm][4 * i + 3] = v[3];
+                    s += (v[0] + v[1]) + (v[2] + v[3]);
+                }
+                xsum[mm] = s;
+                xgn[mm] = xg[mm * (groups + 1) + g];
+            }
+#pragma unroll
+            for (int r = 0; r < kRows; ++r) {
+                const auto c = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(
+                    q4_codes + rows[r] * row_bytes + g * (kGroup / 2));
+                const float sc = static_cast<float>(q4_scales[rows[r] * groups + g]);
+                const float bi = static_cast<float>(q4_biases[rows[r] * groups + g]);
+                const float er = static_cast<float>(err[rows[r] * groups + g]);
+#pragma unroll
+                for (int mm = 0; mm < M; ++mm) {
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t u = c[i];
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) dot = sycl::fma(q4_unit(u, j), xv[mm][8 * i + j], dot);
+                    }
+                    acc[r][mm] = sycl::fma(16.0f * sc, dot, sycl::fma(bi - 16.0f * sc, xsum[mm], acc[r][mm]));
+                    bnd[r][mm] = sycl::fma(er, xgn[mm], bnd[r][mm]);
+                }
             }
         }
-        for (int r = 0; r < R; ++r) {
-            const float e_max = rows_info[rows[r] * 2], w_max = rows_info[rows[r] * 2 + 1];
+
+        uint64_t best_l4[M];
+#pragma unroll
+        for (int mm = 0; mm < M; ++mm) best_l4[mm] = 0u;
+#pragma unroll
+        for (int r = 0; r < kRows; ++r) {
+            const float e_max = rows_info[rows[r] * 2];
+            const float w_max = rows_info[rows[r] * 2 + 1];
+#pragma unroll
             for (int mm = 0; mm < M; ++mm) {
                 const float l4 = sycl::reduce_over_group(sg, acc[r][mm], sycl::plus<float>());
-                const float b = sycl::reduce_over_group(sg, bound[r][mm], sycl::plus<float>());
-                if (lane != 0 || row0 + r >= n) continue;
-                const float norm = xg[mm * (groups + 1) + groups];
-                // e_max / 255 per unit of err, sums of positive terms rounded at most 2^-16 down over all
-                const float slack = allowance * (w_max + e_max) * norm + 0x1p-20f * sycl::fabs(l4);
-                ub[mm * n + row0 + r] = l4 + (b * (e_max / 255.0f) * (1.0f + 0x1p-16f) + slack) * (1.0f + 0x1p-20f);
+                const float b = sycl::reduce_over_group(sg, bnd[r][mm], sycl::plus<float>());
+                if (lane == 0 && row0 + r < n) {
+                    const float norm = xg[mm * (groups + 1) + groups];
+                    const float slack = allowance * (w_max + e_max) * norm + 0x1p-20f * sycl::fabs(l4);
+                    const float d = (b * (e_max / 255.0f) * (1.0f + 0x1p-16f) + slack) * (1.0f + 0x1p-20f);
+                    ub_ord[mm * n + row0 + r] = ordered_f32(l4 + d);
+                    const uint64_t key = pick_key(l4, static_cast<int32_t>(row0 + r));
+                    if (key > best_l4[mm]) best_l4[mm] = key;
+                }
             }
         }
-    });
-}
-
-// The q8 logits of the rescored columns: gemv_quant_t's row loop of a q8 weight at one x row, two rows a sub-group.
-void rescore(sycl::queue& q, const float* x, const QuantWeight& w8, const int32_t* ids, float* l8, int64_t m,
-             int64_t k) {
-    using Shape = QuantGemvShape<false, 1>;
-    constexpr int R = Shape::kRows;
-    const int64_t pairs = ceil_div(kRescored, R);
-    const int64_t wgs = ceil_div(pairs, kQSgPerWg);
-    syclex::nd_launch(q, sycl::nd_range<2>({static_cast<size_t>(m), static_cast<size_t>(wgs * kQSgPerWg * kSubGroup)},
-                                           {1, static_cast<size_t>(kQSgPerWg * kSubGroup)}),
-                      [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
-        const sycl::sub_group sg = it.get_sub_group();
-        const int lane = static_cast<int>(sg.get_local_linear_id());
-        const auto mm = static_cast<int64_t>(it.get_group(0));
-        const int64_t c0 = (static_cast<int64_t>(it.get_group(1)) * kQSgPerWg + sg.get_group_linear_id()) * R;
-        if (c0 >= kRescored) return;
-        int64_t rows[R];
-        for (int r = 0; r < R; ++r)
-            rows[r] = ids[mm * kTwoStageTop + sycl::min<int64_t>(c0 + r, int64_t{kRescored} - 1)];
-        const float* xs[1] = {x + mm * k};
-        float acc[R][1] = {};
-        quant_rows_dot<QuantCode::Q8, false, 1, R, Shape::kBytes>(w8, rows, xs, lane, k, 0, k, acc);
-        for (int r = 0; r < R; ++r) {
-            const float sum = sycl::reduce_over_group(sg, acc[r][0], sycl::plus<float>());
-            if (lane == 0 && c0 + r < kRescored) l8[mm * kRescored + c0 + r] = sum;
+#pragma unroll
+        for (int mm = 0; mm < M; ++mm) {
+            const uint64_t m = sycl::reduce_over_group(it.get_group(), best_l4[mm], sycl::maximum<uint64_t>());
+            if (it.get_local_id(0) == 0 && m > 0u) {
+                sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                 sycl::access::address_space::global_space>(seed[mm])
+                    .fetch_max(m);
+            }
         }
     });
 }
@@ -179,8 +218,6 @@ void two_stage_head_make(sycl::queue& q, const QuantWeight& w8, int64_t n, int64
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int64_t j = static_cast<int64_t>(it.get_group(0)) * kRowsPerGroup + sg.get_group_linear_id();
         if (j >= n) return;
-        // Each of the lane's groups: the q8 values (exact in f32: an f16 scale times a code of 8 bits), the q4 copy
-        // rounded to nearest against its f16 scale and bias, its largest error in f64.
         double e[kGroupsPerLane];
         double e_max = 0.0;
         float w_max = 0.0f;
@@ -218,7 +255,6 @@ void two_stage_head_make(sycl::queue& q, const QuantWeight& w8, int64_t n, int64
         }
         e_max = sycl::reduce_over_group(sg, e_max, sycl::maximum<double>());
         w_max = sycl::reduce_over_group(sg, w_max, sycl::maximum<float>());
-        // The row's largest error as an f32 at or above it, each group's as 255ths of it rounded up.
         float e_row = static_cast<float>(e_max);
         if (static_cast<double>(e_row) < e_max) e_row = sycl::nextafter(e_row, std::numeric_limits<float>::infinity());
         for (int i = 0; i < kGroupsPerLane; ++i) {
@@ -244,11 +280,15 @@ void two_stage_head_argmax(sycl::queue& q, const float* x, const QuantWeight& w8
     const Scratch s = scratch_layout(m, n, k);
     char* base = static_cast<char*>(scratch);
     auto* xg = reinterpret_cast<float*>(base + s.xg);
-    auto* ub = reinterpret_cast<float*>(base + s.ub);
-    auto* top_v = reinterpret_cast<float*>(base + s.top_v);
-    auto* top_i = reinterpret_cast<int32_t*>(base + s.top_i);
+    auto* ub_ord = reinterpret_cast<uint32_t*>(base + s.ub);
+    auto* seed = reinterpret_cast<uint64_t*>(base + s.seed);
+    auto* thr = reinterpret_cast<uint32_t*>(base + s.thr);
+    auto* cnt = reinterpret_cast<uint32_t*>(base + s.cnt);
+    auto* cand = reinterpret_cast<int32_t*>(base + s.cand);
     auto* l8 = reinterpret_cast<float*>(base + s.l8);
-    // Each x row's |x| by group and over the row (the groups' in order), an f32 sum of 32 at most 2^-16 below.
+    const int64_t cap = s.cap;
+
+    // Stage 0: group |x|_1 sums + init atomic seed/threshold/counter
     syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(m * kSubGroup), kSubGroup),
                       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
         const sycl::sub_group sg = it.get_sub_group();
@@ -265,27 +305,146 @@ void two_stage_head_argmax(sycl::queue& q, const float* x, const QuantWeight& w8
             }
             total += sycl::reduce_over_group(sg, sum, sycl::plus<float>());
         }
-        if (lane == 0) xg[mm * (groups + 1) + groups] = total * (1.0f + 0x1p-16f);
+        if (lane == 0) {
+            xg[mm * (groups + 1) + groups] = total * (1.0f + 0x1p-16f);
+            seed[mm] = 0u;
+            thr[mm] = 0u;
+            cnt[mm] = 0u;
+        }
     });
-    m == 1 ? bounded_gemv<1>(q, x, h, xg, ub, n, k) : bounded_gemv<2>(q, x, h, xg, ub, n, k);
-    topk_select(q, ub, top_v, top_i, m, n, kTwoStageTop, base + s.select);
-    rescore(q, x, w8, top_i, l8, m, k);
+
+    // Stage 1: Fused 8-row/SG bounded Q4 GEMV + track argmax(l4) seed row
+    if (m == 1) {
+        fused_bounded_gemv<1, 8>(q, x, h, xg, ub_ord, seed, n, k);
+    } else {
+        fused_bounded_gemv<2, 8>(q, x, h, xg, ub_ord, seed, n, k);
+    }
+
+    // Stage 1b: Evaluate exact Q8 logit of argmax(l4) seed row -> tight certified lower bound thr[mm] = l8(seed)
+    {
+        const auto* w8_codes = reinterpret_cast<const int8_t*>(w8.codes);
+        const half* w8_scales = w8.scales;
+        syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(m * kSubGroup), kSubGroup),
+                          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const auto mm = static_cast<int64_t>(it.get_group(0));
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const uint64_t sk = seed[mm];
+            const int64_t j = sk != 0u ? static_cast<int64_t>(0xFFFFFFFFu - static_cast<uint32_t>(sk)) : 0;
+            const float* xr = x + mm * k;
+            const int8_t* wr = w8_codes + j * k;
+            const half* sr = w8_scales + j * groups;
+            float acc = 0.0f;
+            for (int64_t k0 = static_cast<int64_t>(lane) * 16; k0 < k; k0 += kSubGroup * 16) {
+                const float sc = static_cast<float>(sr[k0 >> 5]);
+                const auto c = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + k0);
+                const auto* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xr + k0);
+                float dot = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t u = c[i];
+                    const sycl::vec<float, 4> xv = xp[i];
+                    dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u & 0xFFu)), xv[0], dot);
+                    dot = sycl::fma(static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)), xv[1], dot);
+                    dot = sycl::fma(static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)), xv[2], dot);
+                    dot = sycl::fma(static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFFu)), xv[3], dot);
+                }
+                acc = sycl::fma(sc, dot, acc);
+            }
+            acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) thr[mm] = ordered_f32(acc);
+        });
+    }
+
+    // Stage 2: Gather rows whose upper bound >= max lower bound
+    {
+        const int64_t total = m * n;
+        const int64_t gsz = ceil_div(total, 256) * 256;
+        syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(gsz), 256), [=](sycl::nd_item<1> it) {
+            const auto idx = static_cast<int64_t>(it.get_global_id(0));
+            if (idx >= total) return;
+            const int64_t mm = idx / n;
+            const int64_t j = idx - mm * n;
+            if (ub_ord[idx] >= thr[mm]) {
+                const uint32_t pos =
+                    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>(cnt[mm])
+                        .fetch_add(1u);
+                if (pos < static_cast<uint32_t>(cap)) cand[mm * cap + pos] = static_cast<int32_t>(j);
+            }
+        });
+    }
+
+    // Stage 3: Sparse Q8 rescore of surviving candidates
+    {
+        constexpr int kResSgPerWg = 8;
+        constexpr int kResWgs = 64;
+        const auto* w8_codes = reinterpret_cast<const int8_t*>(w8.codes);
+        const half* w8_scales = w8.scales;
+        syclex::nd_launch(q,
+                          sycl::nd_range<2>({static_cast<size_t>(m), static_cast<size_t>(kResWgs * kResSgPerWg * kSubGroup)},
+                                            {1, static_cast<size_t>(kResSgPerWg * kSubGroup)}),
+                          [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+            const sycl::sub_group sg = it.get_sub_group();
+            const int lane = static_cast<int>(sg.get_local_linear_id());
+            const auto mm = static_cast<int64_t>(it.get_group(0));
+            const int64_t sgid = static_cast<int64_t>(it.get_group(1)) * kResSgPerWg + sg.get_group_linear_id();
+            const int64_t nsg = static_cast<int64_t>(kResWgs) * kResSgPerWg;
+            const int64_t raw_cnt = static_cast<int64_t>(cnt[mm]);
+            if (raw_cnt == 0 || raw_cnt > cap) return;
+            const float* xr = x + mm * k;
+            for (int64_t ci = sgid; ci < raw_cnt; ci += nsg) {
+                const int64_t j = cand[mm * cap + ci];
+                const int8_t* wr = w8_codes + j * k;
+                const half* sr = w8_scales + j * groups;
+                float acc = 0.0f;
+                for (int64_t k0 = static_cast<int64_t>(lane) * 16; k0 < k; k0 += kSubGroup * 16) {
+                    const float sc = static_cast<float>(sr[k0 >> 5]);
+                    const auto c = *reinterpret_cast<const sycl::vec<uint32_t, 4>*>(wr + k0);
+                    const auto* xp = reinterpret_cast<const sycl::vec<float, 4>*>(xr + k0);
+                    float dot = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t u = c[i];
+                        const sycl::vec<float, 4> xv = xp[i];
+                        dot = sycl::fma(static_cast<float>(static_cast<int8_t>(u & 0xFFu)), xv[0], dot);
+                        dot = sycl::fma(static_cast<float>(static_cast<int8_t>((u >> 8) & 0xFFu)), xv[1], dot);
+                        dot = sycl::fma(static_cast<float>(static_cast<int8_t>((u >> 16) & 0xFFu)), xv[2], dot);
+                        dot = sycl::fma(static_cast<float>(static_cast<int8_t>((u >> 24) & 0xFFu)), xv[3], dot);
+                    }
+                    acc = sycl::fma(sc, dot, acc);
+                }
+                acc = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (lane == 0) l8[mm * cap + ci] = acc;
+            }
+        });
+    }
+
+    // Stage 4: Certified argmax reduction
     syclex::nd_launch(q, sycl::nd_range<1>(static_cast<size_t>(m * 256), 256), [=](sycl::nd_item<1> it) {
         const auto mm = static_cast<int64_t>(it.get_group(0));
         const auto lid = static_cast<int64_t>(it.get_local_id(0));
+        const int64_t raw_cnt = static_cast<int64_t>(cnt[mm]);
+        const bool cert = raw_cnt > 0 && raw_cnt <= cap;
         uint64_t best = 0;
-        for (int64_t c = lid; c < kRescored; c += 256) {
-            const uint64_t key = pick_key(l8[mm * kRescored + c], top_i[mm * kTwoStageTop + c]);
-            best = key > best ? key : best;
+        if (cert) {
+            for (int64_t c = lid; c < raw_cnt; c += 256) {
+                const uint64_t key = pick_key(l8[mm * cap + c], cand[mm * cap + c]);
+                if (key > best) best = key;
+            }
+            best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<uint64_t>());
         }
-        best = sycl::reduce_over_group(it.get_group(), best, sycl::maximum<uint64_t>());
-        if (lid != 0) return;
-        const int64_t at = static_cast<int64_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
-        const auto o = static_cast<uint32_t>(best >> 32);  // the value's bits back from its order
-        const float value = sycl::bit_cast<float>((o & 0x80000000u) != 0 ? (o & 0x7FFFFFFFu) : ~o);
-        values[mm] = value;
-        indices[mm] = static_cast<int32_t>(at);
-        ok[mm] = value > top_v[mm * kTwoStageTop + kRescored] ? 1 : 0;  // above every other column's bound
+        if (lid == 0) {
+            if (cert) {
+                values[mm] = from_ordered_f32(static_cast<uint32_t>(best >> 32));
+                indices[mm] = static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(best));
+                ok[mm] = 1;
+            } else {
+                values[mm] = 0.0f;
+                indices[mm] = 0;
+                ok[mm] = 0;
+            }
+        }
     });
 }
 

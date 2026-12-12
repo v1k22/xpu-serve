@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T15:32:50",
+  "generated_at": "2026-12-12T16:19:01",
   "device_profile": "arc-pro-b60",
   "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
   "ceilings": {
@@ -192,8 +192,8 @@
       "best_throughput": 285.51,
       "best_source": "ref_tuned",
       "ref_tuned_us": 1122.261,
-      "xpu_serve_us": 1185.995,
-      "xpu_serve_throughput": 270.16
+      "xpu_serve_us": 900.909,
+      "xpu_serve_throughput": 355.65
     }
   },
   "models": [

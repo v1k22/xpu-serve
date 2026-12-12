@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T15:32:50 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
+- **Generated**: 2026-12-12T16:19:01 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -34,7 +34,7 @@
 | `k21_gdn_scan` | L3 | GB/s | 53276.92 us (1.3) | 11455.48 us (6.2) | 812.81 us (87.1) | **11455.48 us** (6.2) | — |
 | `k22_dflash_selector` | L2 | GB/s | 89.42 us (13.3) | 21.25 us (55.8) | 29.28 us (40.5) | **21.25 us** (55.8) | — |
 | `k23_xmx_gemv_verify` | L3 | GB/s | 1906.50 us (7.2) | 520.10 us (26.5) | 49.75 us (277.4) | **520.10 us** (26.5) | — |
-| `k24_two_stage_head` | L3 | GB/s | 2999.08 us (106.8) | 1122.26 us (285.5) | 1185.99 us (270.2) | **1122.26 us** (285.5) | [`openai/gpt-6.3-astra:high` (TB, 471.30 us)](champions/k24_two_stage_head/best_candidate.cpp) |
+| `k24_two_stage_head` | L3 | GB/s | 2999.08 us (106.8) | 1122.26 us (285.5) | 900.91 us (355.6) | **1122.26 us** (285.5) | [`openai/gpt-6.3-astra:high` (TB, 471.30 us)](champions/k24_two_stage_head/best_candidate.cpp) |
 
 ## Model Summary (Track A — Latest Run per Kernel)
 
