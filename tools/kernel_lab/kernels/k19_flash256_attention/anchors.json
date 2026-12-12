@@ -243,9 +243,9 @@
     "stage": "done",
     "compile_ok": true
   },
-  "xpu_serve_gmean_us": 1138.538,
-  "xpu_serve_gmean_throughput": 31.05,
-  "xpu_serve_max_jitter_pct": 43.28,
+  "xpu_serve_gmean_us": 895.575,
+  "xpu_serve_gmean_throughput": 39.47,
+  "xpu_serve_max_jitter_pct": 47.33,
   "xpu_serve": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "metric_kind": "tflops",
@@ -297,12 +297,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0001,
-        "max_rel": 2.932,
+        "max_rel": 1.9084,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 104.4459,
-        "jitter_pct": 32.6474,
-        "throughput": 20.6009
+        "us": 76.2816,
+        "jitter_pct": 16.0437,
+        "throughput": 28.207
       },
       {
         "tag": "qwen35_4b_t2048_fp16",
@@ -310,12 +310,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 2.3527,
+        "max_rel": 1.4009,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 986.5169,
-        "jitter_pct": 0.0445,
-        "throughput": 34.8464
+        "us": 817.559,
+        "jitter_pct": 0.4428,
+        "throughput": 42.0477
       },
       {
         "tag": "qwen4_35b_t2048_fp16",
@@ -323,12 +323,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0001,
-        "max_rel": 0.7277,
+        "max_rel": 1.4626,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1055.6486,
-        "jitter_pct": 14.8605,
-        "throughput": 32.5644
+        "us": 808.2276,
+        "jitter_pct": 0.393,
+        "throughput": 42.5332
       },
       {
         "tag": "qwen4_35b_chunk_n8k_i8",
@@ -336,12 +336,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 4.1232,
+        "max_rel": 2.6516,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 6958.7966,
-        "jitter_pct": 12.9628,
-        "throughput": 34.5656
+        "us": 5756.0918,
+        "jitter_pct": 22.0256,
+        "throughput": 41.7879
       },
       {
         "tag": "qwen38_27b_chunk_n4k",
@@ -349,12 +349,12 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 3.0321,
+        "max_rel": 1.9706,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 2527.4775,
-        "jitter_pct": 43.276,
-        "throughput": 35.6905
+        "us": 1985.6827,
+        "jitter_pct": 47.3318,
+        "throughput": 45.4287
       }
     ],
     "stage": "done",

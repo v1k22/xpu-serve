@@ -425,7 +425,7 @@ def _load_seed_code(kid: str, seed_from: str, spec: dict) -> tuple[str, str]:
         if ref_str:
             p = REPO_ROOT / ref_str
             if p.exists():
-                return p.read_text()[:32000], ref_str
+                return p.read_text()[:64000], ref_str
         p = kdir / "ref_tuned.cpp"
         return (p.read_text(), "ref_tuned.cpp (fallback)") if p.exists() else ("", "")
     return "", ""
