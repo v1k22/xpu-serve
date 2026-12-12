@@ -1,0 +1,120 @@
+{
+  "kernel": "k17_block_attention_d72",
+  "track": "B",
+  "run_id": "tb_k17_block_attention_d72_anthropic-claude-sonnet-5-5-high_20261212-065016",
+  "model": "anthropic/claude-sonnet-5-5:high",
+  "timestamp": "2026-12-12T07:01:12",
+  "gmean_us": 112.101,
+  "eval": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "stage": "done",
+    "compile_ok": true,
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_1cam_siglip",
+        "desc": "B=1,blk=256,H=16,D=72",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 1.8013,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_small_block64",
+        "desc": "B=2,blk=64,H=8,D=72",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 2.9515,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_block128_h16",
+        "desc": "B=2,blk=128,H=16,D=72",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.7071,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "pi05_siglip_2cam",
+        "desc": "B=2,blk=256,H=16,D=72",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.9302,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 59.5692,
+        "jitter_pct": 7.7878,
+        "throughput": 10.1391
+      },
+      {
+        "tag": "pi05_siglip_3cam",
+        "desc": "B=3,blk=256,H=16,D=72",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.7861,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 101.9824,
+        "jitter_pct": 7.2741,
+        "throughput": 8.8836
+      },
+      {
+        "tag": "pi05_siglip_4cam",
+        "desc": "B=4,blk=256,H=16,D=72",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.5908,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 97.5792,
+        "jitter_pct": 0.982,
+        "throughput": 12.3793
+      },
+      {
+        "tag": "pi05_siglip_6cam",
+        "desc": "B=6,blk=256,H=16,D=72",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.2455,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 148.5891,
+        "jitter_pct": 0.4114,
+        "throughput": 12.1943
+      },
+      {
+        "tag": "pi05_siglip_8cam",
+        "desc": "B=8,blk=256,H=16,D=72",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 3.631,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 200.9776,
+        "jitter_pct": 2.1856,
+        "throughput": 12.0208
+      }
+    ]
+  }
+}

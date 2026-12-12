@@ -1,0 +1,18 @@
+{
+  "id": "k18_adarmsnorm_gated_residual",
+  "name": "Fused Gated Residual + AdaRMSNorm (pi0.5 Action Expert)",
+  "level": 1,
+  "category": "residual",
+  "bottleneck": "memory_bw_fusion",
+  "entry_symbol": "launch_adarmsnorm_gated_residual",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/models/pi05/pi05_policy.cpp (adaptive_norm + gated residual) & src/backend/sycl/residual/sycl_norm.cpp",
+  "xpu_serve_sources": [
+    "src/backend/sycl/core/sycl_elementwise_ops.cpp",
+    "src/backend/sycl/residual/sycl_norm.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 1 single-pass fusion of timestep-gated residual update (h_out = h + o * gate) and adaptive RMSNorm to FP16 output (pi0.5 action expert & flow-matching DiTs)."
+}

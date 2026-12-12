@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T06:38:10",
+  "generated_at": "2026-12-12T07:07:02",
   "host": "b60-dgpu",
   "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
   "ceilings": {
@@ -130,6 +130,22 @@
       "ref_tuned_us": 3588.171,
       "xpu_serve_us": 323.652,
       "xpu_serve_throughput": 38.65
+    },
+    "k17_block_attention_d72": {
+      "best_us": 3037.732,
+      "best_throughput": 0.41,
+      "best_source": "ref_tuned",
+      "ref_tuned_us": 3037.732,
+      "xpu_serve_us": 65.067,
+      "xpu_serve_throughput": 19.01
+    },
+    "k18_adarmsnorm_gated_residual": {
+      "best_us": 32.964,
+      "best_throughput": 425.62,
+      "best_source": "ref_tuned",
+      "ref_tuned_us": 32.964,
+      "xpu_serve_us": 76.138,
+      "xpu_serve_throughput": 184.27
     }
   },
   "models": [
@@ -240,14 +256,14 @@
     },
     {
       "model": "anthropic/claude-sonnet-5-5:high",
-      "kernels_tested": 16,
+      "kernels_tested": 18,
       "compile_pct": 100.0,
       "correct_pct": 100.0,
       "fast_1_0_naive_pct": 100.0,
-      "fast_0_8_ref_pct": 43.8,
-      "fast_1_0_ref_pct": 12.5,
-      "mean_sota_score": 88.92,
-      "mean_anchor_score": 91.38,
+      "fast_0_8_ref_pct": 50.0,
+      "fast_1_0_ref_pct": 11.1,
+      "mean_sota_score": 89.27,
+      "mean_anchor_score": 91.46,
       "per_kernel": {
         "k01_rmsnorm_residual": {
           "run_id": "k01_rmsnorm_residual_anthropic-claude-sonnet-5-5-high_20261211-183149",
@@ -600,6 +616,50 @@
           "beats_ref": false,
           "beats_xpu_serve": false,
           "cost": 0.055525500000000005
+        },
+        "k17_block_attention_d72": {
+          "run_id": "k17_block_attention_d72_anthropic-claude-sonnet-5-5-high_20261212-064900",
+          "timestamp": "2026-12-12T06:50:16",
+          "kernel": "k17_block_attention_d72",
+          "level": 2,
+          "model": "anthropic/claude-sonnet-5-5:high",
+          "attempts_used": 2,
+          "max_attempts": 2,
+          "compile_ok": true,
+          "all_correct": true,
+          "gmean_us": 3713.86,
+          "gmean_throughput": 0.33,
+          "metric_unit": "TFLOPS",
+          "speedup_vs_naive": 2.47,
+          "ratio_vs_ref": 0.818,
+          "ratio_vs_xpu_serve": 0.018,
+          "anchor_score": 85.43,
+          "sota_score": 85.43,
+          "beats_ref": false,
+          "beats_xpu_serve": false,
+          "cost": 0.088981
+        },
+        "k18_adarmsnorm_gated_residual": {
+          "run_id": "k18_adarmsnorm_gated_residual_anthropic-claude-sonnet-5-5-high_20261212-064919",
+          "timestamp": "2026-12-12T06:50:28",
+          "kernel": "k18_adarmsnorm_gated_residual",
+          "level": 1,
+          "model": "anthropic/claude-sonnet-5-5:high",
+          "attempts_used": 2,
+          "max_attempts": 2,
+          "compile_ok": true,
+          "all_correct": true,
+          "gmean_us": 34.809,
+          "gmean_throughput": 403.05,
+          "metric_unit": "GB/s",
+          "speedup_vs_naive": 35.11,
+          "ratio_vs_ref": 0.947,
+          "ratio_vs_xpu_serve": 2.187,
+          "anchor_score": 98.79,
+          "sota_score": 98.79,
+          "beats_ref": false,
+          "beats_xpu_serve": true,
+          "cost": 0.09100350000000001
         }
       }
     },
@@ -2796,6 +2856,50 @@
       "beats_ref": false,
       "beats_xpu_serve": false,
       "cost": 0.055525500000000005
+    },
+    {
+      "run_id": "k17_block_attention_d72_anthropic-claude-sonnet-5-5-high_20261212-064900",
+      "timestamp": "2026-12-12T06:50:16",
+      "kernel": "k17_block_attention_d72",
+      "level": 2,
+      "model": "anthropic/claude-sonnet-5-5:high",
+      "attempts_used": 2,
+      "max_attempts": 2,
+      "compile_ok": true,
+      "all_correct": true,
+      "gmean_us": 3713.86,
+      "gmean_throughput": 0.33,
+      "metric_unit": "TFLOPS",
+      "speedup_vs_naive": 2.47,
+      "ratio_vs_ref": 0.818,
+      "ratio_vs_xpu_serve": 0.018,
+      "anchor_score": 85.43,
+      "sota_score": 85.43,
+      "beats_ref": false,
+      "beats_xpu_serve": false,
+      "cost": 0.088981
+    },
+    {
+      "run_id": "k18_adarmsnorm_gated_residual_anthropic-claude-sonnet-5-5-high_20261212-064919",
+      "timestamp": "2026-12-12T06:50:28",
+      "kernel": "k18_adarmsnorm_gated_residual",
+      "level": 1,
+      "model": "anthropic/claude-sonnet-5-5:high",
+      "attempts_used": 2,
+      "max_attempts": 2,
+      "compile_ok": true,
+      "all_correct": true,
+      "gmean_us": 34.809,
+      "gmean_throughput": 403.05,
+      "metric_unit": "GB/s",
+      "speedup_vs_naive": 35.11,
+      "ratio_vs_ref": 0.947,
+      "ratio_vs_xpu_serve": 2.187,
+      "anchor_score": 98.79,
+      "sota_score": 98.79,
+      "beats_ref": false,
+      "beats_xpu_serve": true,
+      "cost": 0.09100350000000001
     }
   ]
 }

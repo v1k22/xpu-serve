@@ -1,10 +1,10 @@
 {
   "kernel": "k07_w4a16_gemm",
-  "track": "A",
-  "run_id": "k07_w4a16_gemm_anthropic-claude-sonnet-5-5-high_20261211-211208",
+  "track": "B",
+  "run_id": "tb_k07_w4a16_gemm_anthropic-claude-sonnet-5-5-high_20261212-070142",
   "model": "anthropic/claude-sonnet-5-5:high",
-  "timestamp": "2026-12-11T21:14:01",
-  "gmean_us": 1351.647,
+  "timestamp": "2026-12-12T07:06:47",
+  "gmean_us": 513.197,
   "eval": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "stage": "done",
@@ -59,9 +59,9 @@
         "max_rel": 0.3866,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 536.8349,
-        "jitter_pct": 12.9727,
-        "throughput": 4.0003
+        "us": 140.7847,
+        "jitter_pct": 18.6809,
+        "throughput": 15.2537
       },
       {
         "tag": "prefill_m128_sym_g64",
@@ -72,9 +72,9 @@
         "max_rel": 0.0372,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 463.9569,
-        "jitter_pct": 0.2681,
-        "throughput": 9.2573
+        "us": 221.3052,
+        "jitter_pct": 0.3051,
+        "throughput": 19.4074
       },
       {
         "tag": "prefill_m512_g128",
@@ -85,9 +85,9 @@
         "max_rel": 0.0156,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1516.6063,
-        "jitter_pct": 0.3086,
-        "throughput": 11.3278
+        "us": 661.8372,
+        "jitter_pct": 0.2948,
+        "throughput": 25.9578
       },
       {
         "tag": "prefill_m1024_g128",
@@ -98,9 +98,9 @@
         "max_rel": 0.1065,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 3052.321,
-        "jitter_pct": 0.2516,
-        "throughput": 11.2569
+        "us": 1165.7283,
+        "jitter_pct": 0.39,
+        "throughput": 29.4749
       },
       {
         "tag": "mlp_m512_n11008_sym",
@@ -111,9 +111,9 @@
         "max_rel": 0.1699,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 3912.859,
-        "jitter_pct": 0.5499,
-        "throughput": 11.7998
+        "us": 1480.9016,
+        "jitter_pct": 0.2115,
+        "throughput": 31.1776
       }
     ]
   }

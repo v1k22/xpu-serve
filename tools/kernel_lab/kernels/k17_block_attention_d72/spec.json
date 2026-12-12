@@ -1,0 +1,17 @@
+{
+  "id": "k17_block_attention_d72",
+  "name": "SigLIP Multi-Camera Block Attention (block=256, H=16, D=72, pi0.5 Vision)",
+  "level": 2,
+  "category": "attention",
+  "bottleneck": "compute_slm_xmx",
+  "entry_symbol": "launch_block_attention_d72",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/attention/sycl_block_attention.cpp (block_attention_d72)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/attention/sycl_block_attention.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 2 non-causal block-diagonal self-attention at awkward non-power-of-2 head_dim=72 (pi0.5 SigLIP So400m multi-camera vision tower)."
+}

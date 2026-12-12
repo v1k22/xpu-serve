@@ -1,45 +1,32 @@
-# SYCL-Bench Scorecard: `k12_moe_grouped_gemm` (Level 3 — MoE Token-Expert Grouping + Grouped Q4 Expert GEMM (FP32 Out))
+# Track B (Kernel Lab) Optimization Report: `k12_moe_grouped_gemm`
 
-- **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
-- **Run ID**: `k12_moe_grouped_gemm_anthropic-claude-sonnet-5-5-high_20261211-212105` | **Date**: 2026-12-11T21:22:29 | **Track**: `A`
-- **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 197 TFLOPS)
-- **Attempts Used**: **1 / 2** *(first-try pass)*
-- **Compile**: PASS | **Correctness (8/8 shapes)**: PASS
-- **Total LLM Time**: 67.0s | **Tokens**: 4 in / 9611 out | **Cost**: $0.1016
+- **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k12_moe_grouped_gemm_anthropic-claude-sonnet-5-5-high_20261212-065331` | **Date**: 2026-12-12T07:03:19
+- **Seed**: `ref` | **XMX Header**: `True` | **Rounds**: 3/3
+- **Target `xpu-serve` Counterpart**: `src/backend/sycl/moe/sycl_expert_gemm.cpp (expert_gemm_quant)`
+- **Port Candidate**: No
+- **Promoted to `results/champions/k12_moe_grouped_gemm/`**: `False`
+- **Total LLM Time**: 544.2s | **Cost**: $0.8691
 
-## SOTA-Normalized Score: **80.02 / 100**
-*(Anchor Score vs `ref_tuned`: **80.02** | Current 100-pt Ceiling: `1002.22 us` from `ref_tuned`)*
+## Best Valid Result (Round 3)
 
-| Metric | Candidate | Naive Baseline (20 pts) | Tuned Ref (`ref_tuned`) |
-|---|---:|---:|---:|
-| Geometric Mean Latency (us) | **2775.52** | 59221.99 | 1002.22 |
-| Geometric Mean Throughput (TFLOPS) | **3.9** (2.0% peak) | 0.2 | 10.7 |
-| Speedup vs Naive | **21.34x** | 1.00x | 59.09x |
-| Efficiency vs Tuned Ref | **36.1%** | 1.7% | 100.0% |
+- **Latency**: **`539.37 us`** | **Throughput**: **`19.8 TFLOPS`** (10.1% HW peak)
+- **vs `ref_tuned`** (`1002.22 us`, `10.7 TFLOPS`): **`185.8%`** (Anchor Score `112.15`)
+- **vs Live `xpu-serve`** (`527.65 us`, `20.3 TFLOPS`): **`97.8%`**
 
-## Correctness Across All 8 Shapes (3 Hidden Edge + 5 Perf)
+## Optimization Trajectory
 
-| Shape Tag | Dimensions | Kind | Status | Max Abs Err | Max Rel Err |
-|---|---|---:|:---:|---:|---:|
-| `edge_small_affine_skew` | T=13,k=2,E=8,N=72,K=128,g=32 | edge | PASS | 0.00150 | 1.06880 |
-| `edge_sym_g64_skew` | T=19,k=3,E=12,N=96,K=256,g=64 | edge | PASS | 0.00080 | 0.57540 |
-| `edge_hot_experts` | T=37,k=2,E=4,N=128,K=128,g=128 | edge | PASS | 0.00200 | 1.95890 |
-| `moe_t256_e32_k4_g128` | T=256,k=4,E=32,N=1024,K=2048,g=128 | perf | PASS | 0.00560 | 2.59860 |
-| `moe_t512_e64_k4_sym` | T=512,k=4,E=64,N=1024,K=2048,g=128 | perf | PASS | 0.00290 | 2.80090 |
-| `moe_t256_e64_k8_g64` | T=256,k=8,E=64,N=1536,K=2048,g=64 | perf | PASS | 0.00610 | 5.41550 |
-| `moe_t512_e128_k8_sym` | T=512,k=8,E=128,N=1024,K=2048,g=128 | perf | PASS | 0.00230 | 8.40050 |
-| `moe_t1024_e32_k2_g128` | T=1024,k=2,E=32,N=2048,K=2048,g=128 | perf | PASS | 0.00640 | 6.28170 |
+| Round | Compile | Correct | gmean (us) | Throughput (TFLOPS) | % of Ref | Anchor Score | LLM (s) | Notes |
+|---:|:---:|:---:|---:|---:|---:|---:|---:|---|
+| 1 | PASS | PASS | 1132.98 | 9.4 | 88.5% | 97.59 | 53.8 | NEW BEST |
+| 2 | PASS | PASS | 1009.09 | 10.6 | 99.3% | 99.87 | 208.4 | NEW BEST |
+| 3 | PASS | PASS | 539.37 | 19.8 | 185.8% | 112.15 | 282.0 | NEW BEST |
 
-## Per-Shape Performance Breakdown
+## Best Candidate Per-Shape Breakdown
 
-| Shape Tag | Dimensions | Cand (us) | Jitter | Cand (TFLOPS) | % Peak | Naive (us) | Ref (us) | vs Naive | % of Ref |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `moe_t256_e32_k4_g128` | T=256,k=4,E=32,N=1024,K=2048,g=128 | **1250.52** | 13.17% | **3.4** | 1.7% | 23656.93 | 428.67 | 18.92x | 34.3% |
-| `moe_t512_e64_k4_sym` | T=512,k=4,E=64,N=1024,K=2048,g=128 | **2289.20** | 0.66% | **3.8** | 1.9% | 46972.22 | 786.71 | 20.52x | 34.4% |
-| `moe_t256_e64_k8_g64` | T=256,k=8,E=64,N=1536,K=2048,g=64 | **3433.19** | 0.21% | **3.8** | 1.9% | 74445.99 | 1500.20 | 21.68x | 43.7% |
-| `moe_t512_e128_k8_sym` | T=512,k=8,E=128,N=1024,K=2048,g=128 | **4339.93** | 0.38% | **4.0** | 2.0% | 93744.81 | 1531.45 | 21.60x | 35.3% |
-| `moe_t1024_e32_k2_g128` | T=1024,k=2,E=32,N=2048,K=2048,g=128 | **3861.59** | 2.38% | **4.5** | 2.3% | 93934.88 | 1305.07 | 24.33x | 33.8% |
-
-## Attempt Log
-
-- **Attempt 1**: LLM `67.0s` (`9611` out tok), compile=`True`, correct=`True`
+| Shape Tag | Dimensions | Best (us) | Jitter | Best (TFLOPS) | % Peak | Ref (us) | % of Ref |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `moe_t256_e32_k4_g128` | T=256,k=4,E=32,N=1024,K=2048,g=128 | **273.68** | 1.87% | **15.7** | 8.0% | 428.67 | 156.6% |
+| `moe_t512_e64_k4_sym` | T=512,k=4,E=64,N=1024,K=2048,g=128 | **426.63** | 2.10% | **20.1** | 10.2% | 786.71 | 184.4% |
+| `moe_t256_e64_k8_g64` | T=256,k=8,E=64,N=1536,K=2048,g=64 | **710.36** | 6.72% | **18.1** | 9.2% | 1500.20 | 211.2% |
+| `moe_t512_e128_k8_sym` | T=512,k=8,E=128,N=1024,K=2048,g=128 | **809.40** | 0.08% | **21.2** | 10.8% | 1531.45 | 189.2% |
+| `moe_t1024_e32_k2_g128` | T=1024,k=2,E=32,N=2048,K=2048,g=128 | **679.93** | 39.29% | **25.3** | 12.8% | 1305.07 | 191.9% |
