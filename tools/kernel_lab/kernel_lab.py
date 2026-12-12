@@ -46,9 +46,15 @@ def cmd_list(args):
 def cmd_calibrate(args):
     if args.all:
         for s in discover_kernels():
-            calibrate_one(s["id"], args.host, args.container, args.gpu, with_xpu_serve=args.with_xpu_serve)
+            calibrate_one(
+                s["id"], args.host, args.container, args.gpu,
+                with_xpu_serve=args.with_xpu_serve, xpu_serve_only=args.xpu_serve_only,
+            )
     elif args.kernel:
-        calibrate_one(args.kernel, args.host, args.container, args.gpu, with_xpu_serve=args.with_xpu_serve)
+        calibrate_one(
+            args.kernel, args.host, args.container, args.gpu,
+            with_xpu_serve=args.with_xpu_serve, xpu_serve_only=args.xpu_serve_only,
+        )
     else:
         sys.exit("Specify a kernel ID or --all.")
 
@@ -85,6 +91,7 @@ def main():
     pc.add_argument("kernel", nargs="?", default=None, help="Kernel ID (e.g. k01 or k01_rmsnorm_residual)")
     pc.add_argument("--all", action="store_true", help="Calibrate all kernels")
     pc.add_argument("--with-xpu-serve", action="store_true", help="Also build & benchmark live xpu-serve ref_xpu_serve.cpp")
+    pc.add_argument("--xpu-serve-only", action="store_true", help="Update only live xpu-serve baseline in existing anchors.json")
     pc.add_argument("--host", default=DEFAULT_HOST)
     pc.add_argument("--container", default=None)
     pc.add_argument("--gpu", type=int, default=0)

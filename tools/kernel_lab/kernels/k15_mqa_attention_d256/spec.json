@@ -1,0 +1,17 @@
+{
+  "id": "k15_mqa_attention_d256",
+  "name": "Split-KV Multi-Query Attention (D=256, pi0.5 VLM & Action Expert)",
+  "level": 3,
+  "category": "attention",
+  "bottleneck": "compute_slm_xmx",
+  "entry_symbol": "launch_mqa_attention_d256",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/attention/sycl_mqa_attention.cpp (mqa_attention)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/attention/sycl_mqa_attention.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 non-causal D=256 MQA with two-part split KV cache (prefix + action tokens) and key padding bias, mirroring pi0.5 Gemma-2B VLM prefix and 300M action expert."
+}

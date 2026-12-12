@@ -1,45 +1,33 @@
-# SYCL-Bench Scorecard: `k09_gqa_decode_attention` (Level 2 — GQA Flash-Decoding Attention with Split-K (FP16 & INT8 KV Cache))
+# Track B (Kernel Lab) Optimization Report: `k09_gqa_decode_attention`
 
-- **Model**: `anthropic/claude-sonnet-5-5:high` (resolved: `anthropic/claude-sonnet-5-5`)
-- **Run ID**: `k09_gqa_decode_attention_anthropic-claude-sonnet-5-5-high_20261211-211842` | **Date**: 2026-12-11T21:21:05 | **Track**: `A`
-- **Device**: `Intel(R) Arc(TM) Pro B60 Graphics` (Peak: 456 GB/s)
-- **Attempts Used**: **1 / 2** *(first-try pass)*
-- **Compile**: PASS | **Correctness (8/8 shapes)**: PASS
-- **Total LLM Time**: 123.1s | **Tokens**: 4 in / 17876 out | **Cost**: $0.1842
+- **Model**: `anthropic/claude-sonnet-5-5:high` | **Campaign ID**: `tb_k09_gqa_decode_attention_anthropic-claude-sonnet-5-5-high_20261212-055900` | **Date**: 2026-12-12T06:14:17
+- **Seed**: `ref` | **XMX Header**: `False` | **Rounds**: 4/4
+- **Target `xpu-serve` Counterpart**: `src/backend/sycl/attention/sycl_attention_rows.cpp (attention_rows + attention_combine)`
+- **Port Candidate**: YES — **PORT CANDIDATE FOR `xpu-serve`**
+- **Promoted to `results/champions/k09_gqa_decode_attention/`**: `False`
+- **Total LLM Time**: 802.2s | **Cost**: $1.3156
 
-## SOTA-Normalized Score: **90.62 / 100**
-*(Anchor Score vs `ref_tuned`: **90.62** | Current 100-pt Ceiling: `539.99 us` from `ref_tuned`)*
+## Best Valid Result (Round 4)
 
-| Metric | Candidate | Naive Baseline (20 pts) | Tuned Ref (`ref_tuned`) |
-|---|---:|---:|---:|
-| Geometric Mean Latency (us) | **855.19** | 27199.99 | 539.99 |
-| Geometric Mean Throughput (GB/s) | **69.3** (15.2% peak) | 2.2 | 109.8 |
-| Speedup vs Naive | **31.81x** | 1.00x | 50.37x |
-| Efficiency vs Tuned Ref | **63.1%** | 2.0% | 100.0% |
+- **Latency**: **`303.95 us`** | **Throughput**: **`195.0 GB/s`** (42.8% HW peak)
+- **vs `ref_tuned`** (`539.99 us`, `109.8 GB/s`): **`177.7%`** (Anchor Score `111.73`)
+- **vs Live `xpu-serve`** (`664.11 us`, `89.2 GB/s`): **`218.5%`**
 
-## Correctness Across All 8 Shapes (3 Hidden Edge + 5 Perf)
+## Optimization Trajectory
 
-| Shape Tag | Dimensions | Kind | Status | Max Abs Err | Max Rel Err |
-|---|---|---:|:---:|---:|---:|
-| `edge_t1_fp16_d64_oddn` | T=1,Hq=6,Hkv=2,D=64,N=137,FP16 | edge | PASS | 0.00000 | 0.00030 |
-| `edge_t3_i8_d128_oddn` | T=3,Hq=8,Hkv=2,D=128,N=259,I8 | edge | PASS | 0.00000 | 0.00040 |
-| `edge_t2_fp16_d96_full` | T=2,Hq=4,Hkv=4,D=96,N=193,FP16 | edge | PASS | 0.00000 | 0.00000 |
-| `decode_t1_fp16_n16k` | T=1,Hq=32,Hkv=8,D=128,N=16384,FP16 | perf | PASS | 0.00000 | 0.00030 |
-| `decode_t1_fp16_n32k` | T=1,Hq=32,Hkv=4,D=128,N=32768,FP16 | perf | PASS | 0.00000 | 0.00010 |
-| `decode_t1_i8_n32k` | T=1,Hq=32,Hkv=8,D=128,N=32768,I8 | perf | PASS | 0.00000 | 0.00030 |
-| `verify_t4_fp16_n16k` | T=4,Hq=32,Hkv=8,D=128,N=16384,FP16 | perf | PASS | 0.00000 | 0.00040 |
-| `verify_t8_i8_n16k` | T=8,Hq=32,Hkv=8,D=128,N=16384,I8 | perf | PASS | 0.00000 | 0.00280 |
+| Round | Compile | Correct | gmean (us) | Throughput (GB/s) | % of Ref | Anchor Score | LLM (s) | Notes |
+|---:|:---:|:---:|---:|---:|---:|---:|---:|---|
+| 1 | PASS | PASS | 359.00 | 165.1 | 150.4% | 108.33 | 237.9 | NEW BEST |
+| 2 | PASS | PASS | 396.99 | 149.3 | 136.0% | 106.28 | 297.8 |  |
+| 3 | PASS | PASS | 361.16 | 164.1 | 149.5% | 108.21 | 91.3 |  |
+| 4 | PASS | PASS | 303.95 | 195.0 | 177.7% | 111.73 | 175.2 | NEW BEST |
 
-## Per-Shape Performance Breakdown
+## Best Candidate Per-Shape Breakdown
 
-| Shape Tag | Dimensions | Cand (us) | Jitter | Cand (GB/s) | % Peak | Naive (us) | Ref (us) | vs Naive | % of Ref |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `decode_t1_fp16_n16k` | T=1,Hq=32,Hkv=8,D=128,N=16384,FP16 | **453.46** | 78.17% | **148.1** | 32.5% | 20117.68 | 245.87 | 44.36x | 54.2% |
-| `decode_t1_fp16_n32k` | T=1,Hq=32,Hkv=4,D=128,N=32768,FP16 | **680.93** | 29.29% | **98.6** | 21.6% | 40154.13 | 388.36 | 58.97x | 57.0% |
-| `decode_t1_i8_n32k` | T=1,Hq=32,Hkv=8,D=128,N=32768,I8 | **623.18** | 20.68% | **111.1** | 24.4% | 42711.57 | 402.41 | 68.54x | 64.6% |
-| `verify_t4_fp16_n16k` | T=4,Hq=32,Hkv=8,D=128,N=16384,FP16 | **1237.66** | 14.01% | **54.3** | 11.9% | 20225.35 | 766.56 | 16.34x | 61.9% |
-| `verify_t8_i8_n16k` | T=8,Hq=32,Hkv=8,D=128,N=16384,I8 | **1920.66** | 0.11% | **18.1** | 4.0% | 21335.07 | 1558.71 | 11.11x | 81.2% |
-
-## Attempt Log
-
-- **Attempt 1**: LLM `123.1s` (`17876` out tok), compile=`True`, correct=`True`
+| Shape Tag | Dimensions | Best (us) | Jitter | Best (GB/s) | % Peak | Ref (us) | % of Ref |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `decode_t1_fp16_n16k` | T=1,Hq=32,Hkv=8,D=128,N=16384,FP16 | **208.58** | 90.74% | **321.9** | 70.6% | 245.87 | 117.9% |
+| `decode_t1_fp16_n32k` | T=1,Hq=32,Hkv=4,D=128,N=32768,FP16 | **233.83** | 19.43% | **287.1** | 63.0% | 388.36 | 166.1% |
+| `decode_t1_i8_n32k` | T=1,Hq=32,Hkv=8,D=128,N=32768,I8 | **286.48** | 18.95% | **241.7** | 53.0% | 402.41 | 140.5% |
+| `verify_t4_fp16_n16k` | T=4,Hq=32,Hkv=8,D=128,N=16384,FP16 | **298.17** | 54.56% | **225.5** | 49.5% | 766.56 | 257.1% |
+| `verify_t8_i8_n16k` | T=8,Hq=32,Hkv=8,D=128,N=16384,I8 | **622.69** | 19.04% | **56.0** | 12.3% | 1558.71 | 250.3% |

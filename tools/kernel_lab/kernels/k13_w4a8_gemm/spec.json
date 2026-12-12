@@ -10,5 +10,15 @@
   "peak_field": "peak_int8_tops",
   "xpu_serve_ref": "src/backend/sycl/gemm/sycl_w4a8_gemm.cpp (w4a8_gemm)",
   "compile_flags": [],
-  "notes": "Level 3 online per-(row, group) symmetric INT8 activation quantization + W4A8 quantized GEMM using Xe2 INT8 XMX joint_matrix."
+  "notes": "Level 3 online per-(row, group) symmetric INT8 activation quantization + W4A8 quantized GEMM using Xe2 INT8 XMX joint_matrix.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/gemm/sycl_w4a8_gemm.cpp",
+    "src/backend/sycl/gemm/sycl_quant_gemm.cpp",
+    "src/backend/sycl/gemm/sycl_gemv.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_kernels.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_layout.cpp",
+    "src/backend/sycl/moe/sycl_experts.cpp",
+    "src/tensor/block_format.cpp",
+    "src/backend/sycl/gemm/sycl_xmx_gemv.cpp"
+  ]
 }

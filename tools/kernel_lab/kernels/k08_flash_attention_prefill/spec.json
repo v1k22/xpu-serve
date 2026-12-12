@@ -10,5 +10,21 @@
   "peak_field": "peak_fp16_tflops",
   "xpu_serve_ref": "src/backend/sycl/attention/sycl_flash_attention.cpp (flash_attention)",
   "compile_flags": [],
-  "notes": "Level 2 fused causal/full GQA FlashAttention with prefix cache support (N >= T), online softmax, and Xe2 XMX joint_matrix."
+  "notes": "Level 2 fused causal/full GQA FlashAttention with prefix cache support (N >= T), online softmax, and Xe2 XMX joint_matrix.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/attention/sycl_flash_attention.cpp",
+    "src/backend/sycl/attention/sycl_long_attention.cpp",
+    "src/backend/sycl/attention/sycl_attention_rows.cpp",
+    "src/quant/kv_format.cpp",
+    "src/quant/kv_turbo.cpp",
+    "src/quant/quant.cpp",
+    "src/util/half.cpp",
+    "src/tensor/tensor.cpp",
+    "src/tensor/block_format.cpp",
+    "src/util/parallel.cpp",
+    "src/tensor/dtype.cpp",
+    "src/quant/block_decode.cpp",
+    "src/quant/fp8.cpp",
+    "src/backend/sycl/attention/sycl_kv_cache.cpp"
+  ]
 }

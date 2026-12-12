@@ -10,5 +10,14 @@
   "peak_field": "peak_gbs",
   "xpu_serve_ref": "src/backend/sycl/gemm/sycl_gemv.cpp & sycl_gemv_rows.h (gemv_quant)",
   "compile_flags": [],
-  "notes": "Level 2 decode/spec-verify W4A16 GEMV (M=1..8, group=32/64/128, affine & symmetric Q4) matching xpu-serve's exact QuantWeight nibble layout."
+  "notes": "Level 2 decode/spec-verify W4A16 GEMV (M=1..8, group=32/64/128, affine & symmetric Q4) matching xpu-serve's exact QuantWeight nibble layout.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/gemm/sycl_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_xmx_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_quant_gemm.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_kernels.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_layout.cpp",
+    "src/backend/sycl/moe/sycl_experts.cpp",
+    "src/tensor/block_format.cpp"
+  ]
 }

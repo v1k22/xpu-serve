@@ -244,8 +244,21 @@ def eval_live_xpu_serve_ref(
         "-C", str(REPO_ROOT),
         "--exclude=build*", "--exclude=.git", "--exclude=out",
         "src",
+        "third_party/ggml",
         f"tools/kernel_lab/kernels/{kid}/ref_xpu_serve.cpp",
     ], timeout=120, check=True)
+
+    # Compute a deterministic content hash over `src/` + compile_flags so object files
+    # in `/bench/xpu_serve_live_cache/<tree_sha>/` can be safely reused across kernels
+    # without recompiling shared SYCL translation units on every calibration.
+    h = hashlib.sha256()
+    flags_str = " ".join(spec.get("compile_flags") or [])
+    h.update(flags_str.encode("utf-8"))
+    for p in sorted((REPO_ROOT / "src").rglob("*")):
+        if p.is_file():
+            h.update(str(p.relative_to(REPO_ROOT)).encode("utf-8"))
+            h.update(p.read_bytes())
+    tree_sha = h.hexdigest()[:16]
 
     remote_tar = f"/tmp/xs_klab_live_{os.getpid()}.tar.gz"
     try:
@@ -256,25 +269,53 @@ def eval_live_xpu_serve_ref(
         except OSError:
             pass
 
-    flags_str = " ".join(spec.get("compile_flags") or [])
     srcs_str = " ".join(xs_srcs)
     script = f"""#!/usr/bin/env bash
 set -euo pipefail
 docker cp {remote_tar} {container}:/bench/xs_live.tar.gz
 rm -f {remote_tar}
 
-docker exec {container} bash -lc '
+docker exec -i {container} bash -s <<'INNER_EOF'
 set -euo pipefail
 rm -rf /bench/xpu_serve_live && mkdir -p /bench/xpu_serve_live
 tar -xzf /bench/xs_live.tar.gz -C /bench/xpu_serve_live
 rm -f /bench/xs_live.tar.gz
 cd /bench/xpu_serve_live
-timeout -k 5 120 env ONEAPI_DEVICE_SELECTOR={selector} xs-env \
-  icpx -fsycl -O2 -std=c++20 {flags_str} -Wno-deprecated-declarations \
-  -I/bench/xpu_serve_live/src -I/bench/kernels/{kid} \
-  tools/kernel_lab/kernels/{kid}/ref_xpu_serve.cpp {srcs_str} \
+
+OBJ_DIR="/bench/xpu_serve_live_cache/{tree_sha}"
+mkdir -p "$OBJ_DIR"
+for old in /bench/xpu_serve_live_cache/*; do
+  if [ -d "$old" ] && [ "$old" != "$OBJ_DIR" ]; then rm -rf "$old"; fi
+done
+
+OBJS=""
+PIDS=()
+for s in {srcs_str}; do
+  o="$OBJ_DIR/$(echo "$s" | tr "/." "__").o"
+  OBJS="$OBJS $o"
+  if [ ! -f "$o" ]; then
+    (
+      timeout -k 5 180 env ONEAPI_DEVICE_SELECTOR={selector} xs-env \
+        icpx -fsycl -O2 -std=c++20 {flags_str} -Wno-deprecated-declarations -Wno-psabi \
+        -I/bench/xpu_serve_live/src -I/bench/xpu_serve_live/third_party -c "$s" -o "$o.tmp.$$"
+      mv -f "$o.tmp.$$" "$o"
+    ) &
+    PIDS+=($!)
+  fi
+done
+
+if [ "${{#PIDS[@]}}" -gt 0 ]; then
+  for pid in "${{PIDS[@]}}"; do
+    wait "$pid"
+  done
+fi
+
+timeout -k 5 180 env ONEAPI_DEVICE_SELECTOR={selector} xs-env \
+  icpx -fsycl -O2 -std=c++20 {flags_str} -Wno-deprecated-declarations -Wno-psabi \
+  -I/bench/xpu_serve_live/src -I/bench/xpu_serve_live/third_party -I/bench/kernels/{kid} \
+  tools/kernel_lab/kernels/{kid}/ref_xpu_serve.cpp $OBJS \
   /bench/kernels/{kid}/harness.o -o /bench/xpu_serve_live/runner_{kid}
-'
+INNER_EOF
 
 set +e
 RUN_OUT=$(flock -w 180 {lock_file} docker exec {container} bash -lc "
@@ -286,7 +327,7 @@ echo "===LIVE_XS_OUTPUT==="
 echo "$RUN_OUT"
 exit $RUN_RC
 """
-    res = remote_exec_script(host, script, timeout=300)
+    res = remote_exec_script(host, script, timeout=420)
     out = res["stdout"]
     m = re.search(r"SYCL_BENCH_JSON:(\{.*\})", out)
     if not m:

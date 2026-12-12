@@ -10,5 +10,20 @@
   "peak_field": "peak_gbs",
   "xpu_serve_ref": "src/backend/sycl/attention/sycl_attention_rows.cpp (attention_rows + attention_combine)",
   "compile_flags": [],
-  "notes": "Level 2 long-context GQA decode & speculative-verify attention supporting FP16 and per-row INT8 KV caches with split-K flash-decoding."
+  "notes": "Level 2 long-context GQA decode & speculative-verify attention supporting FP16 and per-row INT8 KV caches with split-K flash-decoding.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/attention/sycl_attention_rows.cpp",
+    "src/backend/sycl/attention/sycl_flash_attention.cpp",
+    "src/quant/kv_format.cpp",
+    "src/quant/kv_turbo.cpp",
+    "src/quant/quant.cpp",
+    "src/util/half.cpp",
+    "src/tensor/tensor.cpp",
+    "src/tensor/block_format.cpp",
+    "src/util/parallel.cpp",
+    "src/tensor/dtype.cpp",
+    "src/quant/block_decode.cpp",
+    "src/quant/fp8.cpp",
+    "src/backend/sycl/attention/sycl_kv_cache.cpp"
+  ]
 }

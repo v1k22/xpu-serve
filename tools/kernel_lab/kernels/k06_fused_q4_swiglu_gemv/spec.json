@@ -10,5 +10,14 @@
   "peak_field": "peak_gbs",
   "xpu_serve_ref": "src/backend/sycl/gemm/sycl_gemv.cpp (gemv_quant_glu) & sycl_xmx_gemv.cpp (gemv_quant_xmx_glu)",
   "compile_flags": [],
-  "notes": "Level 2 fused MLP gate+up Q4 GEMV + SwiGLU activation: y = silu(x @ dequant(Wg)^T) * (x @ dequant(Wu)^T) with zero intermediate global write."
+  "notes": "Level 2 fused MLP gate+up Q4 GEMV + SwiGLU activation: y = silu(x @ dequant(Wg)^T) * (x @ dequant(Wu)^T) with zero intermediate global write.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/gemm/sycl_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_xmx_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_quant_gemm.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_kernels.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_layout.cpp",
+    "src/backend/sycl/moe/sycl_experts.cpp",
+    "src/tensor/block_format.cpp"
+  ]
 }

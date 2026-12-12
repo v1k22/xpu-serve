@@ -79,6 +79,7 @@ def calibrate_one(
     container_override: str | None = None,
     gpu_id: int | None = None,
     with_xpu_serve: bool = False,
+    xpu_serve_only: bool = False,
 ):
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
@@ -87,10 +88,33 @@ def calibrate_one(
     container = container_override or dev["container"]
     selector, lock_file = resolve_gpu(dev, gpu_id)
     unit = spec["metric_unit"]
+    ap = kdir / "anchors.json"
 
     print(f"[{kid}] Syncing & building harness on {host}:{container} ({selector})...")
     hstate = sync_and_build_harness(host, container, selector, kdir, spec)
     print(f"  Harness: {hstate}")
+
+    if xpu_serve_only:
+        if not ap.exists():
+            sys.exit(f"[{kid}] --xpu-serve-only requires an existing anchors.json (run calibrate without it first).")
+        if not spec.get("has_xpu_serve_adapter"):
+            print(f"[{kid}] Skipping live xpu-serve ref (no ref_xpu_serve.cpp adapter).")
+            return
+        anchors = json.loads(ap.read_text())
+        print(f"[{kid}] Building & benchmarking LIVE xpu-serve ref (xs_klab_ref_{kid}) on {host} ({selector})...")
+        xs_ev = eval_live_xpu_serve_ref(host, container, selector, lock_file, kid, spec)
+        if not xs_ev.get("all_correct"):
+            sys.exit(f"Live xpu-serve ref FAILED for {kid}:\n{json.dumps(xs_ev, indent=2)}")
+        xs_us, xs_tp, xs_jit = extract_timed_gmean(xs_ev)
+        anchors["xpu_serve_gmean_us"] = round(xs_us, 3)
+        anchors["xpu_serve_gmean_throughput"] = round(xs_tp, 2)
+        anchors["xpu_serve_max_jitter_pct"] = round(xs_jit, 2)
+        anchors["xpu_serve"] = xs_ev
+        ap.write_text(json.dumps(anchors, indent=2) + "\n")
+        print(f"  Live xpu-serve: gmean {xs_us:.2f} us | {xs_tp:.1f} {unit} (max jitter {xs_jit:.2f}%)")
+        for s in [x for x in xs_ev["shapes"] if x.get("timed")]:
+            print(f"    {s['tag']:26s}: {s['us']:8.2f}us ({shape_throughput(s):6.1f} {unit}, jit={s.get('jitter_pct', 0.0):.2f}%)")
+        return
 
     print(f"[{kid}] Evaluating ref_naive.cpp on {host} ({selector})...")
     naive = eval_cpp_on_remote(host, container, selector, lock_file, kdir, spec, kdir / "ref_naive.cpp", f"cal_{kid}_naive_{int(time.time())}")

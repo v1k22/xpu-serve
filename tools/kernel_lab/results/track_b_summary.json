@@ -14,5 +14,37 @@
     "is_port_candidate": true,
     "promoted_champion": true,
     "cost": 0.0756
+  },
+  {
+    "run_id": "tb_k08_flash_attention_prefill_anthropic-claude-sonnet-5-5-high_20261212-055923",
+    "timestamp": "2026-12-12T06:10:07",
+    "kernel": "k08_flash_attention_prefill",
+    "model": "anthropic/claude-sonnet-5-5:high",
+    "seed_from": "ref",
+    "xmx_header": true,
+    "rounds": 3,
+    "best_round": 3,
+    "best_gmean_us": 467.401,
+    "best_throughput": 17.91,
+    "ratio_vs_ref": 4.325,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 0.9543
+  },
+  {
+    "run_id": "tb_k09_gqa_decode_attention_anthropic-claude-sonnet-5-5-high_20261212-055900",
+    "timestamp": "2026-12-12T06:14:17",
+    "kernel": "k09_gqa_decode_attention",
+    "model": "anthropic/claude-sonnet-5-5:high",
+    "seed_from": "ref",
+    "xmx_header": false,
+    "rounds": 4,
+    "best_round": 4,
+    "best_gmean_us": 303.947,
+    "best_throughput": 195.02,
+    "ratio_vs_ref": 1.777,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 1.3156
   }
 ]

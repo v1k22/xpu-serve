@@ -242,5 +242,122 @@
     ],
     "stage": "done",
     "compile_ok": true
+  },
+  "xpu_serve_gmean_us": 806.315,
+  "xpu_serve_gmean_throughput": 10.38,
+  "xpu_serve_max_jitter_pct": 31.51,
+  "xpu_serve": {
+    "device": "Intel(R) Arc(TM) Pro B60 Graphics",
+    "metric_kind": "tflops",
+    "metric_unit": "TFLOPS",
+    "all_correct": true,
+    "shapes": [
+      {
+        "tag": "edge_odd_causal_gqa",
+        "desc": "T=19,N=37,Hq=6,Hkv=2,D=64,causal",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 6.1901,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_noncausal_d96",
+        "desc": "T=23,N=29,Hq=4,Hkv=4,D=96,full",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 14.0525,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "edge_tiny_mqa_d128",
+        "desc": "T=7,N=13,Hq=8,Hkv=1,D=128,causal",
+        "timed": false,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 1.1217,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 0.0,
+        "jitter_pct": 0.0,
+        "throughput": 0.0
+      },
+      {
+        "tag": "prefill_t512_d64",
+        "desc": "T=512,N=512,Hq=32,Hkv=8,D=64,causal",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 0.3784,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 256.1008,
+        "jitter_pct": 31.507,
+        "throughput": 4.2008
+      },
+      {
+        "tag": "prefill_t1024_d128",
+        "desc": "T=1024,N=1024,Hq=32,Hkv=8,D=128,causal",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0001,
+        "max_rel": 0.8591,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 940.0398,
+        "jitter_pct": 13.0511,
+        "throughput": 9.1468
+      },
+      {
+        "tag": "prefill_t2048_d128",
+        "desc": "T=2048,N=2048,Hq=32,Hkv=8,D=128,causal",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 2.2409,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 3106.7147,
+        "jitter_pct": 19.6599,
+        "throughput": 11.0652
+      },
+      {
+        "tag": "chunked_t512_n2048",
+        "desc": "T=512,N=2048,Hq=32,Hkv=4,D=128,causal",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.2273,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 1483.7949,
+        "jitter_pct": 4.8283,
+        "throughput": 10.1339
+      },
+      {
+        "tag": "full_t1024_noncausal",
+        "desc": "T=1024,N=1024,Hq=16,Hkv=16,D=128,full",
+        "timed": true,
+        "ok": true,
+        "max_abs": 0.0,
+        "max_rel": 0.8885,
+        "bad_count": 0,
+        "fail_msg": "",
+        "us": 307.1074,
+        "jitter_pct": 0.2703,
+        "throughput": 27.9705
+      }
+    ],
+    "stage": "done",
+    "compile_ok": true
   }
 }

@@ -10,5 +10,17 @@
   "peak_field": "peak_gbs",
   "xpu_serve_ref": "src/backend/sycl/residual/sycl_gated_residual.cpp (gated_write_norm)",
   "compile_flags": [],
-  "notes": "Level 3 fused multi-stream residual update (r_out = r + gain*sigmoid(scale*v)*y) and per-stream RMSNorm to FP16 output."
+  "notes": "Level 3 fused multi-stream residual update (r_out = r + gain*sigmoid(scale*v)*y) and per-stream RMSNorm to FP16 output.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/residual/sycl_gated_residual.cpp",
+    "src/backend/sycl/residual/sycl_hyper_connections.cpp",
+    "src/backend/sycl/residual/sycl_norm.cpp",
+    "src/backend/sycl/gemm/sycl_gemv.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_kernels.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_layout.cpp",
+    "src/backend/sycl/moe/sycl_experts.cpp",
+    "src/tensor/block_format.cpp",
+    "src/backend/sycl/gemm/sycl_xmx_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_quant_gemm.cpp"
+  ]
 }

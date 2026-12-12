@@ -10,5 +10,15 @@
   "peak_field": "peak_fp16_tflops",
   "xpu_serve_ref": "src/backend/sycl/moe/sycl_expert_gemm.cpp (expert_gemm_quant)",
   "compile_flags": [],
-  "notes": "Level 3 MoE token-to-expert routing/grouping + grouped W4A16 expert GEMM over a Q4 expert bank [E, N, K/2] with zero float atomics."
+  "notes": "Level 3 MoE token-to-expert routing/grouping + grouped W4A16 expert GEMM over a Q4 expert bank [E, N, K/2] with zero float atomics.",
+  "xpu_serve_sources": [
+    "src/backend/sycl/moe/sycl_expert_gemm.cpp",
+    "src/backend/sycl/moe/sycl_experts.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_kernels.cpp",
+    "src/backend/sycl/gemm/block/sycl_block_layout.cpp",
+    "src/tensor/block_format.cpp",
+    "src/backend/sycl/gemm/sycl_xmx_gemv.cpp",
+    "src/backend/sycl/gemm/sycl_quant_gemm.cpp",
+    "src/backend/sycl/gemm/sycl_gemv.cpp"
+  ]
 }
