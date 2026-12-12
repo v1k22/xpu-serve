@@ -13,24 +13,15 @@ namespace intelex = sycl::ext::intel::experimental;
 typedef _Float16 h2_t __attribute__((ext_vector_type(2)));
 
 constexpr int kSg = 16;
-constexpr int kPassRows = 32;
-constexpr int kMt = 4;                 // 4 x 8 rows
-constexpr int kNt = 2;                 // 2 x 16 cols per sub-group
-constexpr int kSgN = kNt * kSg;        // 32 cols per sub-group
-constexpr int kSgPerWg = 4;
-constexpr int kWgN = kSgN * kSgPerWg;  // 128 cols per work-group
+constexpr int kPassRows = 64;
+constexpr int kSgPerWg = 8;
+constexpr int kWgN = kSg * kSgPerWg;   // 128 cols per work-group
 constexpr int kChunk = 32;
-constexpr int kNChunks = 2;
-constexpr int kBk = kChunk * kNChunks; // 64
+constexpr int kNChunks = 4;
+constexpr int kBk = kChunk * kNChunks; // 128
 constexpr int kScanItems = 512;
 
 size_t align64(size_t v) { return (v + 63u) & ~size_t(63u); }
-
-int log2_pow2(int g) {
-    int s = 0;
-    while ((1 << s) < g) ++s;
-    return s;
-}
 
 void launch_group_pairs(
     sycl::queue& q,
@@ -90,8 +81,7 @@ void launch_group_pairs(
     });
 }
 
-// Gather x rows into FP16, with K permuted inside each 8-block:
-// stored[2j+h] = orig[j+4h]  (so nibble pairs (j, j+4) form one VNNI dword).
+// Gather x rows into FP16, K permuted inside each 8-block: stored[2j+h] = orig[j+4h]
 void launch_gather_x_fp16(
     sycl::queue& q,
     const float* __restrict__ x,
@@ -125,51 +115,52 @@ void launch_gather_x_fp16(
         });
 }
 
-// word (8 nibbles) -> 4 dwords; dword j = half2{nibble j, nibble j+4} dequantized.
-inline void dequant_word(uint32_t w, h2_t s2, h2_t b2, uint32_t* o) {
-    const uint32_t M = 0x64006400u;
-    const uint32_t m = 0x000F000Fu;
-    const h2_t k1024 = {static_cast<_Float16>(1024.0f), static_cast<_Float16>(1024.0f)};
-    const uint32_t u0 = (w & m) | M;
-    const uint32_t u1 = ((w >> 4) & m) | M;
-    const uint32_t u2 = ((w >> 8) & m) | M;
-    const uint32_t u3 = ((w >> 12) & m) | M;
-    const h2_t v0 = (__builtin_bit_cast(h2_t, u0) - k1024) * s2 + b2;
-    const h2_t v1 = (__builtin_bit_cast(h2_t, u1) - k1024) * s2 + b2;
-    const h2_t v2 = (__builtin_bit_cast(h2_t, u2) - k1024) * s2 + b2;
-    const h2_t v3 = (__builtin_bit_cast(h2_t, u3) - k1024) * s2 + b2;
+template <int J>
+inline uint32_t nib_to_h2(uint32_t w) {
+    constexpr int sh = 6 - 4 * J;
+    uint32_t t;
+    if constexpr (sh >= 0) t = w << sh;
+    else t = w >> (-sh);
+    return (t & 0x03C003C0u) | 0x3C003C00u;
+}
+
+inline void dequant_word(uint32_t w, h2_t s2, h2_t c2, uint32_t* o) {
+    const h2_t v0 = __builtin_bit_cast(h2_t, nib_to_h2<0>(w)) * s2 + c2;
+    const h2_t v1 = __builtin_bit_cast(h2_t, nib_to_h2<1>(w)) * s2 + c2;
+    const h2_t v2 = __builtin_bit_cast(h2_t, nib_to_h2<2>(w)) * s2 + c2;
+    const h2_t v3 = __builtin_bit_cast(h2_t, nib_to_h2<3>(w)) * s2 + c2;
     o[0] = __builtin_bit_cast(uint32_t, v0);
     o[1] = __builtin_bit_cast(uint32_t, v1);
     o[2] = __builtin_bit_cast(uint32_t, v2);
     o[3] = __builtin_bit_cast(uint32_t, v3);
 }
 
-inline klab_xmx::int8_v make_b(uint32_t wa, uint32_t wb, h2_t s2, h2_t b2) {
+inline klab_xmx::int8_v make_b(uint32_t wa, uint32_t wb, h2_t s2, h2_t c2) {
     uint32_t o[8];
-    dequant_word(wa, s2, b2, o);
-    dequant_word(wb, s2, b2, o + 4);
+    dequant_word(wa, s2, c2, o);
+    dequant_word(wb, s2, c2, o + 4);
     klab_xmx::int8_v r;
-    r[0] = static_cast<int>(o[0]);
-    r[1] = static_cast<int>(o[1]);
-    r[2] = static_cast<int>(o[2]);
-    r[3] = static_cast<int>(o[3]);
-    r[4] = static_cast<int>(o[4]);
-    r[5] = static_cast<int>(o[5]);
-    r[6] = static_cast<int>(o[6]);
-    r[7] = static_cast<int>(o[7]);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = static_cast<int>(o[i]);
     return r;
 }
 
-inline klab_xmx::short8_v load_a_tile(const sycl::half* base, int K, int rows_total, int kx, int ry) {
+inline klab_xmx::ushort32_v load_a32(const sycl::half* base, int K, int rows_total, int kx, int ry) {
 #ifdef __SYCL_DEVICE_ONLY__
     klab_xmx::int2_v coord = {kx, ry};
-    klab_xmx::ushort8_v r = __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+    return __builtin_IB_subgroup_block_read_flat_u16_m32k16v1(
         reinterpret_cast<long>(base), K * 2 - 1, rows_total - 1, K * 2 - 1, coord);
-    return __builtin_bit_cast(klab_xmx::short8_v, r);
 #else
     (void)base; (void)K; (void)rows_total; (void)kx; (void)ry;
-    return klab_xmx::short8_v{};
+    return klab_xmx::ushort32_v{};
 #endif
+}
+
+inline klab_xmx::short8_v slice8(const klab_xmx::ushort32_v& v, int mt) {
+    klab_xmx::short8_v r;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) r[i] = static_cast<short>(v[mt * 8 + i]);
+    return r;
 }
 
 inline klab_xmx::float8_v dpas_8x16x16(klab_xmx::float8_v acc, klab_xmx::short8_v a, klab_xmx::int8_v b) {
@@ -181,7 +172,14 @@ inline klab_xmx::float8_v dpas_8x16x16(klab_xmx::float8_v acc, klab_xmx::short8_
 #endif
 }
 
-template <bool Affine>
+template <int GPI>
+struct WBlk {
+    klab_xmx::uint4_v cv[kNChunks];
+    h2_t s2[GPI];
+    h2_t c2[GPI];
+};
+
+template <bool Affine, int GS>
 struct GroupedMoeKernel {
     const sycl::half* __restrict__ xh;
     const int32_t* __restrict__ order;
@@ -190,14 +188,124 @@ struct GroupedMoeKernel {
     const sycl::half* __restrict__ scales;
     const sycl::half* __restrict__ biases;
     float* __restrict__ out;
-    int N, K, groups, row_bytes, shift, pairs;
+    int N, K, groups, row_bytes, pairs;
 
     auto get(syclex::properties_tag) const {
         return syclex::properties{syclex::sub_group_size<kSg>, intelex::grf_size<256>};
     }
 
+    static constexpr int kGPI = (kBk / GS) > 0 ? (kBk / GS) : 1;
+    static constexpr int kCPG = GS / kChunk;
+
+    inline void scale_pair(const sycl::half* sp, const sycl::half* bp, int gi, h2_t& s2, h2_t& c2) const {
+        const float s = static_cast<float>(sp[gi]);
+        const float b = Affine ? static_cast<float>(bp[gi]) : -8.0f * s;
+        const _Float16 sv = static_cast<_Float16>(16.0f * s);
+        const _Float16 cv = static_cast<_Float16>(b - 16.0f * s);
+        s2 = h2_t{sv, sv};
+        c2 = h2_t{cv, cv};
+    }
+
+    template <int MT>
+    inline void run(int expert, int first_row, int rows, int lane, int n0) const {
+        constexpr int AH = MT / 4;
+        const int mtiles = (rows + 7) >> 3;
+        const int gn = n0 + lane;
+        const size_t wrow = static_cast<size_t>(expert) * N + (gn < N ? gn : 0);
+        const uint8_t* wp = codes + wrow * row_bytes;
+        const sycl::half* sp = scales + wrow * groups;
+        const sycl::half* bp = Affine ? (biases + wrow * groups) : scales;
+
+        klab_xmx::float8_v acc[MT];
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) acc[mt] = klab_xmx::float8_v{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+        auto load_w = [&](int k0, WBlk<kGPI>& w) {
+            #pragma unroll
+            for (int c = 0; c < kNChunks; ++c)
+                w.cv[c] = *reinterpret_cast<const klab_xmx::uint4_v*>(wp + ((k0 + c * kChunk) >> 1));
+            #pragma unroll
+            for (int g = 0; g < kGPI; ++g) scale_pair(sp, bp, k0 / GS + g, w.s2[g], w.c2[g]);
+        };
+
+        const int kfull = K & ~(kBk - 1);
+        const int kmaxa = K - 16;
+
+        WBlk<kGPI> cur, nxt;
+        if (kfull > 0) {
+            load_w(0, cur);
+            load_w(sycl::min(kBk, kfull - kBk), nxt);
+        }
+
+        klab_xmx::ushort32_v a_cur[AH];
+        #pragma unroll
+        for (int h = 0; h < AH; ++h) a_cur[h] = load_a32(xh, K, pairs, 0, first_row + h * 32);
+
+        for (int k0 = 0; k0 < kfull; k0 += kBk) {
+            WBlk<kGPI> nn;
+            load_w(sycl::min(k0 + 2 * kBk, kfull - kBk), nn);
+
+            #pragma unroll
+            for (int s = 0; s < 2 * kNChunks; ++s) {
+                const int c = s >> 1;
+                const int wi = (s & 1) * 2;
+                const int g = c / kCPG;
+                const int kx = sycl::min(k0 + (s + 1) * 16, kmaxa);
+                klab_xmx::ushort32_v a_nxt[AH];
+                #pragma unroll
+                for (int h = 0; h < AH; ++h) a_nxt[h] = load_a32(xh, K, pairs, kx, first_row + h * 32);
+
+                const klab_xmx::int8_v b = make_b(cur.cv[c][wi], cur.cv[c][wi + 1], cur.s2[g], cur.c2[g]);
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt < mtiles) {
+                        acc[mt] = dpas_8x16x16(acc[mt], slice8(a_cur[mt >> 2], mt & 3), b);
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < AH; ++h) a_cur[h] = a_nxt[h];
+            }
+            cur = nxt;
+            nxt = nn;
+        }
+
+        for (int kc = kfull; kc < K; kc += kChunk) {
+            const klab_xmx::uint4_v w = *reinterpret_cast<const klab_xmx::uint4_v*>(wp + (kc >> 1));
+            h2_t ts2, tc2;
+            scale_pair(sp, bp, kc / GS, ts2, tc2);
+            #pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                klab_xmx::ushort32_v av[AH];
+                #pragma unroll
+                for (int h = 0; h < AH; ++h) av[h] = load_a32(xh, K, pairs, kc + hh * 16, first_row + h * 32);
+                const klab_xmx::int8_v b = make_b(w[hh * 2], w[hh * 2 + 1], ts2, tc2);
+                #pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    if (mt < mtiles) {
+                        acc[mt] = dpas_8x16x16(acc[mt], slice8(av[mt >> 2], mt & 3), b);
+                    }
+                }
+            }
+        }
+
+        const bool col_ok = gn < N;
+        #pragma unroll
+        for (int mt = 0; mt < MT; ++mt) {
+            if (mt < mtiles) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = mt * 8 + i;
+                    if (r < rows) {
+                        const size_t orig = static_cast<size_t>(order[first_row + r]);
+                        if (col_ok) out[orig * N + gn] = acc[mt][i];
+                    }
+                }
+            }
+        }
+    }
+
     void operator()(sycl::nd_item<2> it) const {
-        const int pass_id = static_cast<int>(it.get_group(0));
+        const int pass_id = static_cast<int>(it.get_group(1));
         if (pass_id >= passes[0]) return;
 
         const int32_t* pinfo = passes + 1 + pass_id * 3;
@@ -208,135 +316,11 @@ struct GroupedMoeKernel {
         auto sg = it.get_sub_group();
         const int lane = static_cast<int>(sg.get_local_linear_id());
         const int sg_id = static_cast<int>(it.get_local_id(1)) / kSg;
-        const int n0 = (static_cast<int>(it.get_group(1)) * kSgPerWg + sg_id) * kSgN;
+        const int n0 = (static_cast<int>(it.get_group(0)) * kSgPerWg + sg_id) * kSg;
         if (n0 >= N) return;
 
-        const int mtiles = (rows + 7) >> 3;
-
-        bool ok[kNt];
-        const uint8_t* wptr[kNt];
-        size_t sbase[kNt];
-        #pragma unroll
-        for (int nt = 0; nt < kNt; ++nt) {
-            const int gn = n0 + nt * kSg + lane;
-            ok[nt] = gn < N;
-            const size_t wrow = static_cast<size_t>(expert) * N + (ok[nt] ? gn : 0);
-            wptr[nt] = codes + wrow * row_bytes;
-            sbase[nt] = wrow * groups;
-        }
-
-        klab_xmx::float8_v acc[kMt][kNt];
-        {
-            klab_xmx::float8_v z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            #pragma unroll
-            for (int mt = 0; mt < kMt; ++mt)
-                #pragma unroll
-                for (int nt = 0; nt < kNt; ++nt) acc[mt][nt] = z;
-        }
-
-        auto load_w = [&](int k0, klab_xmx::uint4_v (&cvv)[kNt][kNChunks],
-                          _Float16 (&scv)[kNt][kNChunks], _Float16 (&biv)[kNt][kNChunks]) {
-            const int nch = sycl::min(kNChunks, (K - k0) / kChunk);
-            #pragma unroll
-            for (int nt = 0; nt < kNt; ++nt) {
-                #pragma unroll
-                for (int c = 0; c < kNChunks; ++c) {
-                    cvv[nt][c] = klab_xmx::uint4_v{0u, 0u, 0u, 0u};
-                    scv[nt][c] = static_cast<_Float16>(0.0f);
-                    biv[nt][c] = static_cast<_Float16>(0.0f);
-                    if (ok[nt] && c < nch) {
-                        const int kk = k0 + c * kChunk;
-                        if (c > 0 && shift >= 6) {
-                            scv[nt][c] = scv[nt][0];
-                            biv[nt][c] = biv[nt][0];
-                        } else {
-                            const size_t gi = sbase[nt] + (kk >> shift);
-                            const _Float16 sv = *reinterpret_cast<const _Float16*>(scales + gi);
-                            scv[nt][c] = sv;
-                            if (Affine) {
-                                biv[nt][c] = *reinterpret_cast<const _Float16*>(biases + gi);
-                            } else {
-                                biv[nt][c] = static_cast<_Float16>(-8.0f * static_cast<float>(sv));
-                            }
-                        }
-                        cvv[nt][c] = *reinterpret_cast<const klab_xmx::uint4_v*>(wptr[nt] + (kk >> 1));
-                    }
-                }
-            }
-        };
-
-        klab_xmx::uint4_v cv[kNt][kNChunks];
-        _Float16 sc[kNt][kNChunks];
-        _Float16 bi[kNt][kNChunks];
-        load_w(0, cv, sc, bi);
-
-        for (int k0 = 0; k0 < K; k0 += kBk) {
-            const int nch = sycl::min(kNChunks, (K - k0) / kChunk);
-
-            klab_xmx::uint4_v ncv[kNt][kNChunks];
-            _Float16 nsc[kNt][kNChunks];
-            _Float16 nbi[kNt][kNChunks];
-            load_w(k0 + kBk, ncv, nsc, nbi);
-
-            #pragma unroll
-            for (int s = 0; s < 4; ++s) {
-                const int c = s >> 1;
-                const int wi = (s & 1) * 2;
-                if (c < nch) {
-                    klab_xmx::short8_v a[kMt];
-                    #pragma unroll
-                    for (int mt = 0; mt < kMt; ++mt) {
-                        if (mt < mtiles) {
-                            a[mt] = load_a_tile(xh, K, pairs, k0 + s * 16, first_row + mt * 8);
-                        }
-                    }
-                    klab_xmx::int8_v b[kNt];
-                    #pragma unroll
-                    for (int nt = 0; nt < kNt; ++nt) {
-                        const h2_t s2 = {sc[nt][c], sc[nt][c]};
-                        const h2_t b2 = {bi[nt][c], bi[nt][c]};
-                        b[nt] = make_b(cv[nt][c][wi], cv[nt][c][wi + 1], s2, b2);
-                    }
-                    #pragma unroll
-                    for (int mt = 0; mt < kMt; ++mt) {
-                        if (mt < mtiles) {
-                            #pragma unroll
-                            for (int nt = 0; nt < kNt; ++nt) {
-                                acc[mt][nt] = dpas_8x16x16(acc[mt][nt], a[mt], b[nt]);
-                            }
-                        }
-                    }
-                }
-            }
-
-            #pragma unroll
-            for (int nt = 0; nt < kNt; ++nt)
-                #pragma unroll
-                for (int c = 0; c < kNChunks; ++c) {
-                    cv[nt][c] = ncv[nt][c];
-                    sc[nt][c] = nsc[nt][c];
-                    bi[nt][c] = nbi[nt][c];
-                }
-        }
-
-        // Epilogue: acc[mt][nt][i] = C[row 8*mt+i][col n0 + 16*nt + lane]
-        #pragma unroll
-        for (int mt = 0; mt < kMt; ++mt) {
-            if (mt < mtiles) {
-                #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    const int r = mt * 8 + i;
-                    if (r < rows) {
-                        const size_t orig = static_cast<size_t>(order[first_row + r]);
-                        #pragma unroll
-                        for (int nt = 0; nt < kNt; ++nt) {
-                            const int gn = n0 + nt * kSg + lane;
-                            if (gn < N) out[orig * N + gn] = acc[mt][nt][i];
-                        }
-                    }
-                }
-            }
-        }
+        if (rows > 32) run<8>(expert, first_row, rows, lane, n0);
+        else run<4>(expert, first_row, rows, lane, n0);
     }
 };
 
@@ -376,25 +360,35 @@ void launch_moe_grouped_gemm(
 
     const int groups = K / group_size;
     const int row_bytes = K / 2;
-    const int shift = log2_pow2(group_size);
     const size_t n_blocks = static_cast<size_t>((N + kWgN - 1) / kWgN);
 
-    auto launch_gemm = [&](auto affine_tag) {
+    auto launch_gemm = [&](auto affine_tag, auto gs_tag) {
         constexpr bool kAffine = decltype(affine_tag)::value;
-        using KType = GroupedMoeKernel<kAffine>;
+        constexpr int kGS = decltype(gs_tag)::value;
+        using KType = GroupedMoeKernel<kAffine, kGS>;
         q.submit([&](sycl::handler& h) {
             syclex::nd_launch(
                 h,
                 sycl::nd_range<2>(
-                    sycl::range<2>(static_cast<size_t>(max_passes), n_blocks * (kSgPerWg * kSg)),
+                    sycl::range<2>(n_blocks, static_cast<size_t>(max_passes) * (kSgPerWg * kSg)),
                     sycl::range<2>(1, kSgPerWg * kSg)),
-                KType{xh, order, passes, codes, scales, biases, out, N, K, groups, row_bytes, shift, pairs});
+                KType{xh, order, passes, codes, scales, biases, out, N, K, groups, row_bytes, pairs});
         });
     };
 
+    auto dispatch_gs = [&](auto affine_tag) {
+        if (group_size == 32) {
+            launch_gemm(affine_tag, std::integral_constant<int, 32>{});
+        } else if (group_size == 64) {
+            launch_gemm(affine_tag, std::integral_constant<int, 64>{});
+        } else {
+            launch_gemm(affine_tag, std::integral_constant<int, 128>{});
+        }
+    };
+
     if (biases != nullptr) {
-        launch_gemm(std::true_type{});
+        dispatch_gs(std::true_type{});
     } else {
-        launch_gemm(std::false_type{});
+        dispatch_gs(std::false_type{});
     }
 }

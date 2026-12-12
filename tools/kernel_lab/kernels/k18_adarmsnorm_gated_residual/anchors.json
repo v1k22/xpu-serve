@@ -259,9 +259,9 @@
     "stage": "done",
     "compile_ok": true
   },
-  "xpu_serve_gmean_us": 76.138,
-  "xpu_serve_gmean_throughput": 184.27,
-  "xpu_serve_max_jitter_pct": 2.69,
+  "xpu_serve_gmean_us": 32.373,
+  "xpu_serve_gmean_throughput": 433.38,
+  "xpu_serve_max_jitter_pct": 6.45,
   "xpu_serve": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "metric_kind": "gbs",
@@ -316,13 +316,13 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.001,
-        "max_rel": 0.0006,
+        "max_rel": 0.0009,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 9.7763,
-        "jitter_pct": 2.6929,
-        "throughput": 74.5771,
-        "effective_gbs": 74.5771
+        "us": 4.0422,
+        "jitter_pct": 6.4464,
+        "throughput": 180.3702,
+        "effective_gbs": 180.3702
       },
       {
         "tag": "pi05_batch_m512_d1024",
@@ -330,13 +330,13 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.001,
-        "max_rel": 0.0069,
+        "max_rel": 0.0047,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 30.466,
-        "jitter_pct": 0.2151,
-        "throughput": 241.329,
-        "effective_gbs": 241.329
+        "us": 6.4644,
+        "jitter_pct": 3.0795,
+        "throughput": 1137.3624,
+        "effective_gbs": 1137.3624
       },
       {
         "tag": "pi05_batch_m2048_d1024",
@@ -344,13 +344,13 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.001,
-        "max_rel": 0.0221,
+        "max_rel": 0.0168,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 120.273,
-        "jitter_pct": 1.5089,
-        "throughput": 244.2145,
-        "effective_gbs": 244.2145
+        "us": 69.3552,
+        "jitter_pct": 1.9299,
+        "throughput": 423.5071,
+        "effective_gbs": 423.5071
       },
       {
         "tag": "dit_m1024_d2048",
@@ -361,10 +361,10 @@
         "max_rel": 0.0128,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 123.469,
-        "jitter_pct": 1.3743,
-        "throughput": 237.9926,
-        "effective_gbs": 237.9926
+        "us": 64.7701,
+        "jitter_pct": 2.2384,
+        "throughput": 453.677,
+        "effective_gbs": 453.677
       },
       {
         "tag": "dit_m2048_d4096",
@@ -372,13 +372,13 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0011,
-        "max_rel": 0.0413,
+        "max_rel": 0.0375,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 578.4964,
-        "jitter_pct": 1.2717,
-        "throughput": 203.0949,
-        "effective_gbs": 203.0949
+        "us": 302.9197,
+        "jitter_pct": 0.51,
+        "throughput": 387.8575,
+        "effective_gbs": 387.8575
       }
     ],
     "stage": "done",

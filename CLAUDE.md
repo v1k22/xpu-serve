@@ -1016,13 +1016,13 @@ this order once it is done:
 
 ## 12. Kernel Lab (`tools/kernel_lab/` — `sycl-bench` + Agentic Kernel Optimizer)
 
-`tools/kernel_lab/` is `xpu-serve`'s integrated, live-execution, zero-LLM-judge SYCL 2020 kernel benchmark and optimization
-lab targeting Intel Xe2 GPUs (Arc Pro B60 via the isolated `sycl-bench` Docker container on `b60-dgpu`, `--network none`,
-dual-GPU `--gpu 0|1` with per-card `flock`).
+`tools/kernel_lab/` is `xpu-serve`'s integrated, native bare-metal, live-execution, zero-LLM-judge SYCL 2020 kernel benchmark and optimization
+lab targeting Intel Xe2 GPUs (run directly on the local Intel GPU host or inside a local SYCL container with oneAPI `icpx`,
+supporting multi-GPU `--gpu 0|1` via `ONEAPI_DEVICE_SELECTOR=level_zero:<gpu>` and per-card `flock`).
 
 It has two strictly separated tracks under one unified CLI (`tools/kernel_lab/kernel_lab.py`):
 - **Track A (`sycl-bench` — Closed-Book 1-Shot Model Benchmark):** Evaluates frontier & local AI models closed-book
-  (`prompt.md` → `<code>...</code>` → up to `--retries 1`) across the 14-kernel suite (`k01`–`k14`, L1–L3), with
+  (`prompt.md` → `<code>...</code>` → up to `--retries 1`) across the kernel suite (`k01`–`k21`, L1–L3), with
   deterministic SOTA-normalized 0–100 scoring (`T_best = min(ref_tuned, fastest valid Track A run)`) and KernelBench `fast_p`.
 - **Track B (`kernel-lab` — Iterative Agentic Kernel Optimizer):** Multi-round profiling-guided optimization engine
   (`optimize` / `lab`) that seeds from `champion`, `ref`, `xpu-serve`, or `scratch`, optionally supplies the documented Xe2
@@ -1069,8 +1069,9 @@ Whenever kernel optimization work in `xpu-serve` becomes complex or benchmark-wo
 - Root `CMakeLists.txt` exposes opt-in `option(XS_BUILD_KERNEL_LAB ... OFF)` (zero impact on standard builds).
 - With `-DXS_BUILD_KERNEL_LAB=ON`, `tools/kernel_lab/CMakeLists.txt` automatically discovers every `kernels/*/ref_xpu_serve.cpp`
   and builds `xs_klab_ref_<kid>` linked against `xs_backend_sycl` **strictly for trusted live baseline calibration**.
-- Untrusted LLM candidates are compiled and executed **only** inside the isolated `sycl-bench` container (`--network none`),
-  linked strictly against `harness.o` (never `xs_backend_sycl`), and checked by `lab/llm.py` static anti-cheat rules.
+- Untrusted LLM candidates are compiled and executed in strict isolation from `xpu-serve` libraries (linked only against
+  `harness.o`, never `xs_backend_sycl`), checked by `lab/llm.py` static anti-cheat rules, and can optionally be run inside a
+  `--network none` Docker container for OS-level sandboxing.
 
 ### Git Hygiene (Keep `xpu-serve` Repo Lean)
 

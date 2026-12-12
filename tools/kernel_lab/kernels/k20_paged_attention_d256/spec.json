@@ -1,0 +1,17 @@
+{
+  "id": "k20_paged_attention_d256",
+  "name": "GQA Decode/Verify Attention D=256 (Qwen3.5/Qwen4, FP16 & INT8 KV)",
+  "level": 3,
+  "category": "attention",
+  "bottleneck": "memory_bw_xmx",
+  "entry_symbol": "launch_paged_attention_d256",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/attention/sycl_paged_attention.cpp (paged_attention)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/attention/sycl_paged_attention.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 long-context (16K-32K) causal GQA decode and speculative-verify attention at head_dim=256 (FP16 & per-row INT8 KV cache), targeting Qwen3.5, Qwen4, and Gemma-4."
+}

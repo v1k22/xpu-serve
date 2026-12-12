@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""xpu-serve Kernel Lab CLI:
+"""xpu-serve Kernel Lab CLI (native local SYCL 2020 execution):
   - Track A (`sycl-bench`): closed-book 1-shot AI model benchmark & SOTA leaderboard (`run` / `bench`, `run-suite`)
   - Track B (`kernel-lab`): iterative profiling-guided kernel optimizer for xpu-serve (`optimize` / `lab`)
   - Lifecycle tools: `list`, `calibrate [--with-xpu-serve]`, `eval-file`, `leaderboard`/`rescore`, `champions`, `scaffold`
@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from lab.config import (
-    DEFAULT_HOST,
+    DEFAULT_DEVICE,
     KERNELS_DIR,
     discover_kernels,
     load_device_profile,
@@ -21,7 +21,7 @@ from lab.config import (
     resolve_gpu,
     resolve_kernel_id,
 )
-from lab.remote_exec import eval_cpp_on_remote, sync_and_build_harness
+from lab.executor import build_harness, eval_cpp_local
 from lab.reporting import build_leaderboard, print_champions_table
 from lab.scaffold import scaffold_kernel
 from lab.scoring import compute_score, load_champion, scan_sota_ceilings
@@ -47,12 +47,12 @@ def cmd_calibrate(args):
     if args.all:
         for s in discover_kernels():
             calibrate_one(
-                s["id"], args.host, args.container, args.gpu,
+                s["id"], args.device, args.gpu,
                 with_xpu_serve=args.with_xpu_serve, xpu_serve_only=args.xpu_serve_only,
             )
     elif args.kernel:
         calibrate_one(
-            args.kernel, args.host, args.container, args.gpu,
+            args.kernel, args.device, args.gpu,
             with_xpu_serve=args.with_xpu_serve, xpu_serve_only=args.xpu_serve_only,
         )
     else:
@@ -63,16 +63,15 @@ def cmd_eval_file(args):
     kid = resolve_kernel_id(args.kernel)
     kdir = KERNELS_DIR / kid
     spec = load_kernel_spec(kid)
-    dev = load_device_profile(args.host)
-    container = args.container or dev["container"]
+    dev = load_device_profile(args.device)
     selector, lock_file = resolve_gpu(dev, args.gpu)
     anchors = json.loads((kdir / "anchors.json").read_text())
     ceilings = scan_sota_ceilings()
     sota_us = ceilings.get(kid, {}).get("best_us")
 
-    sync_and_build_harness(args.host, container, selector, kdir, spec)
-    ev = eval_cpp_on_remote(
-        args.host, container, selector, lock_file, kdir, spec,
+    build_harness(selector, kdir, spec)
+    ev = eval_cpp_local(
+        selector, lock_file, kdir, spec,
         Path(args.cpp_path), f"eval_{kid}_{int(time.time())}",
         allow_xmx_header=args.xmx_header,
     )
@@ -87,21 +86,19 @@ def main():
     pl = sub.add_parser("list", help="List available kernels, calibration, live xpu-serve adapter, and champion status")
     pl.add_argument("--level", default="all", help="Filter by level (1, 2, 3, or all)")
 
-    pc = sub.add_parser("calibrate", help="Calibrate naive, tuned, and optional live xpu-serve anchors on target GPU")
+    pc = sub.add_parser("calibrate", help="Calibrate naive, tuned, and optional live xpu-serve anchors on local GPU")
     pc.add_argument("kernel", nargs="?", default=None, help="Kernel ID (e.g. k01 or k01_rmsnorm_residual)")
     pc.add_argument("--all", action="store_true", help="Calibrate all kernels")
     pc.add_argument("--with-xpu-serve", action="store_true", help="Also build & benchmark live xpu-serve ref_xpu_serve.cpp")
     pc.add_argument("--xpu-serve-only", action="store_true", help="Update only live xpu-serve baseline in existing anchors.json")
-    pc.add_argument("--host", default=DEFAULT_HOST)
-    pc.add_argument("--container", default=None)
-    pc.add_argument("--gpu", type=int, default=0)
+    pc.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json (default: arc-pro-b60)")
+    pc.add_argument("--gpu", type=int, default=0, help="GPU index for ONEAPI_DEVICE_SELECTOR=level_zero:<gpu>")
 
-    pe = sub.add_parser("eval-file", help="Compile, verify, benchmark, and score a local .cpp file on target GPU")
+    pe = sub.add_parser("eval-file", help="Compile, verify, benchmark, and score a local .cpp file on local GPU")
     pe.add_argument("kernel")
     pe.add_argument("cpp_path")
     pe.add_argument("--xmx-header", action="store_true", help="Allow #include \"xmx_intrinsics.hpp\"")
-    pe.add_argument("--host", default=DEFAULT_HOST)
-    pe.add_argument("--container", default=None)
+    pe.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
     pe.add_argument("--gpu", type=int, default=0)
 
     for alias in ("run", "bench"):
@@ -111,8 +108,7 @@ def main():
         pr.add_argument("--retries", type=int, default=1)
         pr.add_argument("--timeout", type=int, default=900)
         pr.add_argument("--label", default=None)
-        pr.add_argument("--host", default=DEFAULT_HOST)
-        pr.add_argument("--container", default=None)
+        pr.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         pr.add_argument("--gpu", type=int, default=0)
 
     ps = sub.add_parser("run-suite", help="Track A (sycl-bench): evaluate across multiple kernels with fast_p summary")
@@ -121,8 +117,7 @@ def main():
     ps.add_argument("--kernels", default=None, help="Comma-separated kernel IDs (e.g. k01,k02,k10)")
     ps.add_argument("--retries", type=int, default=1)
     ps.add_argument("--timeout", type=int, default=900)
-    ps.add_argument("--host", default=DEFAULT_HOST)
-    ps.add_argument("--container", default=None)
+    ps.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
     ps.add_argument("--gpu", type=int, default=0)
 
     for alias in ("optimize", "lab"):
@@ -138,13 +133,12 @@ def main():
                         help="Do not auto-promote a faster valid kernel into results/champions/<kid>/")
         po.add_argument("--timeout", type=int, default=900)
         po.add_argument("--label", default=None)
-        po.add_argument("--host", default=DEFAULT_HOST)
-        po.add_argument("--container", default=None)
+        po.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         po.add_argument("--gpu", type=int, default=0)
 
     for alias in ("leaderboard", "rescore"):
         pb = sub.add_parser(alias, help="Deterministically recompute Track A SOTA-normalized leaderboard")
-        pb.add_argument("--host", default=DEFAULT_HOST)
+        pb.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         pb.add_argument("--write-scorecards", action="store_true")
 
     sub.add_parser("champions", help="Show current fastest candidate per kernel and xpu-serve port candidates")
@@ -170,7 +164,7 @@ def main():
     elif args.cmd in ("run", "bench"):
         run_track_a_kernel(
             model=args.model, kid=args.kernel, retries=args.retries, timeout=args.timeout,
-            host=args.host, container_override=args.container, label=args.label, gpu_id=args.gpu,
+            device=args.device, label=args.label, gpu_id=args.gpu,
         )
     elif args.cmd == "run-suite":
         run_track_a_suite(args)
@@ -178,10 +172,10 @@ def main():
         run_track_b_optimize(
             model=args.model, kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
             xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
-            host=args.host, container_override=args.container, label=args.label, gpu_id=args.gpu,
+            device=args.device, label=args.label, gpu_id=args.gpu,
         )
     elif args.cmd in ("leaderboard", "rescore"):
-        build_leaderboard(host=args.host, write_scorecards=args.write_scorecards)
+        build_leaderboard(device=args.device, write_scorecards=args.write_scorecards)
     elif args.cmd == "champions":
         print_champions_table()
     elif args.cmd == "scaffold":

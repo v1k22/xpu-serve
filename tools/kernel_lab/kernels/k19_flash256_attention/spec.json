@@ -1,0 +1,17 @@
+{
+  "id": "k19_flash256_attention",
+  "name": "Causal GQA FlashAttention D=256 (Qwen3.5/Qwen4 Prefill, FP16 & INT8 KV)",
+  "level": 3,
+  "category": "attention",
+  "bottleneck": "compute_slm_xmx",
+  "entry_symbol": "launch_flash256_attention",
+  "metric_kind": "tflops",
+  "metric_unit": "TFLOPS",
+  "peak_field": "peak_fp16_tflops",
+  "xpu_serve_ref": "src/backend/sycl/attention/sycl_flash256_attention.cpp (flash256_attention)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/attention/sycl_flash256_attention.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 causal GQA prefill FlashAttention at head_dim=256 (FP16 & per-row INT8 KV cache), targeting Qwen3.5, Qwen3.8, Qwen4, and Gemma-4."
+}

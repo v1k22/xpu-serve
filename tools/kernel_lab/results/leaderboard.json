@@ -1,6 +1,6 @@
 {
-  "generated_at": "2026-12-12T07:07:02",
-  "host": "b60-dgpu",
+  "generated_at": "2026-12-12T07:51:24",
+  "device_profile": "arc-pro-b60",
   "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
   "ceilings": {
     "k01_rmsnorm_residual": {
@@ -144,8 +144,32 @@
       "best_throughput": 425.62,
       "best_source": "ref_tuned",
       "ref_tuned_us": 32.964,
-      "xpu_serve_us": 76.138,
-      "xpu_serve_throughput": 184.27
+      "xpu_serve_us": 32.373,
+      "xpu_serve_throughput": 433.38
+    },
+    "k19_flash256_attention": {
+      "best_us": 21637.43,
+      "best_throughput": 1.63,
+      "best_source": "ref_tuned",
+      "ref_tuned_us": 21637.43,
+      "xpu_serve_us": 1138.538,
+      "xpu_serve_throughput": 31.05
+    },
+    "k20_paged_attention_d256": {
+      "best_us": 1910.693,
+      "best_throughput": 30.82,
+      "best_source": "ref_tuned",
+      "ref_tuned_us": 1910.693,
+      "xpu_serve_us": 190.429,
+      "xpu_serve_throughput": 309.28
+    },
+    "k21_gdn_scan": {
+      "best_us": 11455.477,
+      "best_throughput": 6.18,
+      "best_source": "ref_tuned",
+      "ref_tuned_us": 11455.477,
+      "xpu_serve_us": 812.811,
+      "xpu_serve_throughput": 87.07
     }
   },
   "models": [
@@ -654,11 +678,11 @@
           "metric_unit": "GB/s",
           "speedup_vs_naive": 35.11,
           "ratio_vs_ref": 0.947,
-          "ratio_vs_xpu_serve": 2.187,
+          "ratio_vs_xpu_serve": 0.93,
           "anchor_score": 98.79,
           "sota_score": 98.79,
           "beats_ref": false,
-          "beats_xpu_serve": true,
+          "beats_xpu_serve": false,
           "cost": 0.09100350000000001
         }
       }
@@ -2894,11 +2918,11 @@
       "metric_unit": "GB/s",
       "speedup_vs_naive": 35.11,
       "ratio_vs_ref": 0.947,
-      "ratio_vs_xpu_serve": 2.187,
+      "ratio_vs_xpu_serve": 0.93,
       "anchor_score": 98.79,
       "sota_score": 98.79,
       "beats_ref": false,
-      "beats_xpu_serve": true,
+      "beats_xpu_serve": false,
       "cost": 0.09100350000000001
     }
   ]

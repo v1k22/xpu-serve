@@ -10,7 +10,6 @@
   "peak_field": "peak_gbs",
   "xpu_serve_ref": "src/models/pi05/pi05_policy.cpp (adaptive_norm + gated residual) & src/backend/sycl/residual/sycl_norm.cpp",
   "xpu_serve_sources": [
-    "src/backend/sycl/core/sycl_elementwise_ops.cpp",
     "src/backend/sycl/residual/sycl_norm.cpp"
   ],
   "compile_flags": [],

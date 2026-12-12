@@ -6,7 +6,7 @@ import json
 
 from .config import (
     CHAMPIONS_DIR,
-    DEFAULT_HOST,
+    DEFAULT_DEVICE,
     KERNELS_DIR,
     RESULTS_DIR,
     RUNS_DIR,
@@ -210,10 +210,10 @@ def format_track_b_report(campaign: dict, anchors: dict, spec: dict, dev_profile
     return "\n".join(lines)
 
 
-def build_leaderboard(host: str = DEFAULT_HOST, write_scorecards: bool = False) -> dict:
+def build_leaderboard(device: str = DEFAULT_DEVICE, write_scorecards: bool = False) -> dict:
     """Deterministically recompute every Track A run from compact runs_summary.json + local runs/."""
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    dev = load_device_profile(host)
+    dev = load_device_profile(device)
     specs_by_id = {s["id"]: s for s in discover_kernels()}
     anchors_by_id = {}
     for kid in specs_by_id:
@@ -304,7 +304,7 @@ def build_leaderboard(host: str = DEFAULT_HOST, write_scorecards: bool = False) 
 
     payload = {
         "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
-        "host": host,
+        "device_profile": device,
         "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
         "ceilings": ceilings,
         "models": model_rows,
@@ -315,7 +315,7 @@ def build_leaderboard(host: str = DEFAULT_HOST, write_scorecards: bool = False) 
     md_lines = [
         "# Kernel Lab — Track A (`sycl-bench`) Leaderboard",
         "",
-        f"- **Generated**: {payload['generated_at']} | **Target**: `{dev['name']}` (`{host}`)",
+        f"- **Generated**: {payload['generated_at']} | **Target**: `{dev['name']}` (`{device}`)",
         "- **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.",
         "  - Fail compile/correctness: `0.00`",
         "  - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`",

@@ -23,7 +23,7 @@ from .config import (
     resolve_kernel_id,
 )
 from .llm import call_pi, extract_code_block
-from .remote_exec import eval_cpp_on_remote, eval_live_xpu_serve_ref, sync_and_build_harness
+from .executor import build_harness, eval_cpp_local, eval_live_xpu_serve_ref
 from .reporting import build_leaderboard, format_scorecard_md, format_track_b_report
 from .scoring import (
     compute_score,
@@ -75,8 +75,7 @@ def _short_error(ev: dict) -> str:
 
 def calibrate_one(
     kid: str,
-    host: str,
-    container_override: str | None = None,
+    device: str,
     gpu_id: int | None = None,
     with_xpu_serve: bool = False,
     xpu_serve_only: bool = False,
@@ -84,14 +83,13 @@ def calibrate_one(
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
     spec = load_kernel_spec(kid)
-    dev = load_device_profile(host)
-    container = container_override or dev["container"]
+    dev = load_device_profile(device)
     selector, lock_file = resolve_gpu(dev, gpu_id)
     unit = spec["metric_unit"]
     ap = kdir / "anchors.json"
 
-    print(f"[{kid}] Syncing & building harness on {host}:{container} ({selector})...")
-    hstate = sync_and_build_harness(host, container, selector, kdir, spec)
+    print(f"[{kid}] Building harness locally ({device}, {selector})...")
+    hstate = build_harness(selector, kdir, spec)
     print(f"  Harness: {hstate}")
 
     if xpu_serve_only:
@@ -101,8 +99,8 @@ def calibrate_one(
             print(f"[{kid}] Skipping live xpu-serve ref (no ref_xpu_serve.cpp adapter).")
             return
         anchors = json.loads(ap.read_text())
-        print(f"[{kid}] Building & benchmarking LIVE xpu-serve ref (xs_klab_ref_{kid}) on {host} ({selector})...")
-        xs_ev = eval_live_xpu_serve_ref(host, container, selector, lock_file, kid, spec)
+        print(f"[{kid}] Building & benchmarking LIVE xpu-serve ref (xs_klab_ref_{kid}) ({selector})...")
+        xs_ev = eval_live_xpu_serve_ref(selector, lock_file, kid, spec)
         if not xs_ev.get("all_correct"):
             sys.exit(f"Live xpu-serve ref FAILED for {kid}:\n{json.dumps(xs_ev, indent=2)}")
         xs_us, xs_tp, xs_jit = extract_timed_gmean(xs_ev)
@@ -116,13 +114,13 @@ def calibrate_one(
             print(f"    {s['tag']:26s}: {s['us']:8.2f}us ({shape_throughput(s):6.1f} {unit}, jit={s.get('jitter_pct', 0.0):.2f}%)")
         return
 
-    print(f"[{kid}] Evaluating ref_naive.cpp on {host} ({selector})...")
-    naive = eval_cpp_on_remote(host, container, selector, lock_file, kdir, spec, kdir / "ref_naive.cpp", f"cal_{kid}_naive_{int(time.time())}")
+    print(f"[{kid}] Evaluating ref_naive.cpp ({selector})...")
+    naive = eval_cpp_local(selector, lock_file, kdir, spec, kdir / "ref_naive.cpp", f"cal_{kid}_naive_{int(time.time())}")
     if not naive.get("all_correct"):
         sys.exit(f"ref_naive.cpp FAILED:\n{json.dumps(naive, indent=2)}")
 
-    print(f"[{kid}] Evaluating ref_tuned.cpp on {host} ({selector})...")
-    tuned = eval_cpp_on_remote(host, container, selector, lock_file, kdir, spec, kdir / "ref_tuned.cpp", f"cal_{kid}_tuned_{int(time.time())}")
+    print(f"[{kid}] Evaluating ref_tuned.cpp ({selector})...")
+    tuned = eval_cpp_local(selector, lock_file, kdir, spec, kdir / "ref_tuned.cpp", f"cal_{kid}_tuned_{int(time.time())}")
     if not tuned.get("all_correct"):
         sys.exit(f"ref_tuned.cpp FAILED:\n{json.dumps(tuned, indent=2)}")
 
@@ -134,7 +132,7 @@ def calibrate_one(
         "level": spec["level"],
         "metric_kind": spec["metric_kind"],
         "metric_unit": unit,
-        "host": host,
+        "device_profile": device,
         "calibrated_at": dt.datetime.now().isoformat(timespec="seconds"),
         "device": tuned.get("device"),
         "naive_gmean_us": round(n_gm_us, 3),
@@ -154,8 +152,8 @@ def calibrate_one(
         if not spec.get("has_xpu_serve_adapter"):
             print(f"[{kid}] Skipping live xpu-serve ref (no ref_xpu_serve.cpp adapter).")
         else:
-            print(f"[{kid}] Building & benchmarking LIVE xpu-serve ref (xs_klab_ref_{kid}) on {host} ({selector})...")
-            xs_ev = eval_live_xpu_serve_ref(host, container, selector, lock_file, kid, spec)
+            print(f"[{kid}] Building & benchmarking LIVE xpu-serve ref (xs_klab_ref_{kid}) ({selector})...")
+            xs_ev = eval_live_xpu_serve_ref(selector, lock_file, kid, spec)
             if not xs_ev.get("all_correct"):
                 sys.exit(f"Live xpu-serve ref FAILED for {kid}:\n{json.dumps(xs_ev, indent=2)}")
             xs_us, xs_tp, xs_jit = extract_timed_gmean(xs_ev)
@@ -188,16 +186,14 @@ def run_track_a_kernel(
     kid: str,
     retries: int,
     timeout: int,
-    host: str,
-    container_override: str | None = None,
+    device: str,
     label: str | None = None,
     gpu_id: int | None = None,
 ) -> dict:
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
     spec = load_kernel_spec(kid)
-    dev = load_device_profile(host)
-    container = container_override or dev["container"]
+    dev = load_device_profile(device)
     selector, lock_file = resolve_gpu(dev, gpu_id)
 
     ap = kdir / "anchors.json"
@@ -212,8 +208,8 @@ def run_track_a_kernel(
     rdir = RUNS_DIR / run_id
     rdir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[{kid}] Preparing harness on {host}:{container} ({selector})...")
-    sync_and_build_harness(host, container, selector, kdir, spec)
+    print(f"[{kid}] Preparing harness ({device}, {selector})...")
+    build_harness(selector, kdir, spec)
 
     sys_prompt = (
         "You are a senior GPU kernel engineer specializing in Intel Xe2 and SYCL 2020 (oneAPI DPC++). "
@@ -255,8 +251,8 @@ def run_track_a_kernel(
             else:
                 cpp_file = rdir / f"attempt_{attempt}_candidate.cpp"
                 cpp_file.write_text(code)
-                print(f"  Extracted {len(code.splitlines())} lines -> compiling & executing on {host} ({selector})...", flush=True)
-                ev = eval_cpp_on_remote(host, container, selector, lock_file, kdir, spec, cpp_file, f"{run_id}_a{attempt}")
+                print(f"  Extracted {len(code.splitlines())} lines -> compiling & executing ({selector})...", flush=True)
+                ev = eval_cpp_local(selector, lock_file, kdir, spec, cpp_file, f"{run_id}_a{attempt}")
 
         err_short = _short_error(ev)
         attempts_log.append({
@@ -311,7 +307,7 @@ def run_track_a_kernel(
         "track": "A",
         "run_id": run_id,
         "timestamp": now_iso,
-        "host": host,
+        "device_profile": device,
         "kernel": kid,
         "level": spec["level"],
         "model": model,
@@ -369,8 +365,7 @@ def run_track_a_suite(args):
             kid=s["id"],
             retries=args.retries,
             timeout=args.timeout,
-            host=args.host,
-            container_override=args.container,
+            device=args.device,
             gpu_id=args.gpu,
         )
         runs.append(rm)
@@ -397,7 +392,7 @@ def run_track_a_suite(args):
     print(f"  Mean SOTA Score: {avg_sota:.2f} / 100")
     print("=" * 72)
 
-    build_leaderboard(host=args.host, write_scorecards=False)
+    build_leaderboard(device=args.device, write_scorecards=False)
 
 
 # ---------------------------------------------------------------------------
@@ -455,16 +450,14 @@ def run_track_b_optimize(
     xmx_header: bool,
     promote: bool,
     timeout: int,
-    host: str,
-    container_override: str | None = None,
+    device: str,
     label: str | None = None,
     gpu_id: int | None = None,
 ) -> dict:
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
     spec = load_kernel_spec(kid)
-    dev = load_device_profile(host)
-    container = container_override or dev["container"]
+    dev = load_device_profile(device)
     selector, lock_file = resolve_gpu(dev, gpu_id)
     unit = spec["metric_unit"]
 
@@ -480,8 +473,8 @@ def run_track_b_optimize(
     rdir = TRACK_B_DIR / run_id
     rdir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[Track B | {kid}] Preparing harness on {host}:{container} ({selector})...")
-    sync_and_build_harness(host, container, selector, kdir, spec)
+    print(f"[Track B | {kid}] Preparing harness ({device}, {selector})...")
+    build_harness(selector, kdir, spec)
 
     sys_prompt = (
         "You are an expert Intel Xe2 (Battlemage / Arc Pro B60) GPU kernel performance engineer "
@@ -556,9 +549,9 @@ def run_track_b_optimize(
             else:
                 cpp_file = rdir / f"round_{rnd}_candidate.cpp"
                 cpp_file.write_text(code)
-                print(f"  Extracted {len(code.splitlines())} lines -> compiling & benchmarking on {host} ({selector})...", flush=True)
-                ev = eval_cpp_on_remote(
-                    host, container, selector, lock_file, kdir, spec, cpp_file,
+                print(f"  Extracted {len(code.splitlines())} lines -> compiling & benchmarking ({selector})...", flush=True)
+                ev = eval_cpp_local(
+                    selector, lock_file, kdir, spec, cpp_file,
                     f"{run_id}_r{rnd}", allow_xmx_header=xmx_header,
                 )
 
@@ -651,7 +644,7 @@ def run_track_b_optimize(
         "track": "B",
         "run_id": run_id,
         "timestamp": now_iso,
-        "host": host,
+        "device_profile": device,
         "kernel": kid,
         "level": spec["level"],
         "model": model,

@@ -17,18 +17,24 @@ CHAMPIONS_DIR = RESULTS_DIR / "champions"  # committed: best valid candidate per
 RUNS_SUMMARY_FILE = RESULTS_DIR / "runs_summary.json"
 TRACK_B_SUMMARY_FILE = RESULTS_DIR / "track_b_summary.json"
 DEVICES_FILE = LAB_ROOT / "devices.json"
-DEFAULT_HOST = "b60-dgpu"
+DEFAULT_DEVICE = "arc-pro-b60"
+
+_LEGACY_DEVICE_ALIASES = {
+    "b60-dgpu": "arc-pro-b60",
+    "b60": "arc-pro-b60",
+    "b390": "arc-b390",
+}
 
 
-def load_device_profile(host: str) -> dict:
+def load_device_profile(device: str) -> dict:
+    key = _LEGACY_DEVICE_ALIASES.get(device, device)
     if DEVICES_FILE.exists():
         data = json.loads(DEVICES_FILE.read_text())
-        if host in data:
-            return data[host]
+        if key in data:
+            return data[key]
     return {
-        "name": host,
+        "name": device,
         "arch": "Intel Xe",
-        "container": "sycl-bench",
         "device_selector": "level_zero:0",
         "peak_gbs": 456.0,
         "peak_fp16_tflops": 197.0,
@@ -41,9 +47,9 @@ def resolve_gpu(dev: dict, gpu_id: int | None) -> tuple[str, str]:
     if gpu_id is None:
         m = re.search(r":(\d+)$", base_sel)
         gid = int(m.group(1)) if m else 0
-        return base_sel, f"/tmp/sycl_bench_gpu{gid}.lock"
+        return base_sel, f"/tmp/kernel_lab_gpu{gid}.lock"
     backend = base_sel.split(":", 1)[0] if ":" in base_sel else "level_zero"
-    return f"{backend}:{gpu_id}", f"/tmp/sycl_bench_gpu{gpu_id}.lock"
+    return f"{backend}:{gpu_id}", f"/tmp/kernel_lab_gpu{gpu_id}.lock"
 
 
 def load_kernel_spec(kid: str) -> dict:

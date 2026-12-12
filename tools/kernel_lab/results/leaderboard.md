@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T07:07:02 | **Target**: `Intel Arc Pro B60` (`b60-dgpu`)
+- **Generated**: 2026-12-12T07:51:24 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -22,13 +22,16 @@
 | `k09_gqa_decode_attention` | L2 | GB/s | 27199.99 us (2.2) | 539.99 us (109.8) | 321.64 us (184.3) | **539.99 us** (109.8) | [`anthropic/claude-sonnet-5-5:high` (TB, 303.95 us)](champions/k09_gqa_decode_attention/best_candidate.cpp) |
 | `k10_causal_conv1d_silu` | L2 | GB/s | 652.67 us (131.8) | 330.38 us (260.4) | 241.91 us (355.6) | **243.34 us** (353.5) | [`anthropic/claude-sonnet-5-5:low` (TB, 242.29 us)](champions/k10_causal_conv1d_silu/best_candidate.cpp) |
 | `k11_gated_delta_rule` | L3 | GB/s | 821.66 us (25.9) | 242.29 us (87.7) | 96.55 us (220.1) | **230.22 us** (92.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 230.22 us)](champions/k11_gated_delta_rule/best_candidate.cpp) |
-| `k12_moe_grouped_gemm` | L3 | TFLOPS | 59221.99 us (0.2) | 1002.22 us (10.7) | 527.65 us (20.3) | **1002.22 us** (10.7) | [`anthropic/claude-sonnet-5-5:high` (TB, 539.37 us)](champions/k12_moe_grouped_gemm/best_candidate.cpp) |
+| `k12_moe_grouped_gemm` | L3 | TFLOPS | 59221.99 us (0.2) | 1002.22 us (10.7) | 527.65 us (20.3) | **1002.22 us** (10.7) | [`anthropic/claude-opus-5-5:medium` (TB, 455.82 us)](champions/k12_moe_grouped_gemm/best_candidate.cpp) |
 | `k13_w4a8_gemm` | L3 | TOPS | 108526.30 us (0.2) | 1719.30 us (16.1) | 450.39 us (61.3) | **1719.30 us** (16.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4427.10 us)](champions/k13_w4a8_gemm/best_candidate.cpp) |
 | `k14_gated_residual_write_norm` | L3 | GB/s | 614.42 us (216.7) | 338.67 us (393.1) | 341.00 us (390.4) | **338.67 us** (393.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 341.58 us)](champions/k14_gated_residual_write_norm/best_candidate.cpp) |
 | `k15_mqa_attention_d256` | L3 | TFLOPS | 42854.38 us (0.0) | 704.53 us (1.9) | 89.77 us (15.3) | **704.53 us** (1.9) | [`anthropic/claude-sonnet-5-5:high` (TB, 178.64 us)](champions/k15_mqa_attention_d256/best_candidate.cpp) |
 | `k16_fused_fp16_geglu_gemm` | L2 | TFLOPS | 160231.96 us (0.1) | 3588.17 us (3.5) | 323.65 us (38.6) | **3588.17 us** (3.5) | [`anthropic/claude-sonnet-5-5:high` (TB, 422.49 us)](champions/k16_fused_fp16_geglu_gemm/best_candidate.cpp) |
 | `k17_block_attention_d72` | L2 | TFLOPS | 9158.58 us (0.1) | 3037.73 us (0.4) | 65.07 us (19.0) | **3037.73 us** (0.4) | [`anthropic/claude-sonnet-5-5:high` (TB, 112.10 us)](champions/k17_block_attention_d72/best_candidate.cpp) |
-| `k18_adarmsnorm_gated_residual` | L1 | GB/s | 1222.00 us (11.5) | 32.96 us (425.6) | 76.14 us (184.3) | **32.96 us** (425.6) | [`anthropic/claude-sonnet-5-5:high` (TB, 31.67 us)](champions/k18_adarmsnorm_gated_residual/best_candidate.cpp) |
+| `k18_adarmsnorm_gated_residual` | L1 | GB/s | 1222.00 us (11.5) | 32.96 us (425.6) | 32.37 us (433.4) | **32.96 us** (425.6) | [`anthropic/claude-sonnet-5-5:high` (TB, 31.67 us)](champions/k18_adarmsnorm_gated_residual/best_candidate.cpp) |
+| `k19_flash256_attention` | L3 | TFLOPS | 237481.58 us (0.1) | 21637.43 us (1.6) | 1138.54 us (31.1) | **21637.43 us** (1.6) | — |
+| `k20_paged_attention_d256` | L3 | GB/s | 24408.93 us (2.4) | 1910.69 us (30.8) | 190.43 us (309.3) | **1910.69 us** (30.8) | — |
+| `k21_gdn_scan` | L3 | GB/s | 53276.92 us (1.3) | 11455.48 us (6.2) | 812.81 us (87.1) | **11455.48 us** (6.2) | — |
 
 ## Model Summary (Track A — Latest Run per Kernel)
 
@@ -254,6 +257,27 @@
 | Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
 |---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
 | 1 | `anthropic/claude-sonnet-5-5:high` | 2/2 | PASS | 34.81 | 403.1 | 35.11x | 94.7% | 98.79 | **98.79** |
+
+</details>
+
+<details>
+<summary><strong><code>k19_flash256_attention</code></strong> (L3 — Causal GQA FlashAttention D=256 (Qwen3.5/Qwen4 Prefill, FP16 & INT8 KV)) · 0 model(s) · Ceiling: <code>21637.43 us</code> (<code>1.6 TFLOPS</code>) · No models tested yet</summary>
+
+*No model runs recorded for this kernel yet.*
+
+</details>
+
+<details>
+<summary><strong><code>k20_paged_attention_d256</code></strong> (L3 — GQA Decode/Verify Attention D=256 (Qwen3.5/Qwen4, FP16 & INT8 KV)) · 0 model(s) · Ceiling: <code>1910.69 us</code> (<code>30.8 GB/s</code>) · No models tested yet</summary>
+
+*No model runs recorded for this kernel yet.*
+
+</details>
+
+<details>
+<summary><strong><code>k21_gdn_scan</code></strong> (L3 — Chunked Gated DeltaNet Scan (64-Row Prefill, Dk=Dv=128, Qwen3.5/Qwen4)) · 0 model(s) · Ceiling: <code>11455.48 us</code> (<code>6.2 GB/s</code>) · No models tested yet</summary>
+
+*No model runs recorded for this kernel yet.*
 
 </details>
 

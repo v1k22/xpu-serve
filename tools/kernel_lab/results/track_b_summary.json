@@ -142,5 +142,21 @@
     "is_port_candidate": false,
     "promoted_champion": true,
     "cost": 0.5385
+  },
+  {
+    "run_id": "tb_k12_moe_grouped_gemm_anthropic-claude-opus-5-5-medium_20261212-073244",
+    "timestamp": "2026-12-12T07:48:43",
+    "kernel": "k12_moe_grouped_gemm",
+    "model": "anthropic/claude-opus-5-5:medium",
+    "seed_from": "champion",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 4,
+    "best_gmean_us": 455.825,
+    "best_throughput": 23.48,
+    "ratio_vs_ref": 2.199,
+    "is_port_candidate": true,
+    "promoted_champion": true,
+    "cost": 2.3187
   }
 ]

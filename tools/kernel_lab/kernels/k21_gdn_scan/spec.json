@@ -1,0 +1,17 @@
+{
+  "id": "k21_gdn_scan",
+  "name": "Chunked Gated DeltaNet Scan (64-Row Prefill, Dk=Dv=128, Qwen3.5/Qwen4)",
+  "level": 3,
+  "category": "linear_attention",
+  "bottleneck": "compute_slm_xmx",
+  "entry_symbol": "launch_gdn_scan",
+  "metric_kind": "gbs",
+  "metric_unit": "GB/s",
+  "peak_field": "peak_gbs",
+  "xpu_serve_ref": "src/backend/sycl/linear_attention/sycl_gdn_scan.cpp (gdn_scan)",
+  "xpu_serve_sources": [
+    "src/backend/sycl/linear_attention/sycl_gdn_scan.cpp"
+  ],
+  "compile_flags": [],
+  "notes": "Level 3 chunked 64-row Gated DeltaNet prefill scan (WY-formulation + XMX DPAS, Dk=Dv=128), powering Qwen3.5, Qwen3.8, and Qwen4 linear attention prefill."
+}

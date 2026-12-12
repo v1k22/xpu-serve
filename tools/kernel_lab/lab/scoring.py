@@ -232,7 +232,7 @@ def load_all_track_a_records() -> dict[str, dict]:
                 "track": "A",
                 "run_id": rid,
                 "timestamp": data.get("timestamp", ""),
-                "host": data.get("host", "b60-dgpu"),
+                "device_profile": data.get("device_profile") or data.get("host") or "arc-pro-b60",
                 "kernel": data.get("kernel"),
                 "level": data.get("level", 1),
                 "model": data.get("model", "unknown"),
