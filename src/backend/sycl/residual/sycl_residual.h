@@ -29,6 +29,14 @@ template <typename Y>
 void add_rms_norm(sycl::queue& q, const float* a, const float* b, const float* w, float* sum, Y* y, int64_t rows,
                   int64_t width, float eps);
 
+// Fused timestep-gated residual add + adaptive RMSNorm (pi0.5 action expert & flow-matching DiTs):
+//   h_out[r, c] = h[r, c] + o[r, c] * gate[c]  (or h + o when gate == nullptr)
+//   y[r, c]     = (h_out[r, c] / rms(h_out[r])) * (add_one ? 1 + scale[c] : scale[c]) + shift[c]
+template <typename Y>
+void adarmsnorm_gated_residual(sycl::queue& q, const float* h, const float* o, const float* gate, const float* scale,
+                               const float* shift, float* h_out, Y* y, int64_t rows, int64_t width, float eps,
+                               bool add_one = true);
+
 // Rows of `width`: x / rms(x) * w * act(z), act Sigmoid or Silu (RmsNorm and act_mul in one pass: a gated RMSNorm,
 // the output norm of Qwen3.5's and Qwen4's linear attention); w one row. With swap_a: x's rows are each token's
 // swap_a x swap_b heads read swapped (graph.h Transpose of [T, a, b, width] to [T, b, a, width]): row h of a token

@@ -235,6 +235,221 @@ void add_rms_norm(sycl::queue& q, const float* a, const float* b, const float* w
     add_rms_norm_t(q, a, b, w, sum, y, rows, width, eps);
 }
 
+namespace {
+
+template <int VEC>
+struct alignas(4 * VEC) AdaFV {
+    float v[VEC];
+};
+
+template <typename Y, int VEC>
+struct alignas(sizeof(Y) * VEC) AdaYV {
+    Y v[VEC];
+};
+
+template <typename Y, int VEC, int K>
+struct AdaRmsGatedKernel {
+    const float* h;
+    const float* o;
+    const float* gate;
+    const float* scale;
+    const float* shift;
+    float* h_out;
+    Y* y;
+    int width;
+    float eps;
+    bool add_one;
+    sycl::local_accessor<float, 1> slm;
+
+    static constexpr bool PRE = (K <= 4);
+
+    inline void compute(int64_t base, int idx, float (&v)[VEC], bool store) const {
+        const int64_t off = base + static_cast<int64_t>(idx) * VEC;
+        const int c = idx * VEC;
+        const AdaFV<VEC> hv = *reinterpret_cast<const AdaFV<VEC>*>(h + off);
+        const AdaFV<VEC> ov = *reinterpret_cast<const AdaFV<VEC>*>(o + off);
+        AdaFV<VEC> r;
+        if (gate != nullptr) {
+            const AdaFV<VEC> gv = *reinterpret_cast<const AdaFV<VEC>*>(gate + c);
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                r.v[j] = hv.v[j] + ov.v[j] * gv.v[j];
+                v[j] = r.v[j];
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) {
+                r.v[j] = hv.v[j] + ov.v[j];
+                v[j] = r.v[j];
+            }
+        }
+        if (store) *reinterpret_cast<AdaFV<VEC>*>(h_out + off) = r;
+    }
+
+    inline void finish_regs(int64_t base, int idx, const float (&v)[VEC], const float (&sc)[VEC],
+                            const float (&sh)[VEC], float rstd) const {
+        const int64_t off = base + static_cast<int64_t>(idx) * VEC;
+        AdaYV<Y, VEC> out;
+        #pragma unroll
+        for (int j = 0; j < VEC; ++j) {
+            const float mult = add_one ? (1.0f + sc[j]) : sc[j];
+            const float r = (v[j] * rstd) * mult + sh[j];
+            out.v[j] = static_cast<Y>(r);
+        }
+        *reinterpret_cast<AdaYV<Y, VEC>*>(y + off) = out;
+    }
+
+    inline void finish(int64_t base, int idx, const float (&v)[VEC], float rstd) const {
+        const int c = idx * VEC;
+        AdaFV<VEC> sc, sh;
+        if (scale != nullptr) {
+            sc = *reinterpret_cast<const AdaFV<VEC>*>(scale + c);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) sc.v[j] = add_one ? 0.0f : 1.0f;
+        }
+        if (shift != nullptr) {
+            sh = *reinterpret_cast<const AdaFV<VEC>*>(shift + c);
+        } else {
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) sh.v[j] = 0.0f;
+        }
+        finish_regs(base, idx, v, sc.v, sh.v, rstd);
+    }
+
+    [[sycl::reqd_sub_group_size(kSubGroup)]] void operator()(sycl::nd_item<1> it) const {
+        const int row = static_cast<int>(it.get_group(0));
+        const int lid = static_cast<int>(it.get_local_id(0));
+        const int wg = static_cast<int>(it.get_local_range(0));
+        const int nvec = width / VEC;
+        const int64_t base = static_cast<int64_t>(row) * width;
+
+        float cache[K][VEC];
+        float scr[PRE ? K : 1][VEC];
+        float shr[PRE ? K : 1][VEC];
+        float ss = 0.0f;
+
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const int idx = lid + k * wg;
+            if (idx < nvec) {
+                compute(base, idx, cache[k], true);
+                if constexpr (PRE) {
+                    const int c = idx * VEC;
+                    const AdaFV<VEC> sc =
+                        scale != nullptr ? *reinterpret_cast<const AdaFV<VEC>*>(scale + c) : AdaFV<VEC>{};
+                    const AdaFV<VEC> sh =
+                        shift != nullptr ? *reinterpret_cast<const AdaFV<VEC>*>(shift + c) : AdaFV<VEC>{};
+                    #pragma unroll
+                    for (int j = 0; j < VEC; ++j) {
+                        scr[k][j] = scale != nullptr ? sc.v[j] : (add_one ? 0.0f : 1.0f);
+                        shr[k][j] = shift != nullptr ? sh.v[j] : 0.0f;
+                    }
+                }
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) ss += cache[k][j] * cache[k][j];
+            } else {
+                #pragma unroll
+                for (int j = 0; j < VEC; ++j) cache[k][j] = 0.0f;
+                if constexpr (PRE) {
+                    #pragma unroll
+                    for (int j = 0; j < VEC; ++j) {
+                        scr[k][j] = 0.0f;
+                        shr[k][j] = 0.0f;
+                    }
+                }
+            }
+        }
+        for (int idx = lid + K * wg; idx < nvec; idx += wg) {
+            float v[VEC];
+            compute(base, idx, v, true);
+            #pragma unroll
+            for (int j = 0; j < VEC; ++j) ss += v[j] * v[j];
+        }
+
+        const sycl::sub_group sg = it.get_sub_group();
+        const float s = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int nsg = static_cast<int>(sg.get_group_linear_range());
+        if (sg.get_local_linear_id() == 0) slm[sgid] = s;
+        sycl::group_barrier(it.get_group());
+        float total = 0.0f;
+        for (int i = 0; i < nsg; ++i) total += slm[i];
+
+        const float rstd = 1.0f / sycl::sqrt(total / static_cast<float>(width) + eps);
+
+        #pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const int idx = lid + k * wg;
+            if (idx < nvec) {
+                if constexpr (PRE)
+                    finish_regs(base, idx, cache[k], scr[k], shr[k], rstd);
+                else
+                    finish(base, idx, cache[k], rstd);
+            }
+        }
+        for (int idx = lid + K * wg; idx < nvec; idx += wg) {
+            float v[VEC];
+            compute(base, idx, v, false);
+            finish(base, idx, v, rstd);
+        }
+    }
+};
+
+template <typename Y, int VEC, int K>
+void launch_adarms_k(sycl::queue& q, const float* h, const float* o, const float* gate, const float* scale,
+                     const float* shift, float* h_out, Y* y, int rows, int width, float eps, bool add_one, int wg) {
+    syclex::submit(q, [&](sycl::handler& cgh) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(32), cgh);
+        AdaRmsGatedKernel<Y, VEC, K> k{h, o, gate, scale, shift, h_out, y, width, eps, add_one, slm};
+        syclex::nd_launch(cgh, sycl::nd_range<1>(static_cast<size_t>(rows) * wg, wg), k);
+    });
+}
+
+template <typename Y, int VEC>
+void run_adarms_vec(sycl::queue& q, const float* h, const float* o, const float* gate, const float* scale,
+                    const float* shift, float* h_out, Y* y, int rows, int width, float eps, bool add_one) {
+    const int nvec = width / VEC;
+    int wg = ((nvec + 3) / 4 + kSubGroup - 1) / kSubGroup * kSubGroup;
+    if (wg > 256) wg = 256;
+    if (wg < kSubGroup) wg = kSubGroup;
+    const int need = (nvec + wg - 1) / wg;
+    if (need <= 1)
+        launch_adarms_k<Y, VEC, 1>(q, h, o, gate, scale, shift, h_out, y, rows, width, eps, add_one, wg);
+    else if (need <= 2)
+        launch_adarms_k<Y, VEC, 2>(q, h, o, gate, scale, shift, h_out, y, rows, width, eps, add_one, wg);
+    else if (need <= 4)
+        launch_adarms_k<Y, VEC, 4>(q, h, o, gate, scale, shift, h_out, y, rows, width, eps, add_one, wg);
+    else if (need <= 8)
+        launch_adarms_k<Y, VEC, 8>(q, h, o, gate, scale, shift, h_out, y, rows, width, eps, add_one, wg);
+    else
+        launch_adarms_k<Y, VEC, 12>(q, h, o, gate, scale, shift, h_out, y, rows, width, eps, add_one, wg);
+}
+
+}  // namespace
+
+template <typename Y>
+void adarmsnorm_gated_residual(sycl::queue& q, const float* h, const float* o, const float* gate, const float* scale,
+                               const float* shift, float* h_out, Y* y, int64_t rows, int64_t width, float eps,
+                               bool add_one) {
+    if (rows <= 0 || width <= 0) return;
+    const auto aligned = [](const void* p, uintptr_t a) {
+        return p == nullptr || (reinterpret_cast<uintptr_t>(p) % a) == 0;
+    };
+    const int r = static_cast<int>(rows);
+    const int w = static_cast<int>(width);
+    const bool v4 = (w % 4 == 0) && aligned(h, 16) && aligned(o, 16) && aligned(gate, 16) && aligned(scale, 16) &&
+                    aligned(shift, 16) && aligned(h_out, 16) && aligned(y, sizeof(Y) * 4);
+    const bool v2 = (w % 2 == 0) && aligned(h, 8) && aligned(o, 8) && aligned(gate, 8) && aligned(scale, 8) &&
+                    aligned(shift, 8) && aligned(h_out, 8) && aligned(y, sizeof(Y) * 2);
+    if (v4)
+        run_adarms_vec<Y, 4>(q, h, o, gate, scale, shift, h_out, y, r, w, eps, add_one);
+    else if (v2)
+        run_adarms_vec<Y, 2>(q, h, o, gate, scale, shift, h_out, y, r, w, eps, add_one);
+    else
+        run_adarms_vec<Y, 1>(q, h, o, gate, scale, shift, h_out, y, r, w, eps, add_one);
+}
+
 template <typename Y>
 void layer_norm(sycl::queue& q, const float* x, const float* shift, const float* w, const float* b, Y* y, int64_t rows,
                 int64_t width, float eps) {
@@ -293,6 +508,8 @@ void rms_norm_strided(sycl::queue& q, const float* x, const float* w, Y* y, int6
                                     int64_t, float, int64_t, int64_t);                                                 \
     template void add_rms_norm<Y>(sycl::queue&, const float*, const float*, const float*, float*, Y*, int64_t,         \
                                   int64_t, float);                                                                     \
+    template void adarmsnorm_gated_residual<Y>(sycl::queue&, const float*, const float*, const float*, const float*,   \
+                                               const float*, float*, Y*, int64_t, int64_t, float, bool);               \
     template void layer_norm<Y>(sycl::queue&, const float*, const float*, const float*, const float*, Y*, int64_t,     \
                                 int64_t, float);
 XS_INSTANTIATE_OUT(float)
