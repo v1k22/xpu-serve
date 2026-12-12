@@ -4,17 +4,17 @@
   "metric_kind": "gbs",
   "metric_unit": "GB/s",
   "host": "b60-dgpu",
-  "calibrated_at": "2026-12-12T05:06:40",
+  "calibrated_at": "2026-12-12T05:17:55",
   "device": "Intel(R) Arc(TM) Pro B60 Graphics",
-  "naive_gmean_us": 652.662,
-  "tuned_gmean_us": 332.415,
+  "naive_gmean_us": 652.672,
+  "tuned_gmean_us": 330.382,
   "naive_gmean_throughput": 131.81,
-  "tuned_gmean_throughput": 258.79,
+  "tuned_gmean_throughput": 260.39,
   "naive_gmean_gbs": 131.81,
-  "tuned_gmean_gbs": 258.79,
-  "naive_max_jitter_pct": 14.88,
-  "tuned_max_jitter_pct": 9.66,
-  "tuned_speedup_vs_naive": 1.96,
+  "tuned_gmean_gbs": 260.39,
+  "naive_max_jitter_pct": 14.4,
+  "tuned_max_jitter_pct": 3.97,
+  "tuned_speedup_vs_naive": 1.98,
   "naive": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "metric_kind": "gbs",
@@ -72,10 +72,10 @@
         "max_rel": 0.0238,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 369.2657,
-        "jitter_pct": 0.1339,
-        "throughput": 136.9675,
-        "effective_gbs": 136.9675
+        "us": 369.1955,
+        "jitter_pct": 0.3235,
+        "throughput": 136.9936,
+        "effective_gbs": 136.9936
       },
       {
         "tag": "gdn_t2048_c8192_k4",
@@ -86,10 +86,10 @@
         "max_rel": 0.0179,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1022.8173,
-        "jitter_pct": 2.9967,
-        "throughput": 131.5439,
-        "effective_gbs": 131.5439
+        "us": 1022.9815,
+        "jitter_pct": 8.8628,
+        "throughput": 131.5228,
+        "effective_gbs": 131.5228
       },
       {
         "tag": "gdn_t1024_c12288_k4",
@@ -100,10 +100,10 @@
         "max_rel": 0.0163,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 682.3253,
-        "jitter_pct": 3.89,
-        "throughput": 148.2501,
-        "effective_gbs": 148.2501
+        "us": 682.3099,
+        "jitter_pct": 0.0946,
+        "throughput": 148.2535,
+        "effective_gbs": 148.2535
       },
       {
         "tag": "conv_t1024_c8192_k8",
@@ -114,10 +114,10 @@
         "max_rel": 0.0416,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 651.1216,
-        "jitter_pct": 0.1349,
-        "throughput": 104.1737,
-        "effective_gbs": 104.1737
+        "us": 651.1328,
+        "jitter_pct": 14.399,
+        "throughput": 104.1719,
+        "effective_gbs": 104.1719
       },
       {
         "tag": "conv_t2048_c6144_nosilu",
@@ -128,10 +128,10 @@
         "max_rel": 0.0294,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 705.7522,
-        "jitter_pct": 14.8842,
-        "throughput": 142.9809,
-        "effective_gbs": 142.9809
+        "us": 705.8271,
+        "jitter_pct": 0.0551,
+        "throughput": 142.9657,
+        "effective_gbs": 142.9657
       }
     ],
     "stage": "done",
@@ -194,10 +194,10 @@
         "max_rel": 0.0213,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 180.4596,
-        "jitter_pct": 9.4038,
-        "throughput": 280.27,
-        "effective_gbs": 280.27
+        "us": 175.5385,
+        "jitter_pct": 0.2603,
+        "throughput": 288.1272,
+        "effective_gbs": 288.1272
       },
       {
         "tag": "gdn_t2048_c8192_k4",
@@ -208,10 +208,10 @@
         "max_rel": 0.0203,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 465.2633,
-        "jitter_pct": 5.3201,
-        "throughput": 289.1812,
-        "effective_gbs": 289.1812
+        "us": 465.1567,
+        "jitter_pct": 3.9742,
+        "throughput": 289.2475,
+        "effective_gbs": 289.2475
       },
       {
         "tag": "gdn_t1024_c12288_k4",
@@ -222,10 +222,10 @@
         "max_rel": 0.0142,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 349.31,
-        "jitter_pct": 5.8978,
-        "throughput": 289.5847,
-        "effective_gbs": 289.5847
+        "us": 348.8163,
+        "jitter_pct": 0.4057,
+        "throughput": 289.9946,
+        "effective_gbs": 289.9946
       },
       {
         "tag": "conv_t1024_c8192_k8",
@@ -236,10 +236,10 @@
         "max_rel": 0.0416,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 440.1016,
-        "jitter_pct": 9.665,
-        "throughput": 154.123,
-        "effective_gbs": 154.123
+        "us": 439.7162,
+        "jitter_pct": 0.1105,
+        "throughput": 154.258,
+        "effective_gbs": 154.258
       },
       {
         "tag": "conv_t2048_c6144_nosilu",
@@ -250,18 +250,18 @@
         "max_rel": 0.0461,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 314.4553,
-        "jitter_pct": 0.3717,
-        "throughput": 320.9011,
-        "effective_gbs": 320.9011
+        "us": 314.2958,
+        "jitter_pct": 0.157,
+        "throughput": 321.064,
+        "effective_gbs": 321.064
       }
     ],
     "stage": "done",
     "compile_ok": true
   },
-  "xpu_serve_gmean_us": 716.596,
-  "xpu_serve_gmean_throughput": 120.05,
-  "xpu_serve_max_jitter_pct": 14.03,
+  "xpu_serve_gmean_us": 241.905,
+  "xpu_serve_gmean_throughput": 355.62,
+  "xpu_serve_max_jitter_pct": 0.7,
   "xpu_serve": {
     "device": "Intel(R) Arc(TM) Pro B60 Graphics",
     "metric_kind": "gbs",
@@ -319,10 +319,10 @@
         "max_rel": 0.0238,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 399.8156,
-        "jitter_pct": 0.1678,
-        "throughput": 126.5018,
-        "effective_gbs": 126.5018
+        "us": 136.9787,
+        "jitter_pct": 0.6287,
+        "throughput": 369.2357,
+        "effective_gbs": 369.2357
       },
       {
         "tag": "gdn_t2048_c8192_k4",
@@ -330,13 +330,13 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 0.0179,
+        "max_rel": 0.018,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 1098.4548,
-        "jitter_pct": 1.1819,
-        "throughput": 122.4861,
-        "effective_gbs": 122.4861
+        "us": 369.534,
+        "jitter_pct": 0.6196,
+        "throughput": 364.0948,
+        "effective_gbs": 364.0948
       },
       {
         "tag": "gdn_t1024_c12288_k4",
@@ -344,13 +344,13 @@
         "timed": true,
         "ok": true,
         "max_abs": 0.0,
-        "max_rel": 0.0163,
+        "max_rel": 0.0189,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 756.119,
-        "jitter_pct": 7.3021,
-        "throughput": 133.7816,
-        "effective_gbs": 133.7816
+        "us": 292.5094,
+        "jitter_pct": 0.6982,
+        "throughput": 345.8173,
+        "effective_gbs": 345.8173
       },
       {
         "tag": "conv_t1024_c8192_k8",
@@ -361,10 +361,10 @@
         "max_rel": 0.0416,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 740.7401,
-        "jitter_pct": 0.0663,
-        "throughput": 91.5703,
-        "effective_gbs": 91.5703
+        "us": 188.7543,
+        "jitter_pct": 0.5474,
+        "throughput": 359.3548,
+        "effective_gbs": 359.3548
       },
       {
         "tag": "conv_t2048_c6144_nosilu",
@@ -375,10 +375,10 @@
         "max_rel": 0.0294,
         "bad_count": 0,
         "fail_msg": "",
-        "us": 768.2008,
-        "jitter_pct": 14.0324,
-        "throughput": 131.3577,
-        "effective_gbs": 131.3577
+        "us": 296.4011,
+        "jitter_pct": 0.6287,
+        "throughput": 340.4477,
+        "effective_gbs": 340.4477
       }
     ],
     "stage": "done",

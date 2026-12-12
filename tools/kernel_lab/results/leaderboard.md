@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-12T05:11:06 | **Target**: `Intel Arc Pro B60` (`b60-dgpu`)
+- **Generated**: 2026-12-12T05:18:13 | **Target**: `Intel Arc Pro B60` (`b60-dgpu`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -20,7 +20,7 @@
 | `k07_w4a16_gemm` | L2 | TFLOPS | 11132.13 us (1.1) | 623.93 us (19.3) | — | **623.93 us** (19.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 1351.65 us)](champions/k07_w4a16_gemm/best_candidate.cpp) |
 | `k08_flash_attention_prefill` | L2 | TFLOPS | 45789.99 us (0.2) | 2021.59 us (4.1) | — | **2021.59 us** (4.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4230.12 us)](champions/k08_flash_attention_prefill/best_candidate.cpp) |
 | `k09_gqa_decode_attention` | L2 | GB/s | 27199.99 us (2.2) | 539.99 us (109.8) | — | **539.99 us** (109.8) | [`anthropic/claude-sonnet-5-5:high` (TA, 855.19 us)](champions/k09_gqa_decode_attention/best_candidate.cpp) |
-| `k10_causal_conv1d_silu` | L2 | GB/s | 652.66 us (131.8) | 332.42 us (258.8) | 716.60 us (120.0) | **243.34 us** (353.5) | [`anthropic/claude-sonnet-5-5:low` (TB, 242.29 us)](champions/k10_causal_conv1d_silu/best_candidate.cpp) |
+| `k10_causal_conv1d_silu` | L2 | GB/s | 652.67 us (131.8) | 330.38 us (260.4) | 241.91 us (355.6) | **243.34 us** (353.5) | [`anthropic/claude-sonnet-5-5:low` (TB, 242.29 us)](champions/k10_causal_conv1d_silu/best_candidate.cpp) |
 | `k11_gated_delta_rule` | L3 | GB/s | 821.66 us (25.9) | 242.29 us (87.7) | 96.55 us (220.1) | **230.22 us** (92.3) | [`anthropic/claude-sonnet-5-5:high` (TA, 230.22 us)](champions/k11_gated_delta_rule/best_candidate.cpp) |
 | `k12_moe_grouped_gemm` | L3 | TFLOPS | 59221.99 us (0.2) | 1002.22 us (10.7) | — | **1002.22 us** (10.7) | [`anthropic/claude-sonnet-5-5:high` (TA, 2775.52 us)](champions/k12_moe_grouped_gemm/best_candidate.cpp) |
 | `k13_w4a8_gemm` | L3 | TOPS | 108526.30 us (0.2) | 1719.30 us (16.1) | — | **1719.30 us** (16.1) | [`anthropic/claude-sonnet-5-5:high` (TA, 4427.10 us)](champions/k13_w4a8_gemm/best_candidate.cpp) |
@@ -172,8 +172,8 @@
 
 | Rank | Model | Attempts | Status | gmean (us) | Throughput (GB/s) | vs Naive | vs Ref | Anchor Score | SOTA Score |
 |---:|---|:---:|:---:|---:|---:|---:|---:|---:|---:|
-| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 243.34 | 353.5 | 2.68x | 136.6% | 136.99 | **100.00** |
-| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 278.98 | 308.4 | 2.34x | 119.2% | 120.78 | **88.92** |
+| 1 | `anthropic/claude-sonnet-5-5:high` | 1/2 | PASS | 243.34 | 353.5 | 2.68x | 135.8% | 135.93 | **100.00** |
+| 2 | `deepseek/deepseek-flash:high` | 1/2 | PASS | 278.98 | 308.4 | 2.34x | 118.4% | 119.87 | **88.92** |
 
 </details>
 

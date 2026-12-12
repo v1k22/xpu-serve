@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-12T05:11:06",
+  "generated_at": "2026-12-12T05:18:13",
   "host": "b60-dgpu",
   "scoring_formula": "0=fail; >naive: 10+10*(naive/cand); <=naive: 20+80*ln(naive/cand)/ln(naive/best)",
   "ceilings": {
@@ -79,9 +79,9 @@
       "best_us": 243.3367485108956,
       "best_throughput": 353.52876587518494,
       "best_source": "anthropic/claude-sonnet-5-5:high (k10_causal_conv1d_silu_anthropic-claude-sonnet-5-5-high_20261211-211531)",
-      "ref_tuned_us": 332.415,
-      "xpu_serve_us": 716.596,
-      "xpu_serve_throughput": 120.05
+      "ref_tuned_us": 330.382,
+      "xpu_serve_us": 241.905,
+      "xpu_serve_throughput": 355.62
     },
     "k11_gated_delta_rule": {
       "best_us": 230.2215229547886,
@@ -231,7 +231,7 @@
       "fast_0_8_ref_pct": 50.0,
       "fast_1_0_ref_pct": 14.3,
       "mean_sota_score": 88.48,
-      "mean_anchor_score": 91.36,
+      "mean_anchor_score": 91.29,
       "per_kernel": {
         "k01_rmsnorm_residual": {
           "run_id": "k01_rmsnorm_residual_anthropic-claude-sonnet-5-5-high_20261211-183149",
@@ -445,12 +445,12 @@
           "gmean_throughput": 353.53,
           "metric_unit": "GB/s",
           "speedup_vs_naive": 2.68,
-          "ratio_vs_ref": 1.366,
-          "ratio_vs_xpu_serve": 2.945,
-          "anchor_score": 136.99,
+          "ratio_vs_ref": 1.358,
+          "ratio_vs_xpu_serve": 0.994,
+          "anchor_score": 135.93,
           "sota_score": 100.0,
           "beats_ref": true,
-          "beats_xpu_serve": true,
+          "beats_xpu_serve": false,
           "cost": 0.043860500000000004
         },
         "k11_gated_delta_rule": {
@@ -876,7 +876,7 @@
       "fast_0_8_ref_pct": 21.4,
       "fast_1_0_ref_pct": 7.1,
       "mean_sota_score": 51.21,
-      "mean_anchor_score": 53.52,
+      "mean_anchor_score": 53.45,
       "per_kernel": {
         "k01_rmsnorm_residual": {
           "run_id": "k01_rmsnorm_residual_deepseek-deepseek-flash-high_20261211-180409",
@@ -1090,12 +1090,12 @@
           "gmean_throughput": 308.36,
           "metric_unit": "GB/s",
           "speedup_vs_naive": 2.34,
-          "ratio_vs_ref": 1.192,
-          "ratio_vs_xpu_serve": 2.569,
-          "anchor_score": 120.78,
+          "ratio_vs_ref": 1.184,
+          "ratio_vs_xpu_serve": 0.867,
+          "anchor_score": 119.87,
           "sota_score": 88.92,
           "beats_ref": true,
-          "beats_xpu_serve": true,
+          "beats_xpu_serve": false,
           "cost": 0.039087899999999995
         },
         "k11_gated_delta_rule": {
@@ -2487,12 +2487,12 @@
       "gmean_throughput": 353.53,
       "metric_unit": "GB/s",
       "speedup_vs_naive": 2.68,
-      "ratio_vs_ref": 1.366,
-      "ratio_vs_xpu_serve": 2.945,
-      "anchor_score": 136.99,
+      "ratio_vs_ref": 1.358,
+      "ratio_vs_xpu_serve": 0.994,
+      "anchor_score": 135.93,
       "sota_score": 100.0,
       "beats_ref": true,
-      "beats_xpu_serve": true,
+      "beats_xpu_serve": false,
       "cost": 0.043860500000000004
     },
     {
@@ -2509,12 +2509,12 @@
       "gmean_throughput": 308.36,
       "metric_unit": "GB/s",
       "speedup_vs_naive": 2.34,
-      "ratio_vs_ref": 1.192,
-      "ratio_vs_xpu_serve": 2.569,
-      "anchor_score": 120.78,
+      "ratio_vs_ref": 1.184,
+      "ratio_vs_xpu_serve": 0.867,
+      "anchor_score": 119.87,
       "sota_score": 88.92,
       "beats_ref": true,
-      "beats_xpu_serve": true,
+      "beats_xpu_serve": false,
       "cost": 0.039087899999999995
     },
     {
