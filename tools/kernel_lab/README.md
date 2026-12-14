@@ -38,6 +38,17 @@ python3 tools/kernel_lab/kernel_lab.py optimize --model anthropic/claude-opus-5-
 python3 tools/kernel_lab/kernel_lab.py optimize --kernel k23 --rounds 5 --cooldown 30 \
   --seed-from xpu-serve --xmx-header --gpu 0 \
   --models "github-copilot/gemini-4-neon:high,github-copilot/claude-sonnet-5.5:high"
+#   --levels L                       : evolutionary multi-level tree (each level branches all --models from previous level's winner)
+#   --harness pi|agy                 : default LLM CLI harness (or mix harnesses inline via `agy/<model>`, `pi/<model>`)
+#   start (via xpu-serve kernel-lab) : runs optimization with the live Tree Explorer Web UI enabled by default (127.0.0.1:8090; pass --headless to disable)
+xpu-serve kernel-lab start --host 0.0.0.0 --port 8090 \
+  --kernel k23_xmx_gemv_verify \
+  --models "anthropic/claude-opus-5-5:high,anthropic/claude-sonnet-5-5:high,openai/gpt-6.3-astra:high,agy/gemini-4-neon-high" \
+  --rounds 3 --levels 5 --cooldown 30 --seed-from xpu-serve --xmx-header --gpu 0
+
+# Standalone live/historical Tree Explorer Web UI (read-only viewer)
+xpu-serve kernel-lab ui --host 127.0.0.1 --port 8090
+python3 tools/kernel_lab/kernel_lab.py harnesses
 
 # Deterministically regenerate Track A leaderboard from results/runs_summary.json
 python3 tools/kernel_lab/kernel_lab.py leaderboard

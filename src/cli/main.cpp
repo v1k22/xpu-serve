@@ -4,7 +4,11 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -76,6 +80,8 @@ const char* kUsage =
     "                                          a language model's perplexity over a text, and how far its predictions\n"
     "                                          are from a base run's (KL divergence, same top token): a pack against\n"
     "                                          its checkpoint\n"
+    "  xpu-serve kernel-lab start [options]    iterative / tree GPU kernel optimizer with live Web UI\n"
+    "                                          (--host 127.0.0.1, --port 8090, --headless; or 'kernel-lab ui')\n"
     "  xpu-serve info                          backends and devices\n"
     "\n"
     "<model> is a model directory: a Hugging Face checkpoint (config.json, *.safetensors, tokenizer.json) or a pack\n"
@@ -1792,6 +1798,69 @@ int cmd_perplexity(const std::vector<std::string>& argv) {
     return 0;
 }
 
+int cmd_kernel_lab(const char* argv0, const std::vector<std::string>& args) {
+    namespace fs = std::filesystem;
+    fs::path script;
+    if (const char* env = std::getenv("XPU_SERVE_KERNEL_LAB"); env && *env) {
+        script = fs::path(env);
+    }
+    auto probe_up = [](fs::path dir) -> fs::path {
+        std::error_code ec;
+        for (int i = 0; i < 6 && !dir.empty(); ++i) {
+            fs::path cand = dir / "tools" / "kernel_lab" / "kernel_lab.py";
+            if (fs::is_regular_file(cand, ec)) return cand;
+            fs::path parent = dir.parent_path();
+            if (parent == dir) break;
+            dir = parent;
+        }
+        return {};
+    };
+    if (script.empty()) {
+        std::error_code ec;
+#if defined(__linux__)
+        fs::path exe = fs::read_symlink("/proc/self/exe", ec);
+        if (!ec && !exe.empty()) script = probe_up(exe.parent_path());
+#endif
+        if (script.empty() && argv0 && *argv0) {
+            fs::path arg_exe = fs::weakly_canonical(fs::path(argv0), ec);
+            if (!ec && !arg_exe.empty()) script = probe_up(arg_exe.parent_path());
+        }
+        if (script.empty()) script = probe_up(fs::current_path(ec));
+    }
+    if (script.empty() || !fs::is_regular_file(script)) {
+        fail("kernel-lab: could not locate tools/kernel_lab/kernel_lab.py "
+             "(run from the xpu-serve repo or set XPU_SERVE_KERNEL_LAB)");
+    }
+
+    const std::string py = [] {
+        if (const char* env = std::getenv("XPU_SERVE_PYTHON"); env && *env) return std::string(env);
+        return std::string("python3");
+    }();
+    std::vector<std::string> cmd = {py, "-u", script.string()};
+    cmd.insert(cmd.end(), args.begin(), args.end());
+
+#if !defined(_WIN32)
+    std::vector<char*> cargv;
+    cargv.reserve(cmd.size() + 1);
+    for (auto& s : cmd) cargv.push_back(s.data());
+    cargv.push_back(nullptr);
+    execvp(py.c_str(), cargv.data());
+    fail("kernel-lab: failed to exec ", py, " ", script.string());
+#else
+    std::string line;
+    for (size_t i = 0; i < cmd.size(); ++i) {
+        if (i) line += ' ';
+        line += '"';
+        for (char c : cmd[i]) {
+            if (c == '"') line += "\\\"";
+            else line += c;
+        }
+        line += '"';
+    }
+    return std::system(line.c_str());
+#endif
+}
+
 }  // namespace
 }  // namespace xs::cli
 
@@ -1810,6 +1879,7 @@ int main(int argc, char** argv) {
         if (command == "bench") return cmd_bench(args);
         if (command == "convert") return cmd_convert(args);
         if (command == "perplexity") return cmd_perplexity(args);
+        if (command == "kernel-lab") return cmd_kernel_lab(argv[0], args);
         if (command == "info") return cmd_info();
         if (command == "--version" || command == "version") {
             std::printf("xpu-serve %s\n", XS_VERSION);
