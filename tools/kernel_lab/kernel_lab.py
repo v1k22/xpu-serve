@@ -154,7 +154,8 @@ def main():
         po.add_argument("--rounds", type=int, default=4, help="Number of profiling-guided optimization rounds per model")
         po.add_argument("--cooldown", type=int, default=30, help="Cooldown seconds between rounds and between models (default: 30)")
         po.add_argument("--seed-from", choices=["scratch", "ref", "champion", "xpu-serve"], default="champion",
-                        help="Starting code seed for Round 1 (default: champion)")
+                        help="Round 1 seed mode: scratch (from spec only), ref (Part A: ref_tuned.cpp), "
+                             "champion (current best or ref_tuned.cpp), xpu-serve (Part B: live xpu-serve source + per-shape profile)")
         po.add_argument("--xmx-header", action="store_true",
                         help="Provide common/xmx_intrinsics.hpp (Xe2 DPAS & 2D block loads)")
         po.add_argument("--no-promote", action="store_true",

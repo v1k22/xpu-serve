@@ -421,32 +421,104 @@ def _load_seed_code(kid: str, seed_from: str, spec: dict) -> tuple[str, str]:
         p = kdir / "ref_tuned.cpp"
         return (p.read_text(), "ref_tuned.cpp (fallback: no champion yet)") if p.exists() else ("", "")
     if seed_from == "xpu-serve":
-        ref_str = (spec.get("xpu_serve_ref") or "").split()[0].strip()
-        if ref_str:
-            p = REPO_ROOT / ref_str
+        rel_files: list[str] = []
+        for f in spec.get("xpu_serve_seed_files") or []:
+            f_clean = str(f).strip()
+            if f_clean and f_clean not in rel_files:
+                rel_files.append(f_clean)
+        if not rel_files:
+            ref_str = (spec.get("xpu_serve_ref") or "").split()[0].strip()
+            if ref_str:
+                rel_files.append(ref_str)
+
+        chunks: list[str] = []
+        loaded_names: list[str] = []
+        for rel in rel_files:
+            p = REPO_ROOT / rel
             if p.exists():
-                return p.read_text()[:64000], ref_str
+                chunks.append(f"// ==================== {rel} ====================\n{p.read_text().rstrip()}")
+                loaded_names.append(rel)
+
+        adapter = kdir / "ref_xpu_serve.cpp"
+        if adapter.exists():
+            rel_adapter = f"tools/kernel_lab/kernels/{kid}/ref_xpu_serve.cpp"
+            chunks.append(f"// ==================== {rel_adapter} (entry-point adapter) ====================\n{adapter.read_text().rstrip()}")
+            loaded_names.append("ref_xpu_serve.cpp")
+
+        if chunks:
+            combined = "\n\n".join(chunks)
+            return combined[:80000], ", ".join(loaded_names)
         p = kdir / "ref_tuned.cpp"
         return (p.read_text(), "ref_tuned.cpp (fallback)") if p.exists() else ("", "")
     return "", ""
 
 
-def _build_per_shape_feedback(sc: dict, unit: str) -> str:
+def _build_live_xpu_serve_profile(anchors: dict, unit: str) -> str:
+    xs = anchors.get("xpu_serve") or {}
+    shapes = [s for s in xs.get("shapes", []) if s.get("timed")]
+    if not shapes:
+        return ""
     lines = [
-        f"| Shape | Dimensions | Time (us) | Throughput ({unit}) | % HW Peak | Ref (us) | % of Ref |",
-        "|---|---|---:|---:|---:|---:|---:|",
+        f"| Shape | Dimensions | Live `xpu-serve` (us) | Throughput ({unit}) |",
+        "|---|---|---:|---:|",
     ]
+    for s in shapes:
+        lines.append(
+            f"| `{s['tag']}` | {s['desc']} | {s['us']:.2f} | {s['throughput']:.1f} |"
+        )
+    return "\n".join(lines)
+
+
+def _build_per_shape_feedback(sc: dict, unit: str, anchors: dict | None = None) -> str:
+    xs_map: dict[str, float] = {}
+    if anchors and anchors.get("xpu_serve"):
+        for s in anchors["xpu_serve"].get("shapes", []):
+            if s.get("timed") and s.get("us", 0) > 0:
+                xs_map[s["tag"]] = float(s["us"])
+
+    has_xs = bool(xs_map)
+    if has_xs:
+        lines = [
+            f"| Shape | Dimensions | Time (us) | Throughput ({unit}) | % HW Peak | Ref (us) | Live XS (us) | vs Live XS |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    else:
+        lines = [
+            f"| Shape | Dimensions | Time (us) | Throughput ({unit}) | % HW Peak | Ref (us) | % of Ref |",
+            "|---|---|---:|---:|---:|---:|---:|",
+        ]
     for p in sc.get("per_shape", []):
-        lines.append(
-            f"| `{p['tag']}` | {p['desc']} | {p['us']:.2f} | {p['throughput']:.1f} | "
-            f"{p['pct_hw_peak']:.1f}% | {p['ref_us']:.2f} | {p['pct_of_ref']:.1f}% |"
-        )
+        if has_xs:
+            xs_u = xs_map.get(p["tag"], 0.0)
+            vs_xs = f"{100.0 * xs_u / p['us']:.1f}%" if (xs_u > 0 and p["us"] > 0) else "—"
+            xs_s = f"{xs_u:.2f}" if xs_u > 0 else "—"
+            lines.append(
+                f"| `{p['tag']}` | {p['desc']} | {p['us']:.2f} | {p['throughput']:.1f} | "
+                f"{p['pct_hw_peak']:.1f}% | {p['ref_us']:.2f} | {xs_s} | {vs_xs} |"
+            )
+        else:
+            lines.append(
+                f"| `{p['tag']}` | {p['desc']} | {p['us']:.2f} | {p['throughput']:.1f} | "
+                f"{p['pct_hw_peak']:.1f}% | {p['ref_us']:.2f} | {p['pct_of_ref']:.1f}% |"
+            )
     if sc.get("per_shape"):
-        weakest = min(sc["per_shape"], key=lambda x: x["pct_of_ref"] if x["pct_of_ref"] > 0 else 9999.0)
-        lines.append(
-            f"\nSlowest relative bottleneck: `{weakest['tag']}` ({weakest['desc']}) at "
-            f"{weakest['us']:.2f} us ({weakest['pct_of_ref']:.1f}% of ref, {weakest['pct_hw_peak']:.1f}% HW peak)."
-        )
+        if has_xs:
+            weakest = min(
+                sc["per_shape"],
+                key=lambda x: (xs_map.get(x["tag"], 0.0) / x["us"]) if (x["us"] > 0 and xs_map.get(x["tag"], 0.0) > 0) else 9999.0,
+            )
+            xs_u = xs_map.get(weakest["tag"], 0.0)
+            vs_xs = (100.0 * xs_u / weakest["us"]) if (xs_u > 0 and weakest["us"] > 0) else 0.0
+            lines.append(
+                f"\nSlowest relative bottleneck vs live `xpu-serve`: `{weakest['tag']}` ({weakest['desc']}) at "
+                f"{weakest['us']:.2f} us vs live `{xs_u:.2f} us` ({vs_xs:.1f}% of live, {weakest['pct_hw_peak']:.1f}% HW peak)."
+            )
+        else:
+            weakest = min(sc["per_shape"], key=lambda x: x["pct_of_ref"] if x["pct_of_ref"] > 0 else 9999.0)
+            lines.append(
+                f"\nSlowest relative bottleneck: `{weakest['tag']}` ({weakest['desc']}) at "
+                f"{weakest['us']:.2f} us ({weakest['pct_of_ref']:.1f}% of ref, {weakest['pct_hw_peak']:.1f}% HW peak)."
+            )
     return "\n".join(lines)
 
 
@@ -499,10 +571,11 @@ def run_track_b_optimize(
     xmx_block = ""
     if xmx_header:
         xmx_txt = (COMMON_DIR / "xmx_intrinsics.hpp").read_text()
+        xmx_device_part = xmx_txt.split("#else")[0].rstrip()
         xmx_block = (
             "\n\n## Optional Xe2 XMX & 2D Block-Load Intrinsics Header Available\n"
             "You may `#include \"xmx_intrinsics.hpp\"` directly in your solution (requires `[[sycl::reqd_sub_group_size(16)]]`).\n"
-            "```cpp\n" + xmx_txt[:4500] + "\n```\n"
+            "```cpp\n" + xmx_device_part + "\n```\n"
         )
 
     naive_us, tuned_us, _, tuned_tp = get_anchor_gmeans(anchors)
@@ -516,12 +589,38 @@ def run_track_b_optimize(
     )
     seed_block = ""
     if seed_code:
-        seed_block = (
-            f"\n\n## Starting Seed Implementation (`{seed_label}`)\n"
-            f"Study this working implementation and engineer a strictly faster version for Intel Arc Pro B60 (Xe2) "
-            f"while preserving 100% correctness across all dynamic and hidden odd/unaligned shapes:\n"
-            f"```cpp\n{seed_code}\n```\n"
-        )
+        if seed_from == "xpu-serve":
+            live_prof = _build_live_xpu_serve_profile(anchors, unit)
+            live_prof_block = (
+                f"\nMeasured per-shape profile of this live `xpu-serve` implementation on `{dev['name']}`:\n{live_prof}\n"
+                if live_prof
+                else ""
+            )
+            xmx_note = (
+                " Use `#include \"xmx_intrinsics.hpp\"` (types live in `klab_xmx::`) instead of `backend/sycl/core/sycl_xmx.h`."
+                if xmx_header
+                else ""
+            )
+            seed_block = (
+                f"\n\n## Current Live `xpu-serve` Production Implementation (`{seed_label}`)\n"
+                f"Below is our **actual live production `xpu-serve` implementation** as-is (`{xs_us:.2f} us` / `{xs_tp:.1f} {unit}` gmean).{live_prof_block}\n"
+                f"Your task: **start from this optimized production implementation, adapt it into a single self-contained `.cpp` file "
+                f"implementing `{spec['entry_symbol']}` (matching `kernel_api.hpp`), and modify/optimize it to be strictly faster than `{xs_us:.2f} us`** "
+                f"while preserving 100% correctness across all dynamic and hidden odd/unaligned shapes.\n"
+                f"**Standalone compilation rules (CRITICAL):**\n"
+                f"- Do NOT `#include \"backend/sycl/...\"` or reference `xs::sycl_be` — internal `xpu-serve` headers are forbidden and will fail static check.\n"
+                f"- Include only `#include \"kernel_api.hpp\"`, standard C++/SYCL headers (`<sycl/sycl.hpp>`),{xmx_note}\n"
+                f"- Inline only the parts needed for `{spec['entry_symbol']}` (note: `syclex = sycl::ext::oneapi::experimental`, `intelex = sycl::ext::intel::experimental`, "
+                f"`launch_wide` in `sycl_quant_gemm.cpp` is `launch_tiles<1, 256, ...>`, and `ceil_div(a, b) = (a + b - 1) / b`).\n"
+                f"```cpp\n{seed_code}\n```\n"
+            )
+        else:
+            seed_block = (
+                f"\n\n## Starting Seed Implementation (`{seed_label}`)\n"
+                f"Study this working implementation and engineer a strictly faster version for Intel Arc Pro B60 (Xe2) "
+                f"while preserving 100% correctness across all dynamic and hidden odd/unaligned shapes:\n"
+                f"```cpp\n{seed_code}\n```\n"
+            )
 
     cur_prompt = (
         f"{prompt_text}\n\n---\n\n"
@@ -622,10 +721,15 @@ def run_track_b_optimize(
                 traj_lines.append(f"| {rl['round']} | {st} | {us_s} | {tp_s} | {rf_s} | {nt} |")
 
             if ev.get("compile_ok") and ev.get("all_correct"):
+                vs_xs_note = (
+                    f", `{100.0 * xs_us / sc['gmean_us']:.1f}%` of live `xpu-serve`"
+                    if (xs_us > 0 and sc["gmean_us"] > 0)
+                    else ""
+                )
                 last_fb = (
                     f"Round {rnd} **PASSED** all shapes: `{sc['gmean_us']:.2f} us` (`{sc['gmean_throughput']:.1f} {unit}`, "
-                    f"`{100.0 * sc['ratio_vs_ref']:.1f}%` of `ref_tuned`).\n\n"
-                    f"Per-shape profile:\n{_build_per_shape_feedback(sc, unit)}\n"
+                    f"`{100.0 * sc['ratio_vs_ref']:.1f}%` of `ref_tuned`{vs_xs_note}).\n\n"
+                    f"Per-shape profile:\n{_build_per_shape_feedback(sc, unit, anchors=anchors)}\n"
                 )
             else:
                 fk, ed = _format_failure_feedback(ev)

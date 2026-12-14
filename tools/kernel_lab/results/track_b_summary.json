@@ -2090,5 +2090,405 @@
         "error_short": ""
       }
     ]
+  },
+  {
+    "run_id": "partA_k23_m1",
+    "slot": "m1",
+    "timestamp": "2026-12-14T06:22:21",
+    "kernel": "k23_xmx_gemv_verify",
+    "model": "github-copilot/gemini-4-neon:high",
+    "seed_from": "ref",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 2,
+    "best_gmean_us": 48.946,
+    "best_throughput": 281.95,
+    "ratio_vs_ref": 10.626,
+    "ratio_vs_xpu_serve": 1.016,
+    "is_port_candidate": true,
+    "promoted_champion": false,
+    "cost": 4.7238,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 148.909,
+        "throughput": 92.68,
+        "tokens": {
+          "input": 3735,
+          "output": 57314,
+          "reasoning": 48246,
+          "cacheRead": 0,
+          "total": 61049,
+          "cost": 0.8709
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 48.946,
+        "throughput": 281.95,
+        "tokens": {
+          "input": 12660,
+          "output": 59222,
+          "reasoning": 49135,
+          "cacheRead": 0,
+          "total": 71882,
+          "cost": 0.9263
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 13716,
+          "output": 55938,
+          "reasoning": 48138,
+          "cacheRead": 0,
+          "total": 69654,
+          "cost": 0.8802
+        },
+        "error_short": "8 shape(s) failed: edge_m3_n48_k256_g32 (Mismatch in Y at idx=48 (got=0.712196, ref=2.31305))"
+      },
+      {
+        "round": 4,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 13539,
+          "output": 65536,
+          "reasoning": 56650,
+          "cacheRead": 0,
+          "total": 79075,
+          "cost": 1.0237
+        },
+        "error_short": "No <code>...</code> block found in model response."
+      },
+      {
+        "round": 5,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 13233,
+          "output": 65536,
+          "reasoning": 65536,
+          "cacheRead": 0,
+          "total": 78769,
+          "cost": 1.0227
+        },
+        "error_short": "bash: initialize_job_control: no job control in background: Bad file descriptor"
+      }
+    ]
+  },
+  {
+    "run_id": "partA_k23_m2",
+    "slot": "m2",
+    "timestamp": "2026-12-14T07:02:58",
+    "kernel": "k23_xmx_gemv_verify",
+    "model": "github-copilot/claude-sonnet-5.5:high",
+    "seed_from": "ref",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 5,
+    "best_gmean_us": 55.678,
+    "best_throughput": 247.86,
+    "ratio_vs_ref": 9.341,
+    "ratio_vs_xpu_serve": 0.894,
+    "is_port_candidate": false,
+    "promoted_champion": false,
+    "cost": 1.2538,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 87.242,
+        "throughput": 158.19,
+        "tokens": {
+          "input": 4,
+          "output": 30022,
+          "reasoning": 25297,
+          "cacheRead": 0,
+          "total": 34932,
+          "cost": 0.3125
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 0,
+          "output": 0,
+          "reasoning": 0,
+          "cacheRead": 0,
+          "total": 0,
+          "cost": 0.0
+        },
+        "error_short": "timeout after 900s"
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 105.308,
+        "throughput": 131.05,
+        "tokens": {
+          "input": 4,
+          "output": 12486,
+          "reasoning": 7035,
+          "cacheRead": 0,
+          "total": 20576,
+          "cost": 0.1451
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 69.86,
+        "throughput": 197.54,
+        "tokens": {
+          "input": 4,
+          "output": 46888,
+          "reasoning": 40744,
+          "cacheRead": 0,
+          "total": 55546,
+          "cost": 0.4905
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 55.678,
+        "throughput": 247.86,
+        "tokens": {
+          "input": 8,
+          "output": 25494,
+          "reasoning": 19042,
+          "cacheRead": 0,
+          "total": 45780,
+          "cost": 0.3057
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "partB_k23_m1",
+    "slot": "m1",
+    "timestamp": "2026-12-14T07:47:32",
+    "kernel": "k23_xmx_gemv_verify",
+    "model": "github-copilot/gemini-4-neon:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 1,
+    "best_gmean_us": 46.025,
+    "best_throughput": 299.84,
+    "ratio_vs_ref": 11.3,
+    "ratio_vs_xpu_serve": 1.081,
+    "is_port_candidate": true,
+    "promoted_champion": false,
+    "cost": 4.7116,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 46.025,
+        "throughput": 299.84,
+        "tokens": {
+          "input": 16050,
+          "output": 48811,
+          "reasoning": 39830,
+          "cacheRead": 0,
+          "total": 64861,
+          "cost": 0.7803
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 11416,
+          "output": 65536,
+          "reasoning": 59008,
+          "cacheRead": 0,
+          "total": 76952,
+          "cost": 1.0173
+        },
+        "error_short": "No <code>...</code> block found in model response."
+      },
+      {
+        "round": 3,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10811,
+          "output": 65536,
+          "reasoning": 56468,
+          "cacheRead": 0,
+          "total": 76347,
+          "cost": 1.0155
+        },
+        "error_short": "No <code>...</code> block found in model response."
+      },
+      {
+        "round": 4,
+        "compile_ok": false,
+        "all_correct": false,
+        "gmean_us": 0.0,
+        "throughput": 0.0,
+        "tokens": {
+          "input": 10839,
+          "output": 65536,
+          "reasoning": 65536,
+          "cacheRead": 0,
+          "total": 76375,
+          "cost": 1.0156
+        },
+        "error_short": "bash: initialize_job_control: no job control in background: Bad file descriptor"
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 80.383,
+        "throughput": 171.68,
+        "tokens": {
+          "input": 10894,
+          "output": 56687,
+          "reasoning": 44452,
+          "cacheRead": 0,
+          "total": 67581,
+          "cost": 0.883
+        },
+        "error_short": ""
+      }
+    ]
+  },
+  {
+    "run_id": "partB_k23_m2",
+    "slot": "m2",
+    "timestamp": "2026-12-14T07:56:16",
+    "kernel": "k23_xmx_gemv_verify",
+    "model": "github-copilot/claude-sonnet-5.5:high",
+    "seed_from": "xpu-serve",
+    "xmx_header": true,
+    "rounds": 5,
+    "best_round": 3,
+    "best_gmean_us": 45.032,
+    "best_throughput": 306.46,
+    "ratio_vs_ref": 11.55,
+    "ratio_vs_xpu_serve": 1.105,
+    "is_port_candidate": true,
+    "promoted_champion": false,
+    "cost": 0.6624,
+    "round_trajectory": [
+      {
+        "round": 1,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 54.739,
+        "throughput": 252.11,
+        "tokens": {
+          "input": 4,
+          "output": 10389,
+          "reasoning": 3823,
+          "cacheRead": 0,
+          "total": 30543,
+          "cost": 0.1543
+        },
+        "error_short": ""
+      },
+      {
+        "round": 2,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 59.618,
+        "throughput": 231.48,
+        "tokens": {
+          "input": 4,
+          "output": 10576,
+          "reasoning": 3753,
+          "cacheRead": 0,
+          "total": 19723,
+          "cost": 0.1286
+        },
+        "error_short": ""
+      },
+      {
+        "round": 3,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 45.032,
+        "throughput": 306.46,
+        "tokens": {
+          "input": 4,
+          "output": 10719,
+          "reasoning": 3979,
+          "cacheRead": 0,
+          "total": 19900,
+          "cost": 0.1301
+        },
+        "error_short": ""
+      },
+      {
+        "round": 4,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 46.021,
+        "throughput": 299.87,
+        "tokens": {
+          "input": 4,
+          "output": 11939,
+          "reasoning": 5281,
+          "cacheRead": 0,
+          "total": 21335,
+          "cost": 0.1429
+        },
+        "error_short": ""
+      },
+      {
+        "round": 5,
+        "compile_ok": true,
+        "all_correct": true,
+        "gmean_us": 55.974,
+        "throughput": 246.55,
+        "tokens": {
+          "input": 4,
+          "output": 8291,
+          "reasoning": 1536,
+          "cacheRead": 0,
+          "total": 17722,
+          "cost": 0.1065
+        },
+        "error_short": ""
+      }
+    ]
   }
 ]
