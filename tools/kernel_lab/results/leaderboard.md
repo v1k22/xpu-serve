@@ -1,6 +1,6 @@
 # Kernel Lab — Track A (`sycl-bench`) Leaderboard
 
-- **Generated**: 2026-12-13T04:58:48 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
+- **Generated**: 2026-12-15T02:22:45 | **Target**: `Intel Arc Pro B60` (`arc-pro-b60`)
 - **Deterministic SOTA-Normalized Scoring**: Recomputed from immutable raw `gmean_us` in `runs_summary.json` against each kernel's current 100-pt ceiling `T_best = min(ref_tuned, fastest valid Track A run)`.
   - Fail compile/correctness: `0.00`
   - Pass correctness, slower than `ref_naive`: `10 + 10 * (T_naive / T_cand)` → `(10, 20)`
@@ -33,7 +33,7 @@
 | `k20_paged_attention_d256` | L3 | GB/s | 24408.93 us (2.4) | 1910.69 us (30.8) | 190.43 us (309.3) | **1910.69 us** (30.8) | — |
 | `k21_gdn_scan` | L3 | GB/s | 53276.92 us (1.3) | 11455.48 us (6.2) | 812.81 us (87.1) | **11455.48 us** (6.2) | — |
 | `k22_dflash_selector` | L2 | GB/s | 89.42 us (13.3) | 21.25 us (55.8) | 5.36 us (221.1) | **21.25 us** (55.8) | [`github-copilot/gemini-4-neon:high` (TB, 5.80 us)](champions/k22_dflash_selector/best_candidate.cpp) |
-| `k23_xmx_gemv_verify` | L3 | GB/s | 1906.50 us (7.2) | 520.10 us (26.5) | 49.75 us (277.4) | **520.10 us** (26.5) | — |
+| `k23_xmx_gemv_verify` | L3 | GB/s | 1906.50 us (7.2) | 520.10 us (26.5) | 35.41 us (389.8) | **520.10 us** (26.5) | [`github-copilot/gemini-4-neon:high` (TB, 31.28 us)](champions/k23_xmx_gemv_verify/best_candidate.cpp) |
 | `k24_two_stage_head` | L3 | GB/s | 2997.34 us (106.9) | 1124.33 us (285.0) | 903.41 us (354.7) | **1124.33 us** (285.0) | — |
 
 ## Model Summary (Track A — Latest Run per Kernel)
@@ -305,6 +305,7 @@
 
 </details>
 
+
 ## Track B (`kernel-lab`) Optimization Campaigns (Round 1–N)
 
 | Kernel | Slot | Model | Seed | Rounds | Round 1–N Progression | Best (us) | Throughput | Port? |
@@ -338,4 +339,38 @@
 | `k22_dflash_selector` | — | `github-copilot/gemini-4-neon:high` | `ref` | 5 | R1:11.3us → R2:14.4us → R3:6.7us → R4:FAIL → R5:FAIL | **6.68** | 177.6 GB/s | **YES!** |
 | `k22_dflash_selector` | — | `openai/gpt-6.3-astra:high` | `ref` | 3 | R1:7.2us → R2:8.2us → R3:8.5us | **7.16** | 165.6 GB/s | **YES!** |
 | `k22_dflash_selector` | — | `github-copilot/gemini-4-neon:high` | `champion` | 5 | R1:12.0us → R2:5.8us → R3:FAIL → R4:FAIL → R5:6.3us | **5.80** | 204.4 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | m1 | `github-copilot/gemini-4-neon:high` | `ref` | 5 | R1:148.9us → R2:48.9us → R3:FAIL → R4:FAIL → R5:FAIL | **48.95** | 281.9 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | m2 | `github-copilot/claude-sonnet-5.5:high` | `ref` | 5 | R1:87.2us → R2:FAIL → R3:105.3us → R4:69.9us → R5:55.7us | **55.68** | 247.9 GB/s | no |
+| `k23_xmx_gemv_verify` | m1 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 5 | R1:46.0us → R2:FAIL → R3:FAIL → R4:FAIL → R5:80.4us | **46.02** | 299.8 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | m2 | `github-copilot/claude-sonnet-5.5:high` | `xpu-serve` | 5 | R1:54.7us → R2:59.6us → R3:45.0us → R4:46.0us → R5:56.0us | **45.03** | 306.5 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | — | `openai/gpt-6.3-astra:high` | `xpu-serve` | 3 | R1:FAIL → R2:39.7us → R3:49.3us | **39.67** | 347.8 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | — | `openai/gpt-6.3-astra:high` | `champion` | 3 | R1:39.9us → R2:46.0us → R3:39.2us | **39.20** | 352.0 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L1_b1 | `openai/gpt-6.2-astra:low` | `xpu-serve` | 2 | R1:FAIL → R2:168.3us | **168.31** | 82.0 GB/s | no |
+| `k23_xmx_gemv_verify` | L2_b1 | `openai/gpt-6.2-astra:low` | `xpu-serve` | 2 | R1:FAIL → R2:163.1us | **163.13** | 84.6 GB/s | no |
+| `k23_xmx_gemv_verify` | L3_b1 | `openai/gpt-6.2-astra:low` | `xpu-serve` | 2 | R1:70.9us → R2:FAIL | **70.89** | 194.7 GB/s | no |
+| `k23_xmx_gemv_verify` | L4_b1 | `openai/gpt-6.2-astra:low` | `xpu-serve` | 2 | R1:163.3us → R2:125.8us | **125.81** | 109.7 GB/s | no |
+| `k23_xmx_gemv_verify` | L5_b1 | `openai/gpt-6.2-astra:low` | `xpu-serve` | 2 | R1:FAIL → R2:101.6us | **101.61** | 135.8 GB/s | no |
+| `k23_xmx_gemv_verify` | L1_b1 | `gemini-4-neon-high` | `xpu-serve` | 3 | R1:65.6us → R2:38.6us → R3:35.5us | **35.54** | 388.3 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L1_b1 | `anthropic/claude-opus-5-5:high` | `xpu-serve` | 3 | R1:41.4us → R2:34.9us → R3:36.6us | **34.92** | 395.2 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L1_b2 | `anthropic/claude-sonnet-5-5:high` | `xpu-serve` | 3 | R1:43.0us → R2:42.9us → R3:40.5us | **40.49** | 340.8 GB/s | no |
+| `k23_xmx_gemv_verify` | L2_b1 | `gemini-4-neon-high` | `xpu-serve` | 3 | R1:50.5us → R2:53.3us → R3:68.1us | **50.47** | 273.4 GB/s | no |
+| `k23_xmx_gemv_verify` | L1_b3 | `openai/gpt-6.3-astra:high` | `xpu-serve` | 3 | R1:41.3us → R2:40.4us → R3:37.4us | **37.45** | 368.5 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L3_b1 | `gemini-4-neon-high` | `xpu-serve` | 3 | R1:40.9us → R2:33.6us → R3:50.7us | **33.55** | 411.3 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L1_b4 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:FAIL → R2:FAIL → R3:FAIL | FAIL | — | no |
+| `k23_xmx_gemv_verify` | L2_b1 | `anthropic/claude-opus-5-5:high` | `xpu-serve` | 3 | R1:43.2us → R2:FAIL → R3:35.2us | **35.22** | 391.9 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L2_b2 | `anthropic/claude-sonnet-5-5:high` | `xpu-serve` | 3 | R1:37.6us → R2:36.9us → R3:46.4us | **36.90** | 374.1 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L2_b3 | `openai/gpt-6.3-astra:high` | `xpu-serve` | 3 | R1:38.2us → R2:43.3us → R3:35.5us | **35.52** | 388.5 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L2_b4 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:31.3us → R2:FAIL → R3:FAIL | **31.28** | 441.2 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L3_b1 | `anthropic/claude-opus-5-5:high` | `xpu-serve` | 3 | R1:38.1us → R2:39.7us → R3:36.8us | **36.81** | 374.9 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L3_b2 | `anthropic/claude-sonnet-5-5:high` | `xpu-serve` | 3 | R1:35.3us → R2:43.6us → R3:42.9us | **35.27** | 391.3 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L3_b3 | `openai/gpt-6.3-astra:high` | `xpu-serve` | 3 | R1:38.1us → R2:FAIL → R3:42.4us | **38.06** | 362.6 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L3_b4 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:FAIL → R2:36.7us → R3:FAIL | **36.66** | 376.4 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L4_b1 | `anthropic/claude-opus-5-5:high` | `xpu-serve` | 3 | R1:46.3us → R2:41.0us → R3:50.8us | **40.96** | 336.9 GB/s | no |
+| `k23_xmx_gemv_verify` | L4_b2 | `anthropic/claude-sonnet-5-5:high` | `xpu-serve` | 3 | R1:31.7us → R2:41.5us → R3:42.1us | **31.69** | 435.5 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L4_b3 | `openai/gpt-6.3-astra:high` | `xpu-serve` | 3 | R1:34.7us → R2:41.8us → R3:35.7us | **34.68** | 398.0 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L4_b4 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:FAIL → R2:FAIL → R3:49.3us | **49.30** | 279.9 GB/s | no |
+| `k23_xmx_gemv_verify` | L5_b1 | `anthropic/claude-opus-5-5:high` | `xpu-serve` | 3 | R1:36.2us → R2:33.1us → R3:50.0us | **33.13** | 416.6 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L5_b2 | `anthropic/claude-sonnet-5-5:high` | `xpu-serve` | 3 | R1:33.7us → R2:39.4us → R3:46.0us | **33.70** | 409.5 GB/s | **YES!** |
+| `k23_xmx_gemv_verify` | L5_b3 | `openai/gpt-6.3-astra:high` | `xpu-serve` | 3 | R1:46.4us → R2:55.5us → R3:63.3us | **46.40** | 297.4 GB/s | no |
+| `k23_xmx_gemv_verify` | L5_b4 | `github-copilot/gemini-4-neon:high` | `xpu-serve` | 3 | R1:FAIL → R2:FAIL → R3:FAIL | FAIL | — | no |
 

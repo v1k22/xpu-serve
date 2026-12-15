@@ -104,7 +104,7 @@ def collect_champion_points(
                     "compile_ok": bool(r.get("compile_ok", ok)),
                     "us": float(r.get("gmean_us", 0.0) or 0.0) if ok else 0.0,
                     "tp": float(r.get("throughput", 0.0) or 0.0) if ok else 0.0,
-                    "label": f"R{rnd}",
+                    "label": str(r.get("label") or f"R{rnd}"),
                 })
             if pts:
                 return pts, "Round #"

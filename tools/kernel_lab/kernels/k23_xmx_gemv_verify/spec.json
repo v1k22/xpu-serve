@@ -11,9 +11,11 @@
   "xpu_serve_ref": "src/backend/sycl/gemm/sycl_xmx_gemv.cpp (gemv_quant_xmx)",
   "xpu_serve_seed_files": [
     "src/backend/sycl/gemm/sycl_xmx_gemv_kernel.h",
+    "src/backend/sycl/gemm/sycl_xmx_q4_gemv.cpp",
     "src/backend/sycl/gemm/sycl_xmx_gemv.cpp"
   ],
   "xpu_serve_sources": [
+    "src/backend/sycl/gemm/sycl_xmx_q4_gemv.cpp",
     "src/backend/sycl/gemm/sycl_xmx_gemv.cpp",
     "src/backend/sycl/gemm/sycl_quant_gemm.cpp",
     "src/backend/sycl/gemm/sycl_gemv.cpp",

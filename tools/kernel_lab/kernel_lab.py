@@ -22,6 +22,7 @@ from lab.config import (
     resolve_kernel_id,
 )
 from lab.executor import build_harness, eval_cpp_local
+from lab.harnesses import DEFAULT_HARNESS, describe_harnesses, list_harnesses
 from lab.plotting import refresh_all_champion_plots
 from lab.reporting import build_leaderboard, print_champions_table
 from lab.scaffold import scaffold_kernel
@@ -32,6 +33,7 @@ from lab.tracks import (
     run_track_a_suite,
     run_track_b_multi,
     run_track_b_optimize,
+    run_track_b_tree,
 )
 
 
@@ -134,6 +136,8 @@ def main():
         pr.add_argument("--label", default=None)
         pr.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         pr.add_argument("--gpu", type=int, default=0)
+        pr.add_argument("--harness", choices=list_harnesses(), default=DEFAULT_HARNESS,
+                        help=f"Default LLM CLI harness (default: {DEFAULT_HARNESS}). Per-model prefixes like `agy/<model>` override this.")
 
     ps = sub.add_parser("run-suite", help="Track A (sycl-bench): evaluate across multiple kernels with fast_p summary")
     ps.add_argument("--model", default=None, help="Single model (or comma-separated list)")
@@ -145,6 +149,8 @@ def main():
     ps.add_argument("--timeout", type=int, default=900)
     ps.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
     ps.add_argument("--gpu", type=int, default=0)
+    ps.add_argument("--harness", choices=list_harnesses(), default=DEFAULT_HARNESS,
+                    help=f"Default LLM CLI harness (default: {DEFAULT_HARNESS}). Per-model prefixes like `agy/<model>` override this.")
 
     for alias in ("optimize", "lab"):
         po = sub.add_parser(alias, help="Track B (kernel-lab): iterative profiling-guided kernel optimizer")
@@ -152,6 +158,10 @@ def main():
         po.add_argument("--models", default=None, help="Comma-separated list of models to run sequentially (duplicates allowed)")
         po.add_argument("--kernel", required=True)
         po.add_argument("--rounds", type=int, default=4, help="Number of profiling-guided optimization rounds per model")
+        po.add_argument("--levels", type=int, default=1,
+                        help="Evolutionary tree levels: at each level all --models run --rounds from the previous level's best kernel (default: 1)")
+        po.add_argument("--stop-if-stalled", action="store_true",
+                        help="With --levels > 1: stop tree search early if an entire level fails to beat the current best")
         po.add_argument("--cooldown", type=int, default=30, help="Cooldown seconds between rounds and between models (default: 30)")
         po.add_argument("--seed-from", choices=["scratch", "ref", "champion", "xpu-serve"], default="champion",
                         help="Round 1 seed mode: scratch (from spec only), ref (Part A: ref_tuned.cpp), "
@@ -164,6 +174,10 @@ def main():
         po.add_argument("--label", default=None)
         po.add_argument("--device", default=DEFAULT_DEVICE, help="Hardware profile key in devices.json")
         po.add_argument("--gpu", type=int, default=0)
+        po.add_argument("--harness", choices=list_harnesses(), default=DEFAULT_HARNESS,
+                        help=f"Default LLM CLI harness (default: {DEFAULT_HARNESS}). Per-model prefixes like `agy/<model>` override this.")
+
+    sub.add_parser("harnesses", help="List available pluggable LLM CLI harnesses")
 
     for alias in ("leaderboard", "rescore"):
         pb = sub.add_parser(alias, help="Deterministically recompute Track A SOTA-normalized leaderboard")
@@ -192,13 +206,19 @@ def main():
         cmd_calibrate(args)
     elif args.cmd == "eval-file":
         cmd_eval_file(args)
+    elif args.cmd == "harnesses":
+        print(f"{'Harness':12s} {'Default':8s}  {'Description'}")
+        print("-" * 96)
+        for name, desc in describe_harnesses():
+            d = "yes" if name == DEFAULT_HARNESS else ""
+            print(f"{name:12s} {d:8s}  {desc}")
     elif args.cmd in ("run", "bench"):
         models = _parse_models(args.model, args.models)
         for idx, m in enumerate(models, 1):
             lbl = f"{args.label}_m{idx}" if (args.label and len(models) > 1) else args.label
             run_track_a_kernel(
                 model=m, kid=args.kernel, retries=args.retries, timeout=args.timeout,
-                device=args.device, label=lbl, gpu_id=args.gpu,
+                device=args.device, label=lbl, gpu_id=args.gpu, harness=args.harness,
             )
             if idx < len(models) and args.cooldown > 0:
                 print(f"[Cooldown] Waiting {args.cooldown}s before next model (m{idx + 1}/{len(models)})...", flush=True)
@@ -212,18 +232,29 @@ def main():
                 print(f"[Cooldown] Waiting {args.cooldown}s before next model (m{idx + 1}/{len(models)})...", flush=True)
                 time.sleep(args.cooldown)
     elif args.cmd in ("optimize", "lab"):
+        if args.levels < 1:
+            sys.exit("--levels must be >= 1")
         models = _parse_models(args.model, args.models)
-        if len(models) == 1:
+        if args.levels > 1:
+            run_track_b_tree(
+                models=models, kid=args.kernel, rounds=args.rounds, levels=args.levels,
+                seed_from=args.seed_from, xmx_header=args.xmx_header, promote=not args.no_promote,
+                timeout=args.timeout, device=args.device, label=args.label, gpu_id=args.gpu,
+                cooldown=args.cooldown, stop_if_stalled=args.stop_if_stalled, harness=args.harness,
+            )
+        elif len(models) == 1:
             run_track_b_optimize(
                 model=models[0], kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
                 xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
                 device=args.device, label=args.label, gpu_id=args.gpu, cooldown=args.cooldown,
+                harness=args.harness,
             )
         else:
             run_track_b_multi(
                 models=models, kid=args.kernel, rounds=args.rounds, seed_from=args.seed_from,
                 xmx_header=args.xmx_header, promote=not args.no_promote, timeout=args.timeout,
                 device=args.device, label=args.label, gpu_id=args.gpu, cooldown=args.cooldown,
+                harness=args.harness,
             )
     elif args.cmd in ("leaderboard", "rescore"):
         build_leaderboard(device=args.device, write_scorecards=args.write_scorecards)

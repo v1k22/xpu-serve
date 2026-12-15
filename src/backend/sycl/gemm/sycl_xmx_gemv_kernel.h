@@ -13,8 +13,8 @@
 // same features with act(gate) * up in its epilogue (theirs: [gate | up] packed as one matrix and silu from a table,
 // for an ESIMD exp; ours sycl::exp as act_mul).
 //
-// The matrix-engine GEMV's kernel (sycl_xmx_gemv.cpp describes it) and its launch, shared by the two files that
-// instantiate it (launch_narrow, launch_chains, launch_wide below). Included by .cpp files only.
+// The matrix-engine GEMV's kernel (sycl_xmx_gemv.cpp describes it) and its launch, shared by the files that
+// instantiate it (launch_narrow, launch_chains, launch_wide, launch_q4_single below). Included by .cpp files only.
 
 #pragma once
 
@@ -118,6 +118,7 @@ struct Kernel {
 
     static short8_v a_tile(const ushort8_v& a) { return __builtin_bit_cast(short8_v, a); }
 
+    [[sycl::reqd_sub_group_size(kSubGroup)]]
     void operator()(sycl::nd_item<1> it) const {
         const sycl::sub_group sg = it.get_sub_group();
         const int lane = static_cast<int>(sg.get_local_linear_id());
@@ -340,11 +341,627 @@ void launch_tiles(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int6
 
 // The launches: at 128 registers up to 8 rows and q4's two chains (launch_narrow, sycl_xmx_gemv.cpp), four chains at
 // 256 (launch_chains, sycl_xmx_gemv.cpp), one chain at 256 for large weights and q8's two chains (launch_wide,
-// sycl_quant_gemm.cpp). Each is compiled where it ran fastest: IGC's code for the same kernel differs from file to
-// file (on the B60, one chain at 256 beside quant_gemm 143 against 152 us; four chains in sycl_xmx_gemv.cpp 74
-// against 90 us at 9216 x 2560 and 32 rows), the cause inside IGC's compile of a module not found.
+// sycl_quant_gemm.cpp), and single-part q4 in its own isolated TU (launch_q4_single, sycl_xmx_q4_gemv.cpp).
 void launch_narrow(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out);
 void launch_chains(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out);
 void launch_wide(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out);
+
+template <typename X, typename Y>
+void launch_q4_single(sycl::queue& q, const X* x, const QuantWeight& w, Y* y, int64_t m, int64_t n, int64_t k,
+                      int64_t compute_units, void* scratch, bool add);
+
+// Q4 panel-major XMX GEMV primitives (128-column / 64-byte cache-line panels, 64 + q FP16 widening).
+constexpr int kQ4Panel = 128;
+
+inline int q4_rows(int64_t m) {
+    return m <= 4 ? 4 : m <= 8 ? 8 : m <= 16 ? 16 : 32;
+}
+
+template <int G>
+struct alignas((kQ4Panel / G) * sizeof(half)) Q4Meta {
+    static constexpr int kCount = kQ4Panel / G;
+    half value[kCount];
+};
+
+template <int G>
+inline Q4Meta<G> load_q4_meta(const half* p) {
+    Q4Meta<G> res;
+    __builtin_memcpy(&res, __builtin_assume_aligned(p, alignof(Q4Meta<G>)), sizeof(res));
+    return res;
+}
+
+inline sycl::vec<uint32_t, 16> load_q4_codes(const uint8_t* p) {
+    sycl::vec<uint32_t, 16> res;
+    __builtin_memcpy(&res, __builtin_assume_aligned(p, 64), sizeof(res));
+    return res;
+}
+
+// Widen 16 Q4 columns (2 dwords of the 64B cache line) to FP16(64 + q) in perm_column(Perm::Q4) order.
+inline int8_v widen_q4_64(const sycl::vec<uint32_t, 16>& line, int run) {
+    constexpr uint32_t kMask = 0x00F000F0u;
+    constexpr uint32_t kBase = 0x54005400u;
+    const uint32_t w0 = line[run * 2];
+    const uint32_t w1 = line[run * 2 + 1];
+    int8_v b;
+    b[0] = static_cast<int>(((w0 << 4) & kMask) | kBase);
+    b[1] = static_cast<int>((w0 & kMask) | kBase);
+    b[2] = static_cast<int>(((w0 >> 4) & kMask) | kBase);
+    b[3] = static_cast<int>(((w0 >> 8) & kMask) | kBase);
+    b[4] = static_cast<int>(((w1 << 4) & kMask) | kBase);
+    b[5] = static_cast<int>((w1 & kMask) | kBase);
+    b[6] = static_cast<int>(((w1 >> 4) & kMask) | kBase);
+    b[7] = static_cast<int>(((w1 >> 8) & kMask) | kBase);
+    return b;
+}
+
+inline void q4_store_out(void* y, size_t at, float v, bool half_y, bool add) {
+    if (half_y) {
+        static_cast<half*>(y)[at] = static_cast<half>(v);
+    } else {
+        float* yf = static_cast<float*>(y);
+        yf[at] = add ? yf[at] + v : v;
+    }
+}
+
+inline short8_v q4_lo_a8(ushort16_v v) {
+    const ushort8_v part = __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7);
+    return __builtin_bit_cast(short8_v, part);
+}
+
+inline short8_v q4_hi_a8(ushort16_v v) {
+    const ushort8_v part = __builtin_shufflevector(v, v, 8, 9, 10, 11, 12, 13, 14, 15);
+    return __builtin_bit_cast(short8_v, part);
+}
+
+inline float q4_reduce_slices_4way(const sycl::local_accessor<float, 1>& slm, int base, int stride, int slices) {
+    float s0 = slm[base];
+    float s1 = slices > 1 ? slm[base + stride] : 0.0f;
+    float s2 = 0.0f;
+    float s3 = 0.0f;
+    if (slices >= 4) {
+        s2 = slm[base + 2 * stride];
+        s3 = slm[base + 3 * stride];
+    } else if (slices == 3) {
+        s2 = slm[base + 2 * stride];
+    }
+    if (slices >= 8) {
+        s0 += slm[base + 4 * stride];
+        s1 += slm[base + 5 * stride];
+        s2 += slm[base + 6 * stride];
+        s3 += slm[base + 7 * stride];
+    } else {
+        if (slices > 4) s0 += slm[base + 4 * stride];
+        if (slices > 5) s1 += slm[base + 5 * stride];
+        if (slices > 6) s2 += slm[base + 6 * stride];
+    }
+    if (slices >= 12) {
+        s0 += slm[base + 8 * stride];
+        s1 += slm[base + 9 * stride];
+        s2 += slm[base + 10 * stride];
+        s3 += slm[base + 11 * stride];
+    } else {
+        if (slices > 8) s0 += slm[base + 8 * stride];
+        if (slices > 9) s1 += slm[base + 9 * stride];
+        if (slices > 10) s2 += slm[base + 10 * stride];
+    }
+    if (slices == 16) {
+        s0 += slm[base + 12 * stride];
+        s1 += slm[base + 13 * stride];
+        s2 += slm[base + 14 * stride];
+        s3 += slm[base + 15 * stride];
+    } else {
+        if (slices > 12) s0 += slm[base + 12 * stride];
+        if (slices > 13) s1 += slm[base + 13 * stride];
+        if (slices > 14) s2 += slm[base + 14 * stride];
+    }
+    return (s0 + s2) + (s1 + s3);
+}
+
+struct Q4MultiArgs {
+    const uint8_t* codes[kQuantGemvParts];
+    const half* scales[kQuantGemvParts];
+    const half* biases[kQuantGemvParts];
+    const half* xh[kQuantGemvParts];
+    const float* xs[kQuantGemvParts];
+    void* y[kQuantGemvParts];
+    int n[kQuantGemvParts];
+    int wg_begin[kQuantGemvParts + 1];
+    int count;
+};
+
+// Lean multi-part non-GLU Q4 kernel (e.g. Q/K/V siblings): no glu_act (sycl::exp/tanh), compact pointer args.
+template <int G, bool AFFINE, int ROWS, int GRF>
+struct Q4MultiKernel {
+    static constexpr int kCr = ROWS == 4 ? 4 : 8;
+    static constexpr int kChains = ROWS / kCr;
+    static constexpr int kGroups = kQ4Panel / G;
+    static constexpr int kGroupRuns = G / kTk;
+    using AccVec = std::conditional_t<ROWS == 4, float4_v, float8_v>;
+
+    Q4MultiArgs args;
+    sycl::local_accessor<float, 1> slm;
+    int m, k, slices;
+    bool half_y, add;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(kSubGroup)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sid = static_cast<int>(sg.get_group_linear_id());
+        const int wg = static_cast<int>(it.get_group(0));
+
+        const uint8_t* codes = args.codes[0];
+        const half* scales = args.scales[0];
+        const half* biases = args.biases[0];
+        const half* xh = args.xh[0];
+        const float* xs_base = args.xs[0];
+        void* y = args.y[0];
+        int n = args.n[0];
+        int begin = 0;
+        #pragma unroll
+        for (int j = 1; j < kQuantGemvParts; ++j) {
+            if (j < args.count && wg >= args.wg_begin[j]) {
+                codes = args.codes[j];
+                scales = args.scales[j];
+                biases = args.biases[j];
+                xh = args.xh[j];
+                xs_base = args.xs[j];
+                y = args.y[j];
+                n = args.n[j];
+                begin = args.wg_begin[j];
+            }
+        }
+        const int feature = (wg - begin) * kSubGroup + lane;
+        const int panels = k / kQ4Panel;
+
+        const uint8_t* const rc = codes + static_cast<size_t>(feature) * static_cast<size_t>(k / 2);
+        const half* const rs = scales + static_cast<size_t>(feature) * static_cast<size_t>(k / G);
+        const half* const rb = AFFINE ? biases + static_cast<size_t>(feature) * static_cast<size_t>(k / G) : rs;
+
+        constexpr int kXWidth = ROWS == 4 ? kQ4Panel - 1 : kQ4Panel * 2 - 1;
+        const int x_height = ROWS == 4 ? 2 * m - 1 : m - 1;
+        const size_t x_panel_size = static_cast<size_t>(m) * kQ4Panel;
+
+        AccVec acc[kChains] = {};
+
+        #pragma unroll 1
+        for (int panel = sid; panel < panels; panel += slices) {
+            const size_t code_off = static_cast<size_t>(panel) * (kQ4Panel / 2);
+            const size_t meta_off = static_cast<size_t>(panel) * kGroups;
+            const sycl::vec<uint32_t, 16> packed = load_q4_codes(rc + code_off);
+            const Q4Meta<G> sv = load_q4_meta<G>(rs + meta_off);
+            Q4Meta<G> bv;
+            if constexpr (AFFINE) bv = load_q4_meta<G>(rb + meta_off);
+
+            const half* const panel_a = xh + static_cast<size_t>(panel) * x_panel_size;
+            const auto x_base = reinterpret_cast<long>(panel_a);
+            const float* const panel_sums = xs_base + meta_off * ROWS;
+
+            #pragma unroll
+            for (int g = 0; g < kGroups; ++g) {
+                AccVec dot[kChains] = {};
+                if constexpr (ROWS == 4) {
+                    #pragma unroll
+                    for (int j = 0; j < kGroupRuns / 2; ++j) {
+                        const int run = g * kGroupRuns + 2 * j;
+                        const int col = (run >> 1) * kTk;
+                        const ushort8_v raw = __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+                            x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                        const short8_v pair = __builtin_bit_cast(short8_v, raw);
+                        const short4_v av0 = __builtin_shufflevector(pair, pair, 0, 2, 4, 6);
+                        const short4_v av1 = __builtin_shufflevector(pair, pair, 1, 3, 5, 7);
+                        const int8_v b0 = widen_q4_64(packed, run);
+                        const int8_v b1 = widen_q4_64(packed, run + 1);
+                        dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_4(dot[0], av0, b0);
+                        dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_4(dot[0], av1, b1);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < kGroupRuns; ++j) {
+                        const int run = g * kGroupRuns + j;
+                        const int col = run * kTk;
+                        const int8_v b = widen_q4_64(packed, run);
+                        if constexpr (ROWS == 8) {
+                            const ushort8_v av = __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                            dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(
+                                dot[0], __builtin_bit_cast(short8_v, av), b);
+                        } else if constexpr (ROWS == 16) {
+                            const ushort16_v av = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                            dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[0], q4_lo_a8(av), b);
+                            dot[1] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[1], q4_hi_a8(av), b);
+                        } else {
+                            const ushort16_v av0 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                            dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[0], q4_lo_a8(av0), b);
+                            dot[1] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[1], q4_hi_a8(av0), b);
+                            const ushort16_v av1 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 16});
+                            dot[2] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[2], q4_lo_a8(av1), b);
+                            dot[3] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[3], q4_hi_a8(av1), b);
+                        }
+                    }
+                }
+
+                const float sc = static_cast<float>(sv.value[g]);
+                float corr = 0.0f;
+                if constexpr (AFFINE) corr = sycl::fma(-64.0f, sc, static_cast<float>(bv.value[g]));
+                const float* const gs = panel_sums + static_cast<size_t>(g) * ROWS;
+
+                #pragma unroll
+                for (int t = 0; t < kChains; ++t) {
+                    AccVec xs;
+                    __builtin_memcpy(&xs, __builtin_assume_aligned(gs + t * kCr, kCr * sizeof(float)), sizeof(xs));
+                    #pragma unroll
+                    for (int r = 0; r < kCr; ++r) {
+                        if constexpr (AFFINE) {
+                            acc[t][r] = sycl::fma(sc, dot[t][r], sycl::fma(corr, xs[r], acc[t][r]));
+                        } else {
+                            acc[t][r] = sycl::fma(sc, sycl::fma(-72.0f, xs[r], dot[t][r]), acc[t][r]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (slices == 1) {
+            #pragma unroll
+            for (int t = 0; t < kChains; ++t) {
+                #pragma unroll
+                for (int r = 0; r < kCr; ++r) {
+                    const int row = t * kCr + r;
+                    if (row < m) {
+                        q4_store_out(y, static_cast<size_t>(row) * static_cast<size_t>(n) + static_cast<size_t>(feature),
+                                     acc[t][r], half_y, add);
+                    }
+                }
+            }
+            return;
+        }
+
+        if constexpr (ROWS <= 16) {
+            if (slices == 2) {
+                constexpr int kHr = ROWS / 2;
+                #pragma unroll
+                for (int r = 0; r < kHr; ++r) {
+                    const int hi = r + kHr;
+                    const float low = acc[r / kCr][r % kCr];
+                    const float high = acc[hi / kCr][hi % kCr];
+                    slm[(sid * kHr + r) * kSubGroup + lane] = sid == 0 ? high : low;
+                }
+                sycl::group_barrier(it.get_group());
+                #pragma unroll
+                for (int r = 0; r < kHr; ++r) {
+                    const int hi = r + kHr;
+                    const float low = acc[r / kCr][r % kCr];
+                    const float high = acc[hi / kCr][hi % kCr];
+                    const float own = sid == 0 ? low : high;
+                    const float total = own + slm[((1 - sid) * kHr + r) * kSubGroup + lane];
+                    const int row = sid * kHr + r;
+                    if (row < m) {
+                        q4_store_out(y, static_cast<size_t>(row) * static_cast<size_t>(n) + static_cast<size_t>(feature),
+                                     total, half_y, add);
+                    }
+                }
+                return;
+            }
+        }
+
+        constexpr int kStride = ROWS * kSubGroup;
+        #pragma unroll
+        for (int t = 0; t < kChains; ++t) {
+            #pragma unroll
+            for (int r = 0; r < kCr; ++r) {
+                const int row = t * kCr + r;
+                slm[sid * kStride + row * kSubGroup + lane] = acc[t][r];
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        for (int row = sid; row < m; row += slices) {
+            const float v = q4_reduce_slices_4way(slm, row * kSubGroup + lane, kStride, slices);
+            q4_store_out(y, static_cast<size_t>(row) * static_cast<size_t>(n) + static_cast<size_t>(feature), v, half_y,
+                         add);
+        }
+    }
+};
+
+// Lean fused GLU Q4 kernel (gate | up): holds only 2 weight pointer sets (no Parts[4] bloat).
+template <int G, bool AFFINE, int ROWS, int GRF>
+struct Q4GluKernel {
+    static constexpr int kCr = ROWS == 4 ? 4 : 8;
+    static constexpr int kChains = ROWS / kCr;
+    static constexpr int kGroups = kQ4Panel / G;
+    static constexpr int kGroupRuns = G / kTk;
+    using AccVec = std::conditional_t<ROWS == 4, float4_v, float8_v>;
+
+    const uint8_t* codes0;
+    const half* scales0;
+    const half* biases0;
+    const half* xh0;
+    const float* xs0;
+    const uint8_t* codes1;
+    const half* scales1;
+    const half* biases1;
+    const half* xh1;
+    const float* xs1;
+    void* y;
+    sycl::local_accessor<float, 1> slm;
+    int m, n, k, slices, glu_op;
+    bool half_y;
+
+    auto get(syclex::properties_tag) const {
+        return syclex::properties{syclex::sub_group_size<kSubGroup>, intelex::grf_size<GRF>};
+    }
+
+    [[sycl::reqd_sub_group_size(kSubGroup)]]
+    void operator()(sycl::nd_item<1> it) const {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int sgid = static_cast<int>(sg.get_group_linear_id());
+        const int sgs = static_cast<int>(sg.get_group_linear_range());
+        const int half_of = sgid / slices;
+        const int sid = sgid - half_of * slices;
+        const int feature = static_cast<int>(it.get_group(0)) * kSubGroup + lane;
+        const int panels = k / kQ4Panel;
+
+        const uint8_t* const codes = half_of == 0 ? codes0 : codes1;
+        const half* const scales = half_of == 0 ? scales0 : scales1;
+        const half* const biases = half_of == 0 ? biases0 : biases1;
+        const half* const xh = half_of == 0 ? xh0 : xh1;
+        const float* const xs_base = half_of == 0 ? xs0 : xs1;
+
+        const uint8_t* const rc = codes + static_cast<size_t>(feature) * static_cast<size_t>(k / 2);
+        const half* const rs = scales + static_cast<size_t>(feature) * static_cast<size_t>(k / G);
+        const half* const rb = AFFINE ? biases + static_cast<size_t>(feature) * static_cast<size_t>(k / G) : rs;
+
+        constexpr int kXWidth = ROWS == 4 ? kQ4Panel - 1 : kQ4Panel * 2 - 1;
+        const int x_height = ROWS == 4 ? 2 * m - 1 : m - 1;
+        const size_t x_panel_size = static_cast<size_t>(m) * kQ4Panel;
+
+        AccVec acc[kChains] = {};
+
+        #pragma unroll 1
+        for (int panel = sid; panel < panels; panel += slices) {
+            const size_t code_off = static_cast<size_t>(panel) * (kQ4Panel / 2);
+            const size_t meta_off = static_cast<size_t>(panel) * kGroups;
+            const sycl::vec<uint32_t, 16> packed = load_q4_codes(rc + code_off);
+            const Q4Meta<G> sv = load_q4_meta<G>(rs + meta_off);
+            Q4Meta<G> bv;
+            if constexpr (AFFINE) bv = load_q4_meta<G>(rb + meta_off);
+
+            const half* const panel_a = xh + static_cast<size_t>(panel) * x_panel_size;
+            const auto x_base = reinterpret_cast<long>(panel_a);
+            const float* const panel_sums = xs_base + meta_off * ROWS;
+
+            #pragma unroll
+            for (int g = 0; g < kGroups; ++g) {
+                AccVec dot[kChains] = {};
+                if constexpr (ROWS == 4) {
+                    #pragma unroll
+                    for (int j = 0; j < kGroupRuns / 2; ++j) {
+                        const int run = g * kGroupRuns + 2 * j;
+                        const int col = (run >> 1) * kTk;
+                        const ushort8_v raw = __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+                            x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                        const short8_v pair = __builtin_bit_cast(short8_v, raw);
+                        const short4_v av0 = __builtin_shufflevector(pair, pair, 0, 2, 4, 6);
+                        const short4_v av1 = __builtin_shufflevector(pair, pair, 1, 3, 5, 7);
+                        const int8_v b0 = widen_q4_64(packed, run);
+                        const int8_v b1 = widen_q4_64(packed, run + 1);
+                        dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_4(dot[0], av0, b0);
+                        dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_4(dot[0], av1, b1);
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < kGroupRuns; ++j) {
+                        const int run = g * kGroupRuns + j;
+                        const int col = run * kTk;
+                        const int8_v b = widen_q4_64(packed, run);
+                        if constexpr (ROWS == 8) {
+                            const ushort8_v av = __builtin_IB_subgroup_block_read_flat_u16_m8k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                            dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(
+                                dot[0], __builtin_bit_cast(short8_v, av), b);
+                        } else if constexpr (ROWS == 16) {
+                            const ushort16_v av = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                            dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[0], q4_lo_a8(av), b);
+                            dot[1] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[1], q4_hi_a8(av), b);
+                        } else {
+                            const ushort16_v av0 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 0});
+                            dot[0] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[0], q4_lo_a8(av0), b);
+                            dot[1] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[1], q4_hi_a8(av0), b);
+                            const ushort16_v av1 = __builtin_IB_subgroup_block_read_flat_u16_m16k16v1(
+                                x_base, kXWidth, x_height, kXWidth, int2_v{col, 16});
+                            dot[2] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[2], q4_lo_a8(av1), b);
+                            dot[3] = __builtin_IB_sub_group16_fdpas_f_f_hf_hf_8_8(dot[3], q4_hi_a8(av1), b);
+                        }
+                    }
+                }
+
+                const float sc = static_cast<float>(sv.value[g]);
+                float corr = 0.0f;
+                if constexpr (AFFINE) corr = sycl::fma(-64.0f, sc, static_cast<float>(bv.value[g]));
+                const float* const gs = panel_sums + static_cast<size_t>(g) * ROWS;
+
+                #pragma unroll
+                for (int t = 0; t < kChains; ++t) {
+                    AccVec xs;
+                    __builtin_memcpy(&xs, __builtin_assume_aligned(gs + t * kCr, kCr * sizeof(float)), sizeof(xs));
+                    #pragma unroll
+                    for (int r = 0; r < kCr; ++r) {
+                        if constexpr (AFFINE) {
+                            acc[t][r] = sycl::fma(sc, dot[t][r], sycl::fma(corr, xs[r], acc[t][r]));
+                        } else {
+                            acc[t][r] = sycl::fma(sc, sycl::fma(-72.0f, xs[r], dot[t][r]), acc[t][r]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-slice GLU (sgs == 2: sgid 0 = gate, sgid 1 = up): halve SLM traffic.
+        if constexpr (ROWS <= 16) {
+            if (slices == 1) {
+                constexpr int kHr = ROWS / 2;
+                #pragma unroll
+                for (int r = 0; r < kHr; ++r) {
+                    const int hi = r + kHr;
+                    const float low = acc[r / kCr][r % kCr];
+                    const float high = acc[hi / kCr][hi % kCr];
+                    slm[(sgid * kHr + r) * kSubGroup + lane] = sgid == 0 ? high : low;
+                }
+                sycl::group_barrier(it.get_group());
+                #pragma unroll
+                for (int r = 0; r < kHr; ++r) {
+                    const int hi = r + kHr;
+                    const float low = acc[r / kCr][r % kCr];
+                    const float high = acc[hi / kCr][hi % kCr];
+                    const float other = slm[((1 - sgid) * kHr + r) * kSubGroup + lane];
+                    const float gval = sgid == 0 ? low : other;
+                    const float uval = sgid == 0 ? other : high;
+                    const int row = sgid * kHr + r;
+                    if (row < m) {
+                        q4_store_out(y, static_cast<size_t>(row) * static_cast<size_t>(n) + static_cast<size_t>(feature),
+                                     glu_act(glu_op, gval) * uval, half_y, false);
+                    }
+                }
+                return;
+            }
+        }
+
+        constexpr int kStride = ROWS * kSubGroup;
+        #pragma unroll
+        for (int t = 0; t < kChains; ++t) {
+            #pragma unroll
+            for (int r = 0; r < kCr; ++r) {
+                const int row = t * kCr + r;
+                slm[sgid * kStride + row * kSubGroup + lane] = acc[t][r];
+            }
+        }
+        sycl::group_barrier(it.get_group());
+        for (int row = sgid; row < m; row += sgs) {
+            const int base = row * kSubGroup + lane;
+            const float gval = q4_reduce_slices_4way(slm, base, kStride, slices);
+            const float uval = q4_reduce_slices_4way(slm, slices * kStride + base, kStride, slices);
+            q4_store_out(y, static_cast<size_t>(row) * static_cast<size_t>(n) + static_cast<size_t>(feature),
+                         glu_act(glu_op, gval) * uval, half_y, false);
+        }
+    }
+};
+
+template <int ROWS, int GRF>
+inline int64_t choose_q4_splits(int64_t wgs, int64_t halves, int64_t k, int64_t compute_units) {
+    const int64_t panels = k / kQ4Panel;
+    const int64_t max_splits = std::max<int64_t>(1, kQuantGemmMaxSlices / halves);
+    const int64_t target_sgs = (GRF == 128 ? 8 : 4) * compute_units;
+    constexpr int64_t kMaxPanelsPerSlice = ROWS <= 8 ? 20 : 16;
+
+    const int64_t active_wgs = wgs * halves;
+    int64_t min_panels;
+    if (active_wgs < 64) {
+        min_panels = 1;
+    } else if constexpr (ROWS <= 8) {
+        min_panels = active_wgs < 192 ? 2 : 4;
+    } else if constexpr (ROWS == 16) {
+        min_panels = active_wgs < 128 ? 3 : 4;
+    } else {
+        min_panels = active_wgs < 128 ? 4 : 6;
+    }
+
+    int64_t splits = 1;
+    while (splits < max_splits) {
+        const int64_t next = splits * 2;
+        if (panels < next * min_panels) break;
+        const bool need_par = active_wgs * splits < target_sgs;
+        const bool long_slice = panels > kMaxPanelsPerSlice * splits;
+        if (!need_par && !long_slice) break;
+        splits = next;
+    }
+    const int64_t longest = ceil_div(panels, splits);
+    return ceil_div(panels, longest);
+}
+
+template <int G, bool AFFINE, int ROWS, int GRF>
+void launch_q4(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out) {
+    const bool glu = out.glu >= 0;
+    if (glu) {
+        using K = Q4GluKernel<G, AFFINE, ROWS, GRF>;
+        const int64_t wgs = parts.n[0] / kSubGroup;
+        const int64_t splits = choose_q4_splits<ROWS, GRF>(wgs, 2, k, compute_units);
+        const int64_t sgs = 2 * splits;
+        const size_t slm_elems = (splits == 1 && ROWS <= 16) ? static_cast<size_t>(ROWS * kSubGroup)
+                                                             : static_cast<size_t>(sgs * ROWS * kSubGroup);
+        q.submit([&](sycl::handler& h) {
+            sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_elems), h);
+            const auto local = static_cast<size_t>(sgs * kSubGroup);
+            h.parallel_for(
+                sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                K{parts.w[0].codes, parts.w[0].scales, parts.w[0].biases, parts.xh[0], parts.xs[0],
+                  parts.w[1].codes, parts.w[1].scales, parts.w[1].biases, parts.xh[1], parts.xs[1],
+                  parts.y[0], slm, static_cast<int>(m), static_cast<int>(parts.n[0]), static_cast<int>(k),
+                  static_cast<int>(splits), out.glu, out.half_y});
+        });
+        return;
+    }
+
+    using K = Q4MultiKernel<G, AFFINE, ROWS, GRF>;
+    Q4MultiArgs args{};
+    args.count = parts.count;
+    args.wg_begin[0] = 0;
+    for (int j = 0; j < kQuantGemvParts; ++j) {
+        if (j < parts.count) {
+            args.codes[j] = parts.w[j].codes;
+            args.scales[j] = parts.w[j].scales;
+            args.biases[j] = parts.w[j].biases;
+            args.xh[j] = parts.xh[j];
+            args.xs[j] = parts.xs[j];
+            args.y[j] = parts.y[j];
+            args.n[j] = static_cast<int>(parts.n[j]);
+            args.wg_begin[j + 1] = args.wg_begin[j] + static_cast<int>(parts.n[j] / kSubGroup);
+        } else {
+            args.wg_begin[j + 1] = args.wg_begin[j];
+        }
+    }
+    const int64_t wgs = args.wg_begin[parts.count];
+    const int64_t splits = choose_q4_splits<ROWS, GRF>(wgs, 1, k, compute_units);
+    size_t slm_elems;
+    if (splits == 1) {
+        slm_elems = 1;
+    } else if (splits == 2 && ROWS <= 16) {
+        slm_elems = static_cast<size_t>(ROWS * kSubGroup);
+    } else {
+        slm_elems = static_cast<size_t>(splits * ROWS * kSubGroup);
+    }
+    q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> slm(sycl::range<1>(slm_elems), h);
+        const auto local = static_cast<size_t>(splits * kSubGroup);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(wgs) * local, local),
+                       K{args, slm, static_cast<int>(m), static_cast<int>(k), static_cast<int>(splits), out.half_y,
+                         out.add});
+    });
+}
+
+template <int ROWS, int GRF>
+void launch_q4_rows(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out) {
+    const auto dispatch_group = [&]<bool AFFINE>() {
+        switch (parts.w[0].group) {
+            case 32: return launch_q4<32, AFFINE, ROWS, GRF>(q, parts, m, k, compute_units, out);
+            case 64: return launch_q4<64, AFFINE, ROWS, GRF>(q, parts, m, k, compute_units, out);
+            default: return launch_q4<128, AFFINE, ROWS, GRF>(q, parts, m, k, compute_units, out);
+        }
+    };
+    if (quant_code(parts.w[0]) == QuantCode::Q4) {
+        dispatch_group.template operator()<true>();
+    } else {
+        dispatch_group.template operator()<false>();
+    }
+}
 
 }  // namespace xs::sycl_be::xmx

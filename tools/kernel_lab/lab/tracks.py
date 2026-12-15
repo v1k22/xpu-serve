@@ -22,7 +22,8 @@ from .config import (
     resolve_gpu,
     resolve_kernel_id,
 )
-from .llm import call_pi, extract_code_block
+from .harnesses import DEFAULT_HARNESS
+from .llm import call_llm, extract_code_block
 from .executor import build_harness, eval_cpp_local, eval_live_xpu_serve_ref
 from .reporting import build_leaderboard, format_scorecard_md, format_track_b_report
 from .scoring import (
@@ -189,6 +190,7 @@ def run_track_a_kernel(
     device: str,
     label: str | None = None,
     gpu_id: int | None = None,
+    harness: str = DEFAULT_HARNESS,
 ) -> dict:
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
@@ -230,7 +232,7 @@ def run_track_a_kernel(
 
     for attempt in range(1, max_attempts + 1):
         print(f"\n=== [Track A | {kid}] Attempt {attempt}/{max_attempts}: querying {model} ===", flush=True)
-        resp = call_pi(model, sys_prompt, cur_prompt, timeout=timeout)
+        resp = call_llm(model, sys_prompt, cur_prompt, timeout=timeout, harness=harness)
         total_llm_sec += resp.get("seconds", 0.0)
         if resp.get("model_resolved"):
             model_resolved = resp["model_resolved"]
@@ -375,6 +377,7 @@ def run_track_a_suite(args):
             timeout=args.timeout,
             device=args.device,
             gpu_id=args.gpu,
+            harness=getattr(args, "harness", DEFAULT_HARNESS),
         )
         runs.append(rm)
 
@@ -535,6 +538,11 @@ def run_track_b_optimize(
     gpu_id: int | None = None,
     cooldown: int = 30,
     slot_label: str | None = None,
+    seed_code_override: str | None = None,
+    seed_label_override: str | None = None,
+    seed_scoring_override: dict | None = None,
+    seed_model_override: str | None = None,
+    harness: str = DEFAULT_HARNESS,
 ) -> dict:
     kid = resolve_kernel_id(kid)
     kdir = KERNELS_DIR / kid
@@ -580,16 +588,51 @@ def run_track_b_optimize(
 
     naive_us, tuned_us, _, tuned_tp = get_anchor_gmeans(anchors)
     xs_us, xs_tp = get_live_xpu_serve_gmean(anchors)
-    seed_code, seed_label = _load_seed_code(kid, seed_from, spec)
+    if seed_code_override is not None:
+        seed_code = seed_code_override
+        seed_label = seed_label_override or "tree_root"
+        champ_meta = None
+        champ_sc = None
+    else:
+        seed_code, seed_label = _load_seed_code(kid, seed_from, spec)
+        champ_meta = load_champion(kid) if seed_from == "champion" else None
+        champ_sc = (
+            compute_score(champ_meta["eval"], anchors, spec, dev, sota_us=tuned_us)
+            if (champ_meta and champ_meta.get("eval"))
+            else None
+        )
 
     # Round 1 initial prompt
     target_line = (
         f"- Current `ref_tuned`: `{tuned_us:.2f} us` ({tuned_tp:.1f} {unit})\n"
         + (f"- Current live `xpu-serve`: `{xs_us:.2f} us` ({xs_tp:.1f} {unit})\n" if xs_us > 0 else "")
+        + (
+            f"- Current tree root (`{seed_model_override or seed_label}`): "
+            f"`{seed_scoring_override['gmean_us']:.2f} us` ({seed_scoring_override['gmean_throughput']:.1f} {unit})\n"
+            if (seed_code_override is not None and seed_scoring_override and seed_scoring_override.get("gmean_us", 0) > 0)
+            else ""
+        )
+        + (
+            f"- Current champion (`{champ_meta.get('model', 'unknown')}`): `{champ_sc['gmean_us']:.2f} us` ({champ_sc['gmean_throughput']:.1f} {unit})\n"
+            if (champ_sc and champ_sc.get("gmean_us", 0) > 0)
+            else ""
+        )
     )
     seed_block = ""
     if seed_code:
-        if seed_from == "xpu-serve":
+        if seed_code_override is not None and seed_scoring_override and seed_scoring_override.get("gmean_us", 0) > 0:
+            root_prof = _build_per_shape_feedback(seed_scoring_override, unit, anchors=anchors)
+            seed_block = (
+                f"\n\n## Current Tree Root Implementation (`{seed_label}` — `{seed_scoring_override['gmean_us']:.2f} us`, "
+                f"`{seed_scoring_override['gmean_throughput']:.1f} {unit}`)\n"
+                f"Measured per-shape profile of this winning kernel on `{dev['name']}`:\n{root_prof}\n\n"
+                f"Your task: **edit and optimize this working standalone implementation to push latency strictly below "
+                f"`{seed_scoring_override['gmean_us']:.2f} us`** "
+                f"(target the slowest relative shapes and any remaining memory/occupancy/GRF/register-spill/launch bottlenecks) "
+                f"while preserving 100% correctness across all dynamic and hidden odd/unaligned shapes:\n"
+                f"```cpp\n{seed_code}\n```\n"
+            )
+        elif seed_from == "xpu-serve":
             live_prof = _build_live_xpu_serve_profile(anchors, unit)
             live_prof_block = (
                 f"\nMeasured per-shape profile of this live `xpu-serve` implementation on `{dev['name']}`:\n{live_prof}\n"
@@ -612,6 +655,16 @@ def run_track_b_optimize(
                 f"- Include only `#include \"kernel_api.hpp\"`, standard C++/SYCL headers (`<sycl/sycl.hpp>`),{xmx_note}\n"
                 f"- Inline only the parts needed for `{spec['entry_symbol']}` (note: `syclex = sycl::ext::oneapi::experimental`, `intelex = sycl::ext::intel::experimental`, "
                 f"`launch_wide` in `sycl_quant_gemm.cpp` is `launch_tiles<1, 256, ...>`, and `ceil_div(a, b) = (a + b - 1) / b`).\n"
+                f"```cpp\n{seed_code}\n```\n"
+            )
+        elif seed_from == "champion" and champ_sc and champ_sc.get("gmean_us", 0) > 0:
+            champ_prof = _build_per_shape_feedback(champ_sc, unit, anchors=anchors)
+            seed_block = (
+                f"\n\n## Current Champion Implementation (`{seed_label}` — `{champ_sc['gmean_us']:.2f} us`, `{champ_sc['gmean_throughput']:.1f} {unit}`)\n"
+                f"Measured per-shape profile of this champion on `{dev['name']}`:\n{champ_prof}\n\n"
+                f"Your task: **edit and optimize this working standalone implementation to push latency strictly below `{champ_sc['gmean_us']:.2f} us`** "
+                f"(target the slowest relative shapes and any remaining memory/occupancy/GRF/register-spill/launch bottlenecks) "
+                f"while preserving 100% correctness across all dynamic and hidden odd/unaligned shapes:\n"
                 f"```cpp\n{seed_code}\n```\n"
             )
         else:
@@ -639,7 +692,7 @@ def run_track_b_optimize(
 
     for rnd in range(1, rounds + 1):
         print(f"\n=== [Track B | {kid}] Round {rnd}/{rounds}: querying {model} ===", flush=True)
-        resp = call_pi(model, sys_prompt, cur_prompt, timeout=timeout)
+        resp = call_llm(model, sys_prompt, cur_prompt, timeout=timeout, harness=harness)
         total_llm_sec += resp.get("seconds", 0.0)
         if resp.get("model_resolved"):
             model_resolved = resp["model_resolved"]
@@ -862,7 +915,392 @@ def run_track_b_optimize(
     if is_port:
         print(f"[PORT CANDIDATE FOR xpu-serve] Target: {spec.get('xpu_serve_ref', 'n/a')}")
     print(f"Saved Track B campaign (gitignored) to {rdir}")
+    # Attach in-memory artifacts for orchestrators (e.g. run_track_b_tree); not serialized to campaign.json.
+    if best_round:
+        campaign["_best_code"] = best_round["code"]
+        campaign["_best_eval"] = best_round["eval"]
+        campaign["_best_cpp"] = str(best_cpp)
+        campaign["_report_md"] = report_md
     return campaign
+
+
+def run_track_b_tree(
+    models: list[str],
+    kid: str,
+    rounds: int,
+    levels: int,
+    seed_from: str,
+    xmx_header: bool,
+    promote: bool,
+    timeout: int,
+    device: str,
+    label: str | None = None,
+    gpu_id: int | None = None,
+    cooldown: int = 30,
+    stop_if_stalled: bool = False,
+    harness: str = DEFAULT_HARNESS,
+) -> dict:
+    """Evolutionary multi-level tree search across M models (beam width = 1).
+
+    Level 1 seeds every model branch from `--seed-from`. After all M branches finish R rounds,
+    the single fastest valid kernel across the level (if faster than the current tree best)
+    becomes the root seed (code + measured per-shape profile) for Level 2, repeating for
+    `--levels` levels.
+    """
+    kid = resolve_kernel_id(kid)
+    kdir = KERNELS_DIR / kid
+    spec = load_kernel_spec(kid)
+    dev = load_device_profile(device)
+    unit = spec["metric_unit"]
+    ap = kdir / "anchors.json"
+    if not ap.exists():
+        sys.exit(f"Missing {ap}; run `python3 kernel_lab.py calibrate {kid}` first.")
+    anchors = json.loads(ap.read_text())
+    _, tuned_us, _, _ = get_anchor_gmeans(anchors)
+    xs_us, _ = get_live_xpu_serve_gmean(anchors)
+
+    ts = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    tree_id = label or f"tree_{kid}_L{levels}_M{len(models)}_R{rounds}_{ts}"
+    tdir = TRACK_B_DIR / tree_id
+    tdir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-seed monotonic tree_best if starting from an existing champion so Level 2+ never regresses.
+    tree_best: dict | None = None
+    initial_champ_us: float | None = None
+    if seed_from == "champion":
+        cmeta = load_champion(kid)
+        cpath = CHAMPIONS_DIR / kid / "best_candidate.cpp"
+        if cmeta and cmeta.get("eval") and cpath.exists():
+            csc = compute_score(cmeta["eval"], anchors, spec, dev, sota_us=tuned_us)
+            if csc.get("gmean_us", 0) > 0:
+                initial_champ_us = float(csc["gmean_us"])
+                tree_best = {
+                    "level": 0,
+                    "branch": 0,
+                    "model": str(cmeta.get("model", "champion")),
+                    "round": 0,
+                    "run_id": str(cmeta.get("run_id", "initial_champion")),
+                    "gmean_us": float(csc["gmean_us"]),
+                    "throughput": float(csc["gmean_throughput"]),
+                    "code": cpath.read_text(),
+                    "eval": cmeta["eval"],
+                    "scoring": csc,
+                    "cpp_path": str(cpath),
+                    "report_md": "",
+                    "from_this_tree": False,
+                }
+
+    levels_log: list[dict] = []
+    tree_trajectory: list[dict] = []
+    total_usage = {"input": 0, "output": 0, "cacheRead": 0, "reasoning": 0, "totalTokens": 0, "cost": 0.0}
+    total_llm_sec = 0.0
+    global_step = 0
+    total_branches = len(models)
+
+    for lvl in range(1, levels + 1):
+        # Snapshot the root for this entire level so all M sibling branches start identically.
+        use_override = tree_best is not None and (lvl > 1 or tree_best["level"] == 0)
+        root_code = tree_best["code"] if use_override else None
+        root_scoring = tree_best["scoring"] if use_override else None
+        root_model = (
+            f"Level {tree_best['level']} winner ({tree_best['model']}, R{tree_best['round']})"
+            if (use_override and tree_best["level"] > 0)
+            else (f"initial champion ({tree_best['model']})" if use_override else seed_from)
+        )
+        root_label = (
+            f"L{tree_best['level']}_b{tree_best['branch']}_{tree_best['model']}_R{tree_best['round']}"
+            if (use_override and tree_best["level"] > 0)
+            else (f"champions/{kid}/best_candidate.cpp" if use_override else seed_from)
+        )
+        root_us = tree_best["gmean_us"] if use_override else (xs_us if seed_from == "xpu-serve" and xs_us > 0 else tuned_us)
+
+        print(f"\n{'#' * 84}", flush=True)
+        print(
+            f"[Track B Tree | Level {lvl}/{levels}] Kernel={kid} | Branches={total_branches} | "
+            f"Rounds/branch={rounds} | Root={root_model} ({root_us:.2f} us)",
+            flush=True,
+        )
+        print(f"{'#' * 84}", flush=True)
+
+        level_branches: list[dict] = []
+        level_best: dict | None = None
+
+        for b_idx, model in enumerate(models, 1):
+            slot = f"L{lvl}_b{b_idx}"
+            branch_label = f"{tree_id}_{slot}"
+            print(f"\n{'=' * 78}", flush=True)
+            print(
+                f"[Tree L{lvl}/{levels} | Branch {b_idx}/{total_branches}] "
+                f"Kernel={kid} | Model={model} | Rounds={rounds} | Root={root_label}",
+                flush=True,
+            )
+            print(f"{'=' * 78}", flush=True)
+
+            camp = run_track_b_optimize(
+                model=model,
+                kid=kid,
+                rounds=rounds,
+                seed_from=seed_from,
+                xmx_header=xmx_header,
+                promote=False,  # promote only the final tree winner after all levels complete
+                timeout=timeout,
+                device=device,
+                label=branch_label,
+                gpu_id=gpu_id,
+                cooldown=cooldown,
+                slot_label=slot,
+                seed_code_override=root_code,
+                seed_label_override=root_label if use_override else None,
+                seed_scoring_override=root_scoring,
+                seed_model_override=root_model if use_override else None,
+                harness=harness,
+            )
+
+            total_llm_sec += float(camp.get("total_llm_seconds", 0.0) or 0.0)
+            for k_u in total_usage:
+                total_usage[k_u] += (camp.get("total_usage") or {}).get(k_u, 0) or 0
+
+            short_m = model.split("/", 1)[-1].replace("claude-", "").replace("gemini-", "gem-")[:14]
+            for rl in camp.get("rounds", []):
+                global_step += 1
+                ok = bool(rl.get("all_correct"))
+                sc_r = rl.get("scoring") or {}
+                tree_trajectory.append({
+                    "round": global_step,
+                    "level": lvl,
+                    "branch": b_idx,
+                    "branch_round": rl["round"],
+                    "model": model,
+                    "label": f"L{lvl}·b{b_idx}·R{rl['round']}",
+                    "short_label": f"L{lvl}·{short_m}·R{rl['round']}",
+                    "compile_ok": bool(rl.get("compile_ok")),
+                    "all_correct": ok,
+                    "gmean_us": round(float(sc_r.get("gmean_us", 0.0)), 3) if ok else 0.0,
+                    "throughput": round(float(sc_r.get("gmean_throughput", 0.0)), 2) if ok else 0.0,
+                    "error_short": rl.get("error_short", ""),
+                })
+
+            b_best = camp.get("best")
+            b_rec = {
+                "branch": b_idx,
+                "slot": slot,
+                "run_id": camp["run_id"],
+                "model": model,
+                "best_round": b_best["round"] if b_best else None,
+                "best_gmean_us": b_best["gmean_us"] if b_best else 0.0,
+                "best_throughput": b_best["scoring"]["gmean_throughput"] if b_best else 0.0,
+                "cost": round(float((camp.get("total_usage") or {}).get("cost", 0.0) or 0.0), 4),
+                "total_tokens": int((camp.get("total_usage") or {}).get("totalTokens", 0) or 0),
+                "llm_seconds": camp.get("total_llm_seconds", 0.0),
+                "round_summary": [
+                    f"R{r['round']}:{r['scoring']['gmean_us']:.1f}us" if r["all_correct"] else f"R{r['round']}:FAIL({r['stage']})"
+                    for r in camp.get("rounds", [])
+                ],
+            }
+            level_branches.append(b_rec)
+
+            if b_best and camp.get("_best_code") and camp.get("_best_eval"):
+                cand = {
+                    "level": lvl,
+                    "branch": b_idx,
+                    "model": model,
+                    "round": b_best["round"],
+                    "run_id": camp["run_id"],
+                    "gmean_us": float(b_best["gmean_us"]),
+                    "throughput": float(b_best["scoring"]["gmean_throughput"]),
+                    "code": camp["_best_code"],
+                    "eval": camp["_best_eval"],
+                    "scoring": b_best["scoring"],
+                    "cpp_path": camp["_best_cpp"],
+                    "report_md": camp.get("_report_md", ""),
+                    "from_this_tree": True,
+                }
+                if level_best is None or cand["gmean_us"] < level_best["gmean_us"]:
+                    level_best = cand
+
+            if b_idx < total_branches and cooldown > 0:
+                print(
+                    f"\n[Cooldown] Waiting {cooldown}s before Branch {b_idx + 1}/{total_branches} "
+                    f"(Level {lvl}: {models[b_idx]})...",
+                    flush=True,
+                )
+                time.sleep(cooldown)
+
+        improved = False
+        if level_best is not None and (tree_best is None or level_best["gmean_us"] < tree_best["gmean_us"]):
+            improved = True
+            tree_best = level_best
+            print(
+                f"\n>>> [Tree Level {lvl}/{levels} WINNER] {tree_best['model']} (Branch {tree_best['branch']}, "
+                f"R{tree_best['round']}): {tree_best['gmean_us']:.2f} us ({tree_best['throughput']:.1f} {unit}) "
+                f"-> NEW ROOT FOR LEVEL {lvl + 1} <<<",
+                flush=True,
+            )
+        else:
+            cur_s = f"{tree_best['gmean_us']:.2f} us ({tree_best['model']})" if tree_best else "none"
+            lvl_s = f"{level_best['gmean_us']:.2f} us ({level_best['model']})" if level_best else "all failed"
+            print(
+                f"\n>>> [Tree Level {lvl}/{levels}] No improvement (level best: {lvl_s}; keeping root: {cur_s}) <<<",
+                flush=True,
+            )
+
+        levels_log.append({
+            "level": lvl,
+            "root_label": root_label,
+            "root_us": round(float(root_us), 3),
+            "improved": improved,
+            "level_best": (
+                {
+                    "branch": level_best["branch"],
+                    "model": level_best["model"],
+                    "round": level_best["round"],
+                    "run_id": level_best["run_id"],
+                    "gmean_us": round(level_best["gmean_us"], 3),
+                    "throughput": round(level_best["throughput"], 2),
+                }
+                if level_best
+                else None
+            ),
+            "tree_best_after_level": (
+                {
+                    "level": tree_best["level"],
+                    "branch": tree_best["branch"],
+                    "model": tree_best["model"],
+                    "round": tree_best["round"],
+                    "gmean_us": round(tree_best["gmean_us"], 3),
+                    "throughput": round(tree_best["throughput"], 2),
+                }
+                if tree_best
+                else None
+            ),
+            "branches": level_branches,
+        })
+
+        if stop_if_stalled and not improved:
+            print(f"[Tree] --stop-if-stalled triggered after Level {lvl}; ending tree search early.", flush=True)
+            break
+
+        if lvl < levels and cooldown > 0:
+            print(f"\n[Cooldown] Waiting {cooldown}s before Level {lvl + 1}/{levels}...", flush=True)
+            time.sleep(cooldown)
+
+    now_iso = dt.datetime.now().isoformat(timespec="seconds")
+    promoted = False
+    best_cpp_out = tdir / "best_candidate.cpp"
+    if tree_best and tree_best.get("from_this_tree"):
+        best_cpp_out.write_text(tree_best["code"])
+        if promote:
+            scorecard_md = tree_best.get("report_md") or ""
+            promoted, _ = maybe_promote_champion(
+                kid, "B", tree_best["run_id"], tree_best["model"], now_iso,
+                tree_best["eval"], best_cpp_out, scorecard_md,
+                trajectory=tree_trajectory, anchors=anchors, spec=spec,
+            )
+
+    tree_summary = {
+        "schema_version": 1,
+        "mode": "tree",
+        "tree_id": tree_id,
+        "timestamp": now_iso,
+        "device_profile": device,
+        "kernel": kid,
+        "seed_from": seed_from,
+        "xmx_header": xmx_header,
+        "models": models,
+        "rounds_per_branch": rounds,
+        "max_levels": levels,
+        "levels_completed": len(levels_log),
+        "stop_if_stalled": stop_if_stalled,
+        "initial_champion_us": initial_champ_us,
+        "live_xpu_serve_us": round(xs_us, 3) if xs_us > 0 else 0.0,
+        "ref_tuned_us": round(tuned_us, 3),
+        "total_llm_seconds": round(total_llm_sec, 1),
+        "total_usage": total_usage,
+        "promoted_champion": promoted,
+        "best": (
+            {
+                "level": tree_best["level"],
+                "branch": tree_best["branch"],
+                "model": tree_best["model"],
+                "round": tree_best["round"],
+                "run_id": tree_best["run_id"],
+                "gmean_us": round(tree_best["gmean_us"], 3),
+                "throughput": round(tree_best["throughput"], 2),
+                "from_this_tree": bool(tree_best.get("from_this_tree")),
+                "scoring": tree_best["scoring"],
+            }
+            if tree_best
+            else None
+        ),
+        "levels": levels_log,
+        "tree_trajectory": tree_trajectory,
+    }
+    (tdir / "tree.json").write_text(json.dumps(tree_summary, indent=2) + "\n")
+
+    # Render concise markdown report + stdout summary
+    md_lines = [
+        f"# Track B Tree Optimization Report: `{kid}`",
+        "",
+        f"- **Tree ID**: `{tree_id}` | **Date**: {now_iso}",
+        f"- **Models ({len(models)})**: {', '.join(f'`{m}`' for m in models)}",
+        f"- **Schedule**: `{len(levels_log)}/{levels}` levels × `{len(models)}` branches × `{rounds}` rounds (`--seed-from {seed_from}`, `--xmx-header={xmx_header}`)",
+        f"- **Baselines**: `ref_tuned` `{tuned_us:.2f} us`" + (f" | live `xpu-serve` `{xs_us:.2f} us`" if xs_us > 0 else ""),
+        f"- **Total LLM Time**: `{total_llm_sec:.1f}s` | **Total Tokens**: `{int(total_usage['totalTokens'])}` | **Total Cost**: `${total_usage['cost']:.4f}`",
+        f"- **Promoted Champion**: `{promoted}`",
+        "",
+    ]
+    if tree_best:
+        vs_xs = f" ({100.0 * xs_us / tree_best['gmean_us']:.1f}% of live `xpu-serve`)" if xs_us > 0 else ""
+        md_lines += [
+            f"## Overall Tree Winner: **`{tree_best['gmean_us']:.2f} us`** (`{tree_best['throughput']:.1f} {unit}`){vs_xs}",
+            f"- Discovered at **Level {tree_best['level']}, Branch {tree_best['branch']} (`{tree_best['model']}`), Round {tree_best['round']}** (`{tree_best['run_id']}`)",
+            "",
+        ]
+    md_lines += [
+        "## Level-by-Level Progression",
+        "",
+        "| Level | Root (us) | Branch | Model | Best (us) | Best Rnd | Tokens | Cost | Trajectory |",
+        "|---:|---:|---:|---|---:|---:|---:|---:|---|",
+    ]
+    for lv in levels_log:
+        for br in lv["branches"]:
+            b_us = f"{br['best_gmean_us']:.2f}" if br["best_gmean_us"] > 0 else "FAIL"
+            b_rn = f"R{br['best_round']}" if br["best_round"] else "—"
+            mark = ""
+            if lv["level_best"] and lv["level_best"]["branch"] == br["branch"]:
+                mark = " **★**" if lv["improved"] else " *"
+            md_lines.append(
+                f"| L{lv['level']} | {lv['root_us']:.2f} | b{br['branch']} | `{br['model']}` | "
+                f"{b_us}{mark} | {b_rn} | {br['total_tokens']} | ${br['cost']:.3f} | {' -> '.join(br['round_summary'])} |"
+            )
+    tree_md = "\n".join(md_lines) + "\n"
+    (tdir / "tree_report.md").write_text(tree_md)
+
+    print(f"\n{'=' * 96}")
+    print(f"TRACK B TREE SUMMARY — Kernel: {kid} ({len(levels_log)}/{levels} levels × {len(models)} models × {rounds} rounds)")
+    print(f"{'=' * 96}")
+    for lv in levels_log:
+        win = lv["level_best"]
+        tb = lv["tree_best_after_level"]
+        win_s = f"{win['gmean_us']:.2f} us ({win['model']} R{win['round']})" if win else "ALL FAILED"
+        tb_s = f"{tb['gmean_us']:.2f} us (L{tb['level']} {tb['model']})" if tb else "—"
+        tag = "NEW BEST -> ROOT" if lv["improved"] else "kept root"
+        print(f"  Level {lv['level']}: root={lv['root_us']:.2f}us | level_best={win_s} | tree_best={tb_s} [{tag}]")
+        for br in lv["branches"]:
+            b_us = f"{br['best_gmean_us']:.2f}us" if br["best_gmean_us"] > 0 else "FAIL"
+            print(f"    b{br['branch']} {br['model']:38s} {b_us:>9s} (${br['cost']:.3f})  {' -> '.join(br['round_summary'])}")
+    print("-" * 96)
+    if tree_best:
+        print(
+            f"  FINAL TREE WINNER: {tree_best['gmean_us']:.2f} us ({tree_best['throughput']:.1f} {unit}) "
+            f"from L{tree_best['level']} b{tree_best['branch']} {tree_best['model']} R{tree_best['round']}"
+        )
+    print(f"  Total LLM: {total_llm_sec:.1f}s | Tokens: {int(total_usage['totalTokens'])} | Cost: ${total_usage['cost']:.4f}")
+    if promoted:
+        print(f"  [CHAMPION PROMOTED] Updated results/champions/{kid}/best_candidate.cpp (+ progress.png)")
+    print(f"  Saved tree report to {tdir}")
+    print(f"{'=' * 96}")
+    return tree_summary
 
 
 def run_track_b_multi(
@@ -877,6 +1315,7 @@ def run_track_b_multi(
     label: str | None = None,
     gpu_id: int | None = None,
     cooldown: int = 30,
+    harness: str = DEFAULT_HARNESS,
 ) -> list[dict]:
     """Run Track B sequentially across M models (duplicates allowed), with a cooldown between each model."""
     campaigns: list[dict] = []
@@ -900,6 +1339,7 @@ def run_track_b_multi(
             gpu_id=gpu_id,
             cooldown=cooldown,
             slot_label=slot,
+            harness=harness,
         )
         campaigns.append(camp)
         if idx < total and cooldown > 0:

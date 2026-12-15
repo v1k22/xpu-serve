@@ -38,6 +38,12 @@ python3 tools/kernel_lab/kernel_lab.py optimize --model anthropic/claude-opus-5-
 python3 tools/kernel_lab/kernel_lab.py optimize --kernel k23 --rounds 5 --cooldown 30 \
   --seed-from xpu-serve --xmx-header --gpu 0 \
   --models "github-copilot/gemini-4-neon:high,github-copilot/claude-sonnet-5.5:high"
+#   --levels L                       : evolutionary multi-level tree (each level branches all --models from previous level's winner)
+#   --harness pi|agy                 : default LLM CLI harness (or mix harnesses inline via `agy/<model>`, `pi/<model>`)
+python3 tools/kernel_lab/kernel_lab.py harnesses
+python3 tools/kernel_lab/kernel_lab.py optimize --kernel k23 --levels 3 --rounds 3 --cooldown 30 \
+  --seed-from xpu-serve --xmx-header --gpu 0 \
+  --models "openai/gpt-6.3-astra:high,agy/claude-opus-5-5-high,agy/gemini-4-neon-high"
 
 # Deterministically regenerate Track A leaderboard from results/runs_summary.json
 python3 tools/kernel_lab/kernel_lab.py leaderboard

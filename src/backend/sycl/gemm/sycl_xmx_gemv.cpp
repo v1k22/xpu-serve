@@ -45,17 +45,24 @@ namespace xs::sycl_be {
 namespace xmx {
 
 void launch_narrow(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out) {
-    XS_CHECK(xmx_tiles(m) == 1 || (xmx_tiles(m) == 2 && quant_nibbles(quant_code(parts.w[0]))),
-             "gemv_quant_xmx: no 128-register kernel for ", m, " rows of this format");
-    if (xmx_tiles(m) == 1) return launch_tiles<1, 128, true, true>(q, parts, m, k, compute_units, out);
-    return launch_tiles<2, 128, false, true>(q, parts, m, k, compute_units, out);
+    XS_CHECK(xmx_tiles(m) == 1 && !quant_nibbles(quant_code(parts.w[0])),
+             "gemv_quant_xmx: launch_narrow takes q8 at up to 8 rows, not ", m);
+    launch_tiles<1, 128, true, false>(q, parts, m, k, compute_units, out);
 }
 
-// Four chains (17 to 32 rows) at 256 registers, compiled here: in sycl_quant_gemm.cpp IGC's code for them ran 1.2
-// times slower on the Arc Pro B60 (9216 x 2560 at g32 and 32 rows, 90 against 74 us; 17408 x 5120 270 against 226).
+// Four chains (17 to 32 rows) at 256 registers for q8.
 void launch_chains(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units, const Out& out) {
-    XS_CHECK(xmx_tiles(m) == 4, "gemv_quant_xmx: launch_chains takes 17 to 32 rows, not ", m);
-    launch_tiles<4, 256, true, true>(q, parts, m, k, compute_units, out);
+    XS_CHECK(xmx_tiles(m) == 4 && !quant_nibbles(quant_code(parts.w[0])),
+             "gemv_quant_xmx: launch_chains takes q8 at 17 to 32 rows, not ", m);
+    launch_tiles<4, 256, true, false>(q, parts, m, k, compute_units, out);
+}
+
+void launch_q4_dispatch(sycl::queue& q, const Parts& parts, int64_t m, int64_t k, int64_t compute_units,
+                        const Out& out) {
+    if (m <= 4) return launch_q4_rows<4, 128>(q, parts, m, k, compute_units, out);
+    if (m <= 8) return launch_q4_rows<8, 128>(q, parts, m, k, compute_units, out);
+    if (m <= 16) return launch_q4_rows<16, 128>(q, parts, m, k, compute_units, out);
+    return launch_q4_rows<32, 256>(q, parts, m, k, compute_units, out);
 }
 
 }  // namespace xmx
@@ -137,14 +144,86 @@ void prep(sycl::queue& q, const X* x, const float* in_scales, half* xh, float* x
     }
 }
 
+// Panel-major activation prep for Q4 Multi/GLU XMX GEMV:
+// - Normal layout (rows >= 8): xh[panel][row][128]
+// - Folded 4-row layout (rows == 4): xh[panel][row][2][64] so one m8k16 2D load supplies two K-tiles.
+// Launches 1 sub-group per (row, chunk) so small-K shapes (e.g. K=2560, M=4) keep full Xe-core occupancy.
+template <typename X, int G>
+void prep_q4_t(sycl::queue& q, const X* x, const float* in_scales, half* xh, float* xs, int64_t m, int64_t k) {
+    constexpr int kPanel = xmx::kQ4Panel;
+    constexpr int kSpan = G == 32 ? 64 : G;
+    constexpr int kRuns = kSpan / kTk;
+    constexpr int kGroups = kSpan / G;
+    constexpr int kGroupRuns = G / kTk;
+    const int rows = xmx::q4_rows(m);
+    const auto chunks = static_cast<size_t>(k / kSpan);
+
+    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(m), chunks * kSubGroup),
+                                     sycl::range<2>(1, kSubGroup)),
+                   [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSubGroup)]] {
+        const sycl::sub_group sg = it.get_sub_group();
+        const int row = static_cast<int>(it.get_group(0));
+        const int chunk = static_cast<int>(it.get_group(1));
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int first = chunk * kSpan;
+        const int panel = first / kPanel;
+        const int within = first & (kPanel - 1);
+        const int src_lane = xmx::perm_column(Perm::Q4, lane);
+        const size_t src_base = static_cast<size_t>(row) * static_cast<size_t>(k);
+        const size_t dst_base = (static_cast<size_t>(panel) * static_cast<size_t>(m) + static_cast<size_t>(row)) * kPanel;
+        const auto zero = static_cast<uint16_t>(k >> 40);
+
+        float part[kRuns];
+        #pragma unroll
+        for (int i = 0; i < kRuns; ++i) {
+            const int src_col = first + i * kTk + src_lane;
+            float v = static_cast<float>(x[src_base + static_cast<size_t>(src_col)]);
+            if (in_scales != nullptr) v *= in_scales[src_col];
+            const half h = static_cast<half>(v);
+            const int run = within / kTk + i;
+            const int dst_col = rows == 4 ? ((run & 1) * (kPanel / 2) + (run >> 1) * kTk + lane) : (run * kTk + lane);
+            xh[dst_base + static_cast<size_t>(dst_col)] = h;
+            const uint16_t bits = sycl::bit_cast<uint16_t>(h);
+            part[i] = static_cast<float>(sycl::bit_cast<half>(static_cast<uint16_t>(bits ^ zero)));
+        }
+
+        #pragma unroll
+        for (int g = 0; g < kGroups; ++g) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < kGroupRuns; ++j) sum += part[g * kGroupRuns + j];
+            sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+            if (lane == 0) {
+                const size_t gidx = static_cast<size_t>(chunk) * kGroups + g;
+                float* const dst = xs + gidx * static_cast<size_t>(rows);
+                dst[row] = sum;
+                for (int r = row + static_cast<int>(m); r < rows; r += static_cast<int>(m)) dst[r] = 0.0f;
+            }
+        }
+    });
+}
+
+template <typename X>
+void prep_q4(sycl::queue& q, const X* x, const float* in_scales, half* xh, float* xs, int64_t m, int64_t k, int group) {
+    switch (group) {
+        case 32: return prep_q4_t<X, 32>(q, x, in_scales, xh, xs, m, k);
+        case 64: return prep_q4_t<X, 64>(q, x, in_scales, xh, xs, m, k);
+        default: return prep_q4_t<X, 128>(q, x, in_scales, xh, xs, m, k);
+    }
+}
+
 // 128 registers a thread where the chains fit (8 rows; q4 at 16) and the weights are not large: twice the threads in
 // flight, and no switch of the register file between it and the elementwise kernels around it, which on the B60
 // costs about 5 us a launch (an empty kernel: 5.6 us at 256 behind one at 128, 1.0 at 128). Large weights at up to 8
 // rows (`wide`: XmxDevice::wide_from; on the Arc B390 every weight) and the other row counts run at 256.
 void gemv_xmx(sycl::queue& q, const xmx::Parts& parts, int64_t m, int64_t k, const XmxDevice& dev,
               const xmx::Out& out) {
-    const int tiles = xmx::xmx_tiles(m);
     const bool q8 = !quant_nibbles(quant_code(parts.w[0]));
+    if (!q8) {
+        xmx::launch_q4_dispatch(q, parts, m, k, dev.compute_units, out);
+        return;
+    }
+    const int tiles = xmx::xmx_tiles(m);
     int64_t elements = 0;
     for (int j = 0; j < parts.count; ++j) elements += parts.n[j] * k;
     const bool wide = elements >= dev.wide_from;
@@ -190,7 +269,11 @@ void prep_parts(sycl::queue& q, const X* x, xmx::Parts& p, int64_t m, int64_t k,
         char* at = static_cast<char*>(scratch) + j * xmx_prep_bytes(m, k, group);
         auto* xh = reinterpret_cast<half*>(at);
         float* xs = q4 ? reinterpret_cast<float*>(at + xmx_x_bytes(m, k)) : nullptr;
-        prep<X>(q, x, p.w[j].input_scales, xh, xs, m, k, group, q4 ? Perm::Q4 : Perm::Q8);
+        if (q4) {
+            prep_q4<X>(q, x, p.w[j].input_scales, xh, xs, m, k, group);
+        } else {
+            prep<X>(q, x, p.w[j].input_scales, xh, xs, m, k, group, Perm::Q8);
+        }
         p.xh[j] = xh;
         p.xs[j] = xs;
     }
@@ -244,8 +327,13 @@ void gemv_quant_xmx(sycl::queue& q, const X* x, const QuantPart<Y>* parts, int c
         p.y[j] = parts[j].y;
         p.n[j] = parts[j].n;
     }
+    const xmx::Out out{kHalfY, add, -1};
+    if (count == 1 && quant_nibbles(quant_code(p.w[0]))) {
+        xmx::launch_q4_single<X, Y>(q, x, p.w[0], parts[0].y, m, parts[0].n, k, dev.compute_units, scratch, add);
+        return;
+    }
     prep_parts(q, x, p, m, k, scratch);
-    gemv_xmx(q, p, m, k, dev, xmx::Out{kHalfY, add, -1});
+    gemv_xmx(q, p, m, k, dev, out);
 }
 
 bool gemv_quant_xmx_glu_fits(const QuantWeight& wg, const QuantWeight& wu, UnaryOp act, int64_t n, int64_t k) {
@@ -266,8 +354,9 @@ void gemv_quant_xmx_glu(sycl::queue& q, const X* x, const QuantWeight& wg, const
     p.w[1] = wu;
     p.y[0] = p.y[1] = y;
     p.n[0] = p.n[1] = n;
+    const xmx::Out out{std::is_same_v<Y, half>, false, static_cast<int>(act)};
     prep_parts(q, x, p, m, k, scratch);
-    gemv_xmx(q, p, m, k, dev, xmx::Out{std::is_same_v<Y, half>, false, static_cast<int>(act)});
+    gemv_xmx(q, p, m, k, dev, out);
 }
 
 template bool gemv_quant_xmx_fits<float>(const QuantPart<float>*, int, int64_t);
