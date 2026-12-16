@@ -61,8 +61,9 @@ struct SpeechModelSpec {
     int64_t reference_frames = 0;   // the reference encoder's most frames (its clip zero-padded to them)
     int64_t reference_context = 0;  // the most rows a stage of it runs over through its KV slots
     std::string tokenizer_dir;      // the tokenizer's folder, relative to the model's
-    bool non_autoregressive = false;  // true: single-pass synthesis via SpeechModel::synthesize() (e.g. Kokoro)
-    bool native_speed = false;        // true: speed applied inside synthesis (no post-hoc time stretching)
+    bool non_autoregressive = false;     // true: custom synthesis via SpeechModel::synthesize() (e.g. Kokoro, Caramel-2)
+    bool native_speed = false;           // true: speed applied inside synthesis (no post-hoc time stretching)
+    bool supports_instructions = false;  // true: accepts OpenAI /v1/audio/speech `instructions` (e.g. Caramel-2 tones)
 };
 
 // A voice reference in a prompt: speaker `speaker`'s transcript and the frames of its clip ([frames, codebooks]).
@@ -152,9 +153,10 @@ public:
         double decoder_ms = 0;
         double first_audio_ms = 0;
     };
-    virtual SynthesisResult synthesize(Session&, std::string_view, std::string_view, double, uint64_t,
+    virtual SynthesisResult synthesize(Session&, Session*, const tok::Tokenizer*, std::string_view, std::string_view,
+                                       std::string_view, double, uint64_t, int64_t,
                                        const std::function<bool(std::span<const float>)>&) const {
-        throw std::runtime_error("speech model does not implement non-autoregressive synthesize()");
+        throw std::runtime_error("speech model does not implement custom synthesize()");
     }
 };
 

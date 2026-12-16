@@ -59,7 +59,7 @@ template <typename KV, typename QT = float>
 void attention(sycl::queue& q, Scratch& scratch, const QT* qp, const KV* k, const KV* v, float* out,
                const AttentionShape& s, const AttentionPlan& plan, const KvSecond& second = {});
 // True when attention() runs on the matrix engines (flash or GEMMs) for this shape: f16 operands welcome.
-bool attention_matrix_path(const AttentionShape& s, const AttentionPlan& plan);
+bool attention_matrix_path(const AttentionShape& s, const AttentionPlan& plan, bool half_kv = true);
 // attention() with q, k, v and out in f16, which the fused kernels take (flash_attention, mqa_attention): saves its
 // consumer converting it (an output projection's GEMM). attention_half_out_shape: the shape alone takes them (the
 // operands' addresses are checked as it runs); `two_parts`: the keys in two parts (KvSecond).

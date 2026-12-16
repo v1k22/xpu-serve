@@ -199,8 +199,9 @@ public:
         fail("kokoro: non-autoregressive model");
     }
 
-    SynthesisResult synthesize(Session& session, std::string_view text, std::string_view voice, double speed,
-                               uint64_t seed, const std::function<bool(std::span<const float>)>& sink) const override {
+    SynthesisResult synthesize(Session& session, Session*, const tok::Tokenizer*, std::string_view text,
+                               std::string_view voice, std::string_view, double speed, uint64_t seed, int64_t,
+                               const std::function<bool(std::span<const float>)>& sink) const override {
         Timer total_clock;
         SynthesisResult res;
         const double spd = speed > 0.0 ? speed : 1.0;

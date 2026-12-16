@@ -571,6 +571,8 @@ class CpuProgram {
                 return {cpu_ref::leaky_relu(f32(0), std::get<graph::ScaleAttrs>(n.attrs).factor)};
             case OpKind::SignedSqrt:
                 return {cpu_ref::signed_sqrt(f32(0), std::get<graph::NormAttrs>(n.attrs).eps)};
+            case OpKind::Round:
+                return {cpu_ref::round(f32(0))};
             case OpKind::Clamp: {
                 const auto& a = std::get<graph::ClampAttrs>(n.attrs);
                 return {cpu_ref::clamp(f32(0), a.lo, a.hi)};

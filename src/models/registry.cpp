@@ -14,6 +14,7 @@
 #include "models/granite_docling/granite_docling.h"
 #include "models/ideogram4_6/ideogram4_6.h"
 #include "models/image_model.h"
+#include "models/caramel2/caramel2.h"
 #include "models/kokoro/kokoro.h"
 #include "models/laya/laya.h"
 #include "models/inkling2/inkling2.h"
@@ -267,10 +268,10 @@ int64_t SpeechRows::text_tokens() const {
     return n;
 }
 
-std::vector<std::string> supported_speech_models() { return {"fish_qwen3_omni", "kokoro"}; }
+std::vector<std::string> supported_speech_models() { return {"fish_qwen3_omni", "kokoro", "caramel-2"}; }
 
 bool is_speech_model(const std::filesystem::path& dir) {
-    if (kokoro::is_checkpoint(dir)) return true;
+    if (kokoro::is_checkpoint(dir) || caramel2::is_checkpoint(dir)) return true;
     std::error_code ec;
     if (!std::filesystem::exists(dir / "config.json", ec)) return false;
     const auto config = cfg::read_json(dir / "config.json");
@@ -283,6 +284,7 @@ std::unique_ptr<SpeechModel> load_speech_model(const std::filesystem::path& dir)
     if (!std::filesystem::is_directory(dir)) fail("model directory '", dir.string(), "' does not exist");
     const auto config = cfg::read_json(dir / "config.json");
     if (kokoro::is_checkpoint(dir)) return kokoro::load(dir, config);
+    if (caramel2::is_checkpoint(dir)) return caramel2::load(dir, config);
     const std::string type = config.value("model_type", "");
     if (type == "fish_qwen3_omni") return fish_s2::load(dir, config);
     std::string list;

@@ -84,9 +84,10 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Image generation and editing** (Qwen-Image 2.1 RGBA, **Ideogram 4.6 dev NF4** with multi-reference editing and
   `diff_snapback`) behind OpenAI's images API (`/v1/images/generations`, `/v1/images/edits`), with vLLM-Omni's diffusion
   fields (seed, steps, negative prompt and guidance)
-- ✅ **Text to speech** (Fish Audio S2 Pro at 44.1 kHz with voice cloning, and **Kokoro-82M** at 24 kHz with 54 built-in
-  voices, voice blending, speed control, and zero-dependency C++ Misaki US/GB G2P) behind OpenAI's speech API
-  (`/v1/audio/speech`), with vLLM-Omni's fields and voices endpoints; streamed as Server-Sent Events or raw audio
+- ✅ **Text to speech** (Fish Audio S2 Pro at 44.1 kHz with voice cloning, **Kokoro-82M** at 24 kHz with 54 built-in
+  voices, voice blending, speed control, and zero-dependency C++ Misaki US/GB G2P, and **Caramel-2** 1.1B at 48 kHz
+  with 2 voices, 6 tones via `instructions`, and inline `<p:200>`/`<p:500>`/`<p:900>` pauses) behind OpenAI's speech
+  API (`/v1/audio/speech`), with vLLM-Omni's fields and voices endpoints; streamed as Server-Sent Events or raw audio
 - ✅ **Robot policy** (π0.5, SmolVLA) behind the policy API
 - ✅ **Several requests at once** (`--sequences N`): each its own cached prompt, their decode steps run as one
   ([how it scales](model_recipes.md#several-requests-at-once))
@@ -149,6 +150,7 @@ Each model's recipe has its commands and numbers.
 | Ideogram 4.6 dev (NF4) | text to image, image editing | `ideogram-ai/Ideogram-4.6-dev-nf4` (gated) | native NF4 (`10.7 GB`, one 24 GB card) | [recipe](model_recipes.md#ideogram-46-dev-nf4) |
 | Fish Audio S2 Pro | text to speech | `fishaudio/s2-pro`, `ggml-org/s2-pro-GGUF` | original, GGUF (Q8_0, BF16) | [recipe](model_recipes.md#fish-audio-s2-pro) |
 | Kokoro-82M | text to speech | `hexgrad/Kokoro-82M` | original (`kokoro-v1_0.pth` + `voices/*.pt`) | [recipe](model_recipes.md#kokoro-82m) |
+| Caramel-2 | text to speech | `naklecha/caramel-2` | original (safetensors, 48 kHz) | [recipe](model_recipes.md#caramel-2) |
 | π0.5 | robot policy | `lerobot/pi05_base`, `lerobot/pi05_libero_finetuned_v044` | original, q8 pack | [recipe](model_recipes.md#π05) |
 | SmolVLA | robot policy | `lerobot/smolvla_base` | original | [recipe](model_recipes.md#smolvla) |
 

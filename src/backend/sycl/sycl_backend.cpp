@@ -4195,6 +4195,7 @@ private:
                     st.unary = sycl_be::UnaryOp::SignedSqrt;
                     st.p = std::get<graph::NormAttrs>(n.attrs).eps;
                     break;
+                case OpKind::Round: st.unary = sycl_be::UnaryOp::Round; break;
                 default: fail(where(static_cast<size_t>(group.ops[s].node)), ": not an elementwise op");
             }
         }
@@ -4538,10 +4539,10 @@ private:
             const Dims qr = resolve(q, fewest), kr = resolve(k, fewest);
             return attention_shape(a, qr, kr, kr[0]);
         };
-        const auto gemm_attention = [&](size_t a) {
+        const auto gemm_attention = [&](size_t a, bool half_kv) {
             if (attention_.path == sycl_be::AttentionPath::Rows) return false;
             const std::optional<sycl_be::AttentionShape> s = attention_of(a);
-            return s && sycl_be::attention_matrix_path(*s, attention_);
+            return s && sycl_be::attention_matrix_path(*s, attention_, half_kv);
         };
         // attention whose fused kernels write f16 (sycl_be::attention_half_out): q, k and v in f16
         const auto fused_attention = [&](size_t a) {
@@ -4590,10 +4591,15 @@ private:
                         const auto part = [&](size_t idx) { return half[static_cast<size_t>(reads_[r][idx].node)] != 0; };
                         const auto s2 = static_cast<size_t>(attn_split_[r]);
                         const bool kv = k == 1 || k == 2 || k == s2 || k == s2 + 1;
-                        accept = gemm_attention(r) && (k == 0 || (kv && part(1) && part(2) && part(s2) && part(s2 + 1)));
+                        const bool all_kv = part(1) && part(2) && part(s2) && part(s2 + 1);
+                        accept = gemm_attention(r, all_kv) && (k == 0 || (kv && all_kv));
                     } else if (rk == OpKind::Attention) {
-                        const auto kv = [&](size_t idx) { return half[static_cast<size_t>(nodes[r].inputs[idx].node)] != 0; };
-                        accept = gemm_attention(r) && (k == 0 || ((k == 1 || k == 2) && kv(1) && kv(2)));
+                        const auto kv_half = [&](size_t idx) {
+                            const size_t src = static_cast<size_t>(nodes[r].inputs[idx].node);
+                            return half[src] != 0 || dt(nodes[r].inputs[idx]) == DType::F16;
+                        };
+                        const bool both_kv = kv_half(1) && kv_half(2);
+                        accept = gemm_attention(r, both_kv) && (k == 0 || ((k == 1 || k == 2) && both_kv));
                     } else if (rk == OpKind::Reshape || rk == OpKind::Slice || rk == OpKind::Transpose ||
                                rk == OpKind::Concat) {
                         accept = half[r] != 0;
@@ -5803,6 +5809,8 @@ private:
                 return unary(UnaryOp::LeakyRelu, std::get<graph::ScaleAttrs>(n.attrs).factor);
             case OpKind::SignedSqrt:
                 return unary(UnaryOp::SignedSqrt, std::get<graph::NormAttrs>(n.attrs).eps);
+            case OpKind::Round:
+                return unary(UnaryOp::Round);
             case OpKind::Clamp: {
                 const auto& a = std::get<graph::ClampAttrs>(n.attrs);
                 return unary(UnaryOp::Clamp, a.lo, a.hi);

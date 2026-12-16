@@ -46,6 +46,7 @@ std::string_view op_name(OpKind kind) {
         case OpKind::LeakyRelu: return "LeakyRelu";
         case OpKind::Clamp: return "Clamp";
         case OpKind::SignedSqrt: return "SignedSqrt";
+        case OpKind::Round: return "Round";
         case OpKind::RmsNorm: return "RmsNorm";
         case OpKind::Reshape: return "Reshape";
         case OpKind::Slice: return "Slice";
@@ -557,6 +558,8 @@ Value Graph::signed_sqrt(Value x, float eps) {
     XS_CHECK(eps >= 0.0f, "signed_sqrt eps must not be negative, got ", eps, " at ", where(x));
     return elementwise_unary(OpKind::SignedSqrt, x, NormAttrs{eps});
 }
+
+Value Graph::round(Value x) { return elementwise_unary(OpKind::Round, x, {}); }
 
 Value Graph::rms_norm(Value x, float eps) {
     XS_CHECK(!type(x).shape.empty(), "rms_norm of a scalar at ", where(x));

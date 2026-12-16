@@ -22,6 +22,7 @@ bool elementwise_op(OpKind kind) {
         case OpKind::LeakyRelu:
         case OpKind::Clamp:
         case OpKind::SignedSqrt:
+        case OpKind::Round:
             return true;
         default:
             return false;

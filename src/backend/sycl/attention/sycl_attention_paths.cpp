@@ -125,8 +125,18 @@ void attention_by_rows(sycl::queue& q, Scratch& scratch, float* out, const Atten
 
 }  // namespace
 
-bool attention_matrix_path(const AttentionShape& s, const AttentionPlan& plan) {
-    return !rows_path(s, plan, plan.f16_queries, false);
+bool attention_matrix_path(const AttentionShape& s, const AttentionPlan& plan, bool half_kv) {
+    const bool can_flash = half_kv && plan.f16_queries && flash_attention_shape_fits(s);
+    if (rows_path(s, plan, can_flash, false)) return false;
+    const bool want = plan.path == AttentionPath::Auto || plan.path == AttentionPath::Flash;
+    const bool fused = want && plan.xmx && can_flash;
+    if (s.block > 0 && !fused) {
+        AttentionShape one = s;
+        one.block = 0;
+        one.tokens = one.kv_len = s.block;
+        return attention_matrix_path(one, plan, half_kv);
+    }
+    return true;
 }
 
 bool attention_paged_runs(const AttentionShape& s, const AttentionPlan& plan, DType kv_dtype,

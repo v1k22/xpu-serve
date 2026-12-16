@@ -101,6 +101,7 @@ std::unique_ptr<SpeechRunner> SpeechRunner::create(const std::filesystem::path& 
     r->backend_ = make_backend(o.backend);
     const std::vector<graph::Graph> programs = r->model_->programs();
     if (r->spec_.non_autoregressive) {
+        if (!r->spec_.tokenizer_dir.empty()) r->tokenizer_ = tok::Tokenizer::load(dir / r->spec_.tokenizer_dir);
         Timer t;
         SessionOptions so = o.session;
         so.max_context = r->spec_.max_context;
@@ -108,8 +109,18 @@ std::unique_ptr<SpeechRunner> SpeechRunner::create(const std::filesystem::path& 
         ptrs.reserve(programs.size());
         for (const graph::Graph& g : programs) ptrs.push_back(&g);
         r->lm_ = r->backend_->compile(ptrs, r->model_->weights(), so);
-        log::info("speech model ", r->spec_.id, ": compiled ", programs.size(), " programs in ",
-                  static_cast<int64_t>(t.elapsed_ms()), " ms");
+        if (r->spec_.codec_halo > 0) {
+            SessionOptions codec = o.session;
+            codec.precision = o.codec_precision;
+            codec.max_context = r->spec_.max_context;
+            const int64_t chunk = std::max<int64_t>(o.chunk_frames, 16);
+            r->codec_window_ = r->spec_.codec_halo + chunk;
+            const graph::Graph audio = r->model_->codec_audio(r->codec_window_);
+            const graph::Graph* codec_programs[] = {&audio};
+            r->codec_ = r->backend_->compile(codec_programs, r->model_->weights(), codec);
+        }
+        log::info("speech model ", r->spec_.id, ": compiled ", programs.size(),
+                  r->codec_ ? " + codec programs in " : " programs in ", static_cast<int64_t>(t.elapsed_ms()), " ms");
         return r;
     }
     r->tokenizer_ = tok::Tokenizer::load(dir / r->spec_.tokenizer_dir);
@@ -205,7 +216,8 @@ SpeechResult SpeechRunner::generate(const SpeechRequest& req, const AudioSink& s
             throw SpeechRefused(str_cat(spec_.id, " has no voice cloning; pick a built-in voice"));
         }
         SpeechModel::SynthesisResult sr =
-            model_->synthesize(*lm_, req.text, req.voice, req.speed, req.sampling.seed, sink);
+            model_->synthesize(*lm_, codec_.get(), tokenizer_.get(), req.text, req.voice, req.instructions, req.speed,
+                               req.sampling.seed, req.max_frames, sink);
         res.audio = std::move(sr.audio);
         res.frames = sr.frames;
         res.text_tokens = sr.text_tokens;

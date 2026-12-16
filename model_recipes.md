@@ -79,6 +79,7 @@ APIs look; the numbers live here.
 - [Text to speech](#text-to-speech)
   - [Fish Audio S2 Pro](#fish-audio-s2-pro)
   - [Kokoro-82M](#kokoro-82m)
+  - [Caramel-2](#caramel-2)
 - [Robot policy](#robot-policy)
   - [π0.5](#π05)
   - [SmolVLA](#smolvla)
@@ -3261,6 +3262,49 @@ Measured (p50 of 5 runs after 2 warmup runs, streamed, seed 42, voice `af_heart`
   PyTorch fp32 (`cpu-ref` vs `sycl f32` waveform cosine `0.9996`, SNR `30.9 dB`; `sycl f32` vs `f16` cosine `0.9985`,
   SNR `25.2 dB`; zero-noise vs PyTorch cosine `0.9918` / `0.9866`, within `atan2` unvoiced-bin sensitivity); unit test
   `kokoro` ops GPU vs `cpu-ref` max err `2.75e-4`; generated English `f16` WAV transcribed cleanly by `Qwen3-ASR-1.7B`.
+
+### Caramel-2
+
+`naklecha/caramel-2` (Apache-2.0, 1.1B parameters, autoregressive flow-matching + causal 48 kHz DAC vocoder):
+expressive English text-to-speech running natively from the upstream safetensors release (`model.safetensors`,
+`vocoder.safetensors`, `voices.safetensors`, ~2.39 GB via `-hf naklecha/caramel-2`). Supports two built-in voices
+(`caramel-2-female`, `caramel-2-male`), six tone presets (`normal`, `thinking`, `happy`, `excited`, `serious`, `shout`)
+or custom delivery descriptions via OpenAI's `instructions` field (or `voice:tone` on CLI, e.g.
+`--voice caramel-2-male:happy`), inline pause tags (`<p:200>`, `<p:500>`, `<p:900>`), and natural hesitations.
+
+```bash
+# Serve (OpenAI /v1/audio/speech with SSE / raw audio streaming and `instructions` tone control)
+xpu-serve serve -hf naklecha/caramel-2 --device GPU.0
+
+# CLI synthesis (16 ODE steps, 48 kHz mono WAV)
+xpu-serve run   -hf naklecha/caramel-2 --device GPU.0 --voice caramel-2-female \
+  --prompt "Hey, um... I am Caramel. This is actually my voice." --out caramel.wav
+xpu-serve run   -hf naklecha/caramel-2 --device GPU.0 --voice caramel-2-male:happy \
+  --prompt "Wait, hold on... <p:500> you actually got the apartment?" --out caramel_male.wav
+
+# Streaming benchmark (7 ODE steps, 2-patch / 320 ms chunked causal vocoder)
+xpu-serve bench -hf naklecha/caramel-2 --device GPU.0 --warmup 1 --runs 3 \
+  --prompt "Hey, um... I am Caramel. This is actually my voice."
+```
+
+OpenAI speech API example with tone instructions and SSE streaming:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json' -d '{
+  "model": "naklecha/caramel-2",
+  "input": "Wait, hold on... <p:500> you actually got the apartment?",
+  "voice": "caramel-2-male",
+  "instructions": "happy",
+  "response_format": "wav"
+}' -o reply.wav
+```
+
+Measured on **Intel Arc Pro B60** (24 GB, f16 acoustic model + f32 causal 48 kHz DAC vocoder, ~2.27 GB VRAM):
+
+| Mode | Audio | Total time | Real-time factor | Speed vs real-time | First audio (TTFA) |
+|---|---|---|---|---|---|
+| **Streamed** (`bench`, 7 ODE steps, p50 of 3 runs) | 3.36 s | **527 ms** | **0.157** | **6.4×** | **55 ms** (0 underruns) |
+| **Whole-file** (`serve` API, 16 ODE steps) | 4.00 s | **1018 ms** | **0.255** | **3.9×** | — |
 
 ## Robot policy
 

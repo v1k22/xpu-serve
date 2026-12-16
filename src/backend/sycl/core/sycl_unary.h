@@ -36,6 +36,8 @@ inline float apply_unary(float x, float a, float b) {
     } else if constexpr (Op == UnaryOp::SignedSqrt) {
         const float r = sycl::sqrt(sycl::fmax(sycl::fabs(x), a));
         return x > 0.0f ? r : x < 0.0f ? -r : 0.0f;
+    } else if constexpr (Op == UnaryOp::Round) {
+        return sycl::rint(x);
     } else {
         return sycl::fmin(sycl::fmax(x, a), b);
     }
@@ -54,6 +56,7 @@ inline float apply_unary(UnaryOp op, float x, float a, float b) {
         case UnaryOp::LeakyRelu: return apply_unary<UnaryOp::LeakyRelu>(x, a, b);
         case UnaryOp::Clamp: return apply_unary<UnaryOp::Clamp>(x, a, b);
         case UnaryOp::SignedSqrt: return apply_unary<UnaryOp::SignedSqrt>(x, a, b);
+        case UnaryOp::Round: return apply_unary<UnaryOp::Round>(x, a, b);
     }
     return x;
 }

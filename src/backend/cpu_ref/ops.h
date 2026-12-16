@@ -27,6 +27,7 @@ HostTensor silu(const HostTensor& x);
 HostTensor softplus(const HostTensor& x);
 // sign(x) sqrt(max(|x|, eps)), in f64.
 HostTensor signed_sqrt(const HostTensor& x, float eps);
+HostTensor round(const HostTensor& x);
 HostTensor clamp(const HostTensor& x, float lo, float hi);
 // `weight` may be null (no scaling).
 // Over `axis` (-1: the last): each vector along it.

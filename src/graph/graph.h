@@ -59,6 +59,7 @@ enum class OpKind : uint8_t {
     LeakyRelu,  // x >= 0 ? x : factor * x (ScaleAttrs::factor)
     Clamp,      // min(max(x, lo), hi); either bound may be infinite
     SignedSqrt, // sign(x) sqrt(max(|x|, eps)) (NormAttrs::eps): Qwen4's n-gram gate
+    Round,      // rint(x): IEEE 754 round-to-nearest-even (Caramel-2's FSQ bottleneck quantizer)
     RmsNorm,    // (x [..., D] [, w [D] or [..., D]]) -> x * (mean(x^2) + eps)^-1/2 [* w], computed in f32. No "+1"
                 // offset. A weight of more dims is x's trailing dims (each of R rows of x's its own, repeating).
                 // Over NormAttrs::axis when it is not the last: each vector along that axis (a map's channels).
@@ -423,6 +424,7 @@ public:
     Value leaky_relu(Value x, float negative_slope);
     Value clamp(Value x, float lo, float hi);
     Value signed_sqrt(Value x, float eps);
+    Value round(Value x);
     Value rms_norm(Value x, float eps);
     Value rms_norm(Value x, Value weight, float eps);
     // RmsNorm over `axis` (not the last) of x, weight [x's dim there]: e.g. each pixel's channels of [N, C, H, W].

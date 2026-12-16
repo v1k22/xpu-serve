@@ -266,6 +266,10 @@ HostTensor signed_sqrt(const HostTensor& x, float eps) {
     });
 }
 
+HostTensor round(const HostTensor& x) {
+    return map_unary(x, [](float v) { return std::nearbyintf(v); });
+}
+
 HostTensor clamp(const HostTensor& x, float lo, float hi) {
     return map_unary(x, [lo, hi](float v) { return std::min(std::max(v, lo), hi); });
 }

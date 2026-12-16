@@ -55,6 +55,7 @@ struct SpeechReference {
 struct SpeechRequest {
     std::string text;
     std::string voice;                            // built-in voice name (empty or "default": model default)
+    std::string instructions;                     // delivery tone / instructions when spec().supports_instructions
     double speed = 1.0;                           // native speaking speed when spec().native_speed is true
     std::span<const SpeechReference> references;  // speakers distinct, in increasing order
     SpeechSampling sampling;

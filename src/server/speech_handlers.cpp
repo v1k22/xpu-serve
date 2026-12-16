@@ -234,8 +234,12 @@ std::vector<SpeechReference> speaker_references(const RequestJson& body, const S
         std::string lowered = name;
         std::transform(lowered.begin(), lowered.end(), lowered.begin(),
                        [](unsigned char c) { return std::tolower(c); });
+        const std::string base_voice =
+            spec.supports_instructions && lowered.find(':') != std::string::npos
+                ? lowered.substr(0, lowered.find(':'))
+                : lowered;
         const bool own =
-            name.empty() || std::find(spec.voices.begin(), spec.voices.end(), lowered) != spec.voices.end() ||
+            name.empty() || std::find(spec.voices.begin(), spec.voices.end(), base_voice) != spec.voices.end() ||
             (spec.non_autoregressive && lowered.find(',') != std::string::npos);
         const std::string clip = audio.at(i);
         const std::string transcript = text.at(i);
@@ -321,11 +325,15 @@ SpeechApiRequest parse_speech_request(const RequestJson& body, const SpeechModel
         if (!vf.entries.empty()) s.voice = vf.at(0);
     }
 
-    // What the model does not read.
-    if (!string_field(body, "instructions").empty()) {
-        reject("instructions",
-               "'instructions' is not supported by this model: put delivery instructions in the text "
-               "itself, e.g. \"[whisper] ...\" or \"[laughing]\"");
+    const std::string instructions = string_field(body, "instructions");
+    if (!instructions.empty()) {
+        if (spec.supports_instructions) {
+            s.instructions = instructions;
+        } else {
+            reject("instructions",
+                   "'instructions' is not supported by this model: put delivery instructions in the text "
+                   "itself, e.g. \"[whisper] ...\" or \"[laughing]\"");
+        }
     }
     if (const Json* v = find_field(body, "task_type"))
         reject("task_type", str_cat("'task_type' ", v->dump(), " is Qwen3-TTS's; this model has none"));
@@ -598,7 +606,9 @@ void SpeechHandlers::voices(const httplib::Request&, httplib::Response& res) con
         names.push_back(v.name);
         uploaded.push_back(VoiceStore::entry(v));
     }
-    res.set_content(ordered_json{{"voices", names}, {"uploaded_voices", uploaded}}.dump(), "application/json");
+    ordered_json payload{{"voices", names}, {"uploaded_voices", uploaded}};
+    if (service_.spec().supports_instructions) payload["supports_instructions"] = true;
+    res.set_content(payload.dump(), "application/json");
 }
 
 void SpeechHandlers::upload_voice(const httplib::Request& req, httplib::Response& res) const {
