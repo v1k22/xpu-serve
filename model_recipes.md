@@ -34,6 +34,7 @@ APIs look; the numbers live here.
   - [ZAYA1.5-8B-Diffusion](#zaya15-8b-diffusion)
   - [Nanbeige4.3-3B](#nanbeige43-3b)
   - [Sabi-Noema-1.5](#sabi-noema-15)
+  - [Relic-Y2K-20B-Chat](#relic-y2k-20b-chat)
 - [GGUF imports](#gguf-imports)
   - [Importing a GGUF file](#importing-a-gguf-file)
   - [Qwen3.5-4B GGUF](#qwen35-4b-gguf)
@@ -1538,6 +1539,40 @@ Measured on 2× Intel Arc Pro B60 (2× 24 GB, `--devices GPU.0,GPU.1`, lossless 
 - Because 3:1 Gated DeltaNet linear attention keeps recurrent state constant across context length, 8k-prompt decode
   stays at `8.5 tok/s` (vs `8.6 tok/s` at 512 tokens) and 64k lossless f16 KV takes only `3.0 GiB` per GPU.
 - Vision encoding (`mmproj-sabi-noema-1.5-F16.gguf`) runs in `72 ms` for a 256×128 image alongside the 64k context.
+
+### Relic-Y2K-20B-Chat
+
+Point-in-time 20B chat and reasoning model trained exclusively on pre-2000 text (`GeneralReasoning/Relic-Y2K-20B-Chat`,
+`Y2kSwaForCausalLM` / `qwen3_swa`, Apache 2.0): 50-layer Qwen3-style dense decoder (`hidden_size = 4480`,
+`intermediate_size = 22400`, GQA 64/8, `head_dim = 128`, q/k RMSNorm, untied embeddings, `vocab_size = 131,072`,
+`max_position_embeddings = 131,072`) with a 4:1 Gemma-style local/global attention schedule (40 `sliding_attention`
+layers with window `1,024` and RoPE base `10,000`; every fifth layer `full_attention` with RoPE base `1,000,000`).
+Reasons inside `<think>...</think>` (`reasoning_content` separated on `/v1/chat/completions`) and emits Qwen3-Coder
+XML tool calls (`qwen3_5` dialect).
+
+**Reference (original BF16 checkpoint, 40.71 GB, across two 24 GB cards):**
+```bash
+xpu-serve serve -hf GeneralReasoning/Relic-Y2K-20B-Chat --devices GPU.0,GPU.1
+```
+
+**Optimized (q4 pack, 12.98 GB — fits full 131,072 context with lossless f16 KV on one 24 GB card):**
+```bash
+xpu-serve convert -hf GeneralReasoning/Relic-Y2K-20B-Chat --out ~/models/relic-y2k-20b-q4 --quant q4 --method rtn
+xpu-serve serve ~/models/relic-y2k-20b-q4 --device GPU --ctx 131072
+```
+*(Or pass `-hf GeneralReasoning/Relic-Y2K-20B-Chat --device GPU` directly to auto-convert and cache a q4 pack on first run.)*
+
+Measured on Intel Arc Pro B60 (24 GB, lossless f16 KV cache, `--sliding-kv window` default):
+
+| Weights | Devices | Context | GPU memory (free) | Prefill | Decode |
+|---|---|---|---|---|---|
+| Original BF16 (40.71 GB) | 2× B60 (`GPU.0,GPU.1`) | `8192` | 19.0 + 0.3 GiB / GPU (2.8 GiB free each) | 1,490.0 tok/s (512 tok) | 9.9 tok/s |
+| q4 pack (`rtn`, 12.98 GB) | 1× B60 (`GPU.0`) | `131072` (128k full) | 12.1 + 5.4 GiB (4.4 GiB free) | 1,131.1 tok/s (512 tok) | 28.0 tok/s |
+| q4 pack (`rtn`, 12.98 GB) | 1× B60 (`GPU.0`) | `131072` (8k prompt) | 12.1 + 5.4 GiB (4.4 GiB free) | 1,104.1 tok/s (8192 tok) | 23.9 tok/s |
+
+- Because 40 of 50 layers use a 1,024-token sliding window, full 131,072-token lossless f16 KV takes only `5.4 GiB`
+  (`40,960 B/tok` across the 10 full-attention layers + fixed 1,024-token windows), leaving `4.4 GiB` free on a single
+  24 GB card.
 
 ## GGUF imports
 

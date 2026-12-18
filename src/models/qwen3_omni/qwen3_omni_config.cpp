@@ -10,6 +10,9 @@ Config parse_config(const nlohmann::json& root) {
     const std::string where = "config.json thinker_config";
     if (!t.contains("audio_config") || !t.contains("text_config")) fail(where, ": missing audio_config or text_config");
     Config c;
+    if (cfg::get_bool_or(t.at("text_config"), "use_sliding_window", false, where + " text_config")) {
+        fail(where, " text_config: use_sliding_window is not supported for qwen3_omni_moe");
+    }
     c.text = qwen3::parse_config(t.at("text_config"), where + " text_config");
     c.audio = qwen3_audio::parse_config(t.at("audio_config"), where + " audio_config");
     c.audio_token = static_cast<int32_t>(cfg::get_int(t, "audio_token_id", where));

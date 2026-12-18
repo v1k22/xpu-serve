@@ -43,7 +43,8 @@ optimized one) and what was measured**; this page says what is supported and how
   superblock recurrent-depth routing and Qwen3-VL vision; Q8_0 up to 128k lossless f16 KV on two B60s, Q4_K_M on one),
   LFM3, Inkling 2 Mini (a looped mixture of
   experts without rotary positions), ZAYA1.5-8B-Diffusion (self-speculative diffusion MoE with `--spec single_forward`),
-  Nanbeige4.3-3B (looped Llama)
+  Nanbeige4.3-3B (looped Llama), Relic-Y2K-20B-Chat (Qwen3 with 4:1 sliding-window / dual-RoPE attention; full 131k
+  lossless f16 context on one B60 with a q4 pack)
 - ✅ **Document OCR** (**Granite Docling V2 2B**, and any vision-language model) behind the Mistral-compatible OCR API
   (`POST /v1/ocr`: JSON `document.image_url` data URLs or multipart `file=@page.png`, returning Markdown, raw DocLang
   XML with `<location>` bounding boxes and OTSL tables, dimensions, and timing stats; optional SSE `stream: true`) as
@@ -135,6 +136,7 @@ Each model's recipe has its commands and numbers.
 | ZAYA1.5-8B-Diffusion | language, MoE, diffusion | `Zyphra/ZAYA1.5-8B-Diffusion` | original, q4 pack | [recipe](model_recipes.md#zaya15-8b-diffusion) |
 | Nanbeige4.3-3B | language (looped) | `Nanbeige/Nanbeige4.3-3B` | original, q4 pack | [recipe](model_recipes.md#nanbeige43-3b) |
 | Sabi-Noema-1.5 | language, images (LoopRes) | `sabicap/sabi-noema-1.5`, `sabicap/sabi-noema-1.5-GGUF` | original, q8 / q4 pack, GGUF (`Q4_K_M`, `Q8_0`) | [recipe](model_recipes.md#sabi-noema-15) |
+| Relic-Y2K-20B-Chat | language (SWA, dual-RoPE) | `GeneralReasoning/Relic-Y2K-20B-Chat` | original (2× B60), q4 pack (1× B60, 131k f16 KV) | [recipe](model_recipes.md#relic-y2k-20b-chat) |
 | Granite Docling V2 2B | document OCR (VLM) | `ibm-granite/granite-docling-v2-2b` | original | [recipe](model_recipes.md#granite-docling-v2-2b) |
 | Clef-Flash | decision | `Cloudflare/clef-flash` | original, q8 / q4 pack, GGUF | [recipe](model_recipes.md#clef-flash) |
 | Clef | decision | `ggml-org/Clef-GGUF` (of `Cloudflare/clef`) | GGUF Q4_K_M | [recipe](model_recipes.md#clef) |

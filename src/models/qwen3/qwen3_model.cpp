@@ -70,12 +70,12 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     if (!options.drafter.empty()) fail(type, ": --drafter is not supported (no drafter is published for Qwen3)");
 
     ModelInfo info;
-    info.arch = type;
+    info.arch = cfg.has_sliding() ? "qwen3_swa" : type;
     info.id = cfg::model_id(dir);
     info.vocab_size = cfg.vocab_size;
     info.hidden_size = cfg.hidden_size;
     info.max_position = cfg.max_position;
-    info.dialect = "qwen3";
+    info.dialect = cfg.xml_tool_calls ? "qwen3_5" : "qwen3";
     std::vector<int32_t> stops;
     info.default_sampling = cfg::read_generation_defaults(dir, &stops);
     if (config_json.contains("eos_token_id") && !config_json.at("eos_token_id").is_null()) {

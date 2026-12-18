@@ -69,8 +69,13 @@ Value Decoder::norm(Graph& g, Value x, const std::string& name) const {
 }
 
 Value Decoder::layers(Graph& g, Value h, Value pos, const LayerHook& after_layer) const {
-    const Value freq = g.constant(blocks::rope_inv_freq(cfg_.rope_theta, cfg_.head_dim, cfg_.head_dim / 2,
-                                                        cfg_.head_dim / 2));
+    const Value freq_global =
+        g.constant(blocks::rope_inv_freq(cfg_.rope_theta, cfg_.head_dim, cfg_.head_dim / 2, cfg_.head_dim / 2));
+    const Value freq_local =
+        cfg_.has_sliding() && cfg_.rope_local_theta != cfg_.rope_theta
+            ? g.constant(
+                  blocks::rope_inv_freq(cfg_.rope_local_theta, cfg_.head_dim, cfg_.head_dim / 2, cfg_.head_dim / 2))
+            : freq_global;
     Value axes;
     if (three_axes_) {
         const auto pairs = static_cast<int64_t>(cfg_.mrope_axes.size());
@@ -83,11 +88,14 @@ Value Decoder::layers(Graph& g, Value h, Value pos, const LayerHook& after_layer
         const std::string label = "layers." + std::to_string(i);
         const std::string L = prefix_ + label + ".";
         Graph::Scope s(g, label);
+        const bool is_sliding = cfg_.sliding(i);
         blocks::AttentionSpec spec;
         spec.heads = cfg_.num_heads;
         spec.kv_heads = cfg_.num_kv_heads;
         spec.head_dim = cfg_.head_dim;
         spec.attrs.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(cfg_.head_dim)));
+        spec.attrs.sliding_window = is_sliding ? cfg_.sliding_window : 0;
+        spec.kv_window = spec.attrs.sliding_window;
         spec.kv_label = label;
         spec.rope_axes = axes;
         spec.rope_interleaved = cfg_.rope_interleaved;
@@ -99,6 +107,7 @@ Value Decoder::layers(Graph& g, Value h, Value pos, const LayerHook& after_layer
         parts.o = proj(A + "o_proj.weight");
         parts.q_norm = [this, &g, A](Value q) { return norm(g, q, A + "q_norm.weight"); };
         parts.k_norm = [this, &g, A](Value k) { return norm(g, k, A + "k_norm.weight"); };
+        const Value freq = is_sliding ? freq_local : freq_global;
         h = g.add(h, blocks::attention(g, spec, parts, norm(g, h, L + "input_layernorm.weight"), pos, freq).out);
         h = g.add(h, mlp(g, L, i, norm(g, h, L + "post_attention_layernorm.weight")));
         if (after_layer) h = after_layer(i, h);

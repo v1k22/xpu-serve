@@ -667,6 +667,27 @@ const func_builtins & value_string_t::get_builtins() const {
             std::string suffix = args.get_pos(1)->as_string().str();
             return mk_val<value_bool>(string_endswith(str, suffix));
         }},
+        {"isalnum", [](const func_args & args) -> value {
+            args.ensure_vals<value_string>();
+            std::string str = args.get_pos(0)->as_string().str();
+            bool ok = !str.empty();
+            for (unsigned char c : str) ok = ok && std::isalnum(c) != 0;
+            return mk_val<value_bool>(ok);
+        }},
+        {"isalpha", [](const func_args & args) -> value {
+            args.ensure_vals<value_string>();
+            std::string str = args.get_pos(0)->as_string().str();
+            bool ok = !str.empty();
+            for (unsigned char c : str) ok = ok && std::isalpha(c) != 0;
+            return mk_val<value_bool>(ok);
+        }},
+        {"isdigit", [](const func_args & args) -> value {
+            args.ensure_vals<value_string>();
+            std::string str = args.get_pos(0)->as_string().str();
+            bool ok = !str.empty();
+            for (unsigned char c : str) ok = ok && std::isdigit(c) != 0;
+            return mk_val<value_bool>(ok);
+        }},
         {"split", [](const func_args & args) -> value {
             args.ensure_count(1, 3);
             value val_input = args.get_pos(0);
