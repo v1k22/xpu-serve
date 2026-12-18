@@ -88,6 +88,27 @@ struct Qsa {
     int64_t group = 0;
 };
 
+// LoopRes recurrent-depth routing (arXiv:2611.31094, e.g. Sabi-Noema-1.5 on Qwen3.8-27B): runs layers
+// [loop_start, loop_end) `num_loops` times with A_FULL per-pass KV/recurrent state slots and learned multi-head
+// residual routing over a bank of completed super-block (4-layer) states + prelude anchor.
+struct LoopRes {
+    int64_t num_loops = 0;           // R >= 2 enables LoopRes
+    int64_t max_loops = 0;           // >= num_loops (sizes k_loop, w_pseudo, rel_bias)
+    int64_t loop_start = 0;          // start physical layer of recurrent core
+    int64_t loop_end = 0;            // end physical layer of recurrent core (multiple of 4 past loop_start)
+    int64_t window = 0;              // previous completed loops attended (0: all)
+    int64_t query_rank = 0;          // low-rank token query rank (0: pseudo-query only)
+    int64_t num_heads = 1;           // router heads (divides hidden_size)
+    bool include_prelude = true;     // include prelude anchor h_pre at bank slot 0
+    bool exit_attn = true;           // apply exit router site after final loop before coda
+    bool granularity_loop = false;   // false: "superblock" (every 4 layers), true: "loop" (once per loop)
+    bool enabled() const { return num_loops >= 2 && loop_end > loop_start; }
+    int64_t num_superblocks() const { return (loop_end - loop_start) / 4; }
+    int64_t num_sites() const { return num_superblocks() + (exit_attn ? 1 : 0); }
+    int64_t num_pass_slots() const { return std::max<int64_t>(1, max_loops - 1); }
+    int64_t num_key_ids() const { return 1 + max_loops * num_superblocks(); }
+};
+
 // The gate of linear attention's output norm: SiLU (Qwen3.5) or a sigmoid (Qwen4's output_gate_type).
 enum class LinearGate : uint8_t { Silu, Sigmoid };
 
@@ -127,18 +148,23 @@ struct Config {
     // once); every run of a layer has state of its own and the layer's weights. Empty: each layer once, in order.
     std::vector<int64_t> plan;
     Mhc mhc;
+    LoopRes loopres;
     // Qwen4.
     GatedResidual residual;
     Ngram ngram;
     Qsa qsa;
     LinearGate linear_gate = LinearGate::Silu;
     bool final_norm = true;  // false: the hidden state goes to the head as the last mix leaves it
-    bool looped() const { return !plan.empty() && static_cast<int64_t>(plan.size()) != num_layers; }
+    bool looped() const { return loopres.enabled() || (!plan.empty() && static_cast<int64_t>(plan.size()) != num_layers); }
     bool qwen4() const { return residual.streams > 0; }
 };
 
 // Parses config.json (the text_config object of a multimodal config, or the root of a text-only one).
 Config parse_config(const nlohmann::json& config_json);
+
+// Parses a LoopRes config object (either `config.json`'s `loopres` block from a GGUF import or
+// `loopres_adapter/adapter_config.json` from an original checkpoint) into `cfg.loopres`.
+void parse_loopres(const nlohmann::json& j, Config& cfg, const std::string& where);
 
 std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::json& config_json,
                             const LoadOptions& options);

@@ -33,6 +33,7 @@ APIs look; the numbers live here.
   - [Inkling-2-Mini](#inkling-2-mini)
   - [ZAYA1.5-8B-Diffusion](#zaya15-8b-diffusion)
   - [Nanbeige4.3-3B](#nanbeige43-3b)
+  - [Sabi-Noema-1.5](#sabi-noema-15)
 - [GGUF imports](#gguf-imports)
   - [Importing a GGUF file](#importing-a-gguf-file)
   - [Qwen3.5-4B GGUF](#qwen35-4b-gguf)
@@ -1493,6 +1494,50 @@ Measured on an Intel Arc Pro B60 (24 GB):
 
 - Because each decode token traverses all 22 physical layers twice (44 effective layers), BF16 decode reads ~13.6 GB
   per token (`23.3 tok/s`); packing to q4 triples decode speed to `73.6 tok/s` while cutting VRAM to `2.6 GiB`.
+
+### Sabi-Noema-1.5
+
+Recurrent-depth looped reasoning and vision-language model built on Qwen3.8-27B (`sabicap/sabi-noema-1.5`, GGUFs at
+`sabicap/sabi-noema-1.5-GGUF`, `qwen3_5_loopres`): 64 physical layers (48 Gated DeltaNet linear + 16 gated full
+attention) with **LoopRes** superblock-level multi-head attention residual routing (`num_loops = 2`, `loop_start = 16`,
+`loop_end = 48`, 8 superblocks of 4 layers, 8 attention heads, `query_rank = 128`, `exit_attn = true`, `A_FULL`
+per-pass state). Each token traverses 96 effective layers (16 prelude + 32 core × 2 passes + 16 coda) across 24 KV
+slots and 72 recurrent/conv slots, with Qwen3-VL vision (`mmproj-sabi-noema-1.5-F16.gguf`) and `<think>` reasoning.
+
+- **Recommended sampling:** `--temperature 1.0 --top-p 0.95 --top-k 20` (with `--think` for chain-of-thought reasoning).
+- **Available GGUFs:** `Q4_K_M` (`16.6 GB`, default for `-hf sabicap/sabi-noema-1.5-GGUF`, fits on one 24 GB card) and
+  `Q8_0` (`28.64 GB`, fits across two 24 GB cards at up to **128k lossless f16 KV**). `mmproj-sabi-noema-1.5-F16.gguf`
+  (`0.93 GB`) is downloaded and imported automatically alongside either GGUF; pass `--no-vision` for text-only headroom.
+- **Original Hugging Face checkpoint** (`sabicap/sabi-noema-1.5`): `loopres_adapter/` (`adapter_config.json` and
+  `adapter.safetensors`) is downloaded and overlaid automatically; `xpu-serve convert` copies `loopres_adapter/` and
+  keeps all LoopRes router weights (`loopres.A_q.*`, `loopres.B_q.*`, etc.) unquantized.
+
+**Best accuracy on two 24 GB cards (`Q8_0`, lossless f16 KV, 64k context, vision enabled):**
+```bash
+xpu-serve serve -hf sabicap/sabi-noema-1.5-GGUF:Q8_0 --devices GPU.0,GPU.1 --ctx 65536 --precision f16 --kv-dtype auto
+```
+
+**Maximum lossless f16 context on two 24 GB cards (`Q8_0`, 128k context, text-only):**
+```bash
+xpu-serve serve -hf sabicap/sabi-noema-1.5-GGUF:Q8_0 --devices GPU.0,GPU.1 --ctx 131072 --precision f16 --kv-dtype auto --no-vision
+```
+
+**Single 24 GB card (`Q4_K_M`):**
+```bash
+xpu-serve serve -hf sabicap/sabi-noema-1.5-GGUF --device GPU --ctx 32768 --kv-dtype auto
+```
+
+Measured on 2× Intel Arc Pro B60 (2× 24 GB, `--devices GPU.0,GPU.1`, lossless `--precision f16 --kv-dtype auto`):
+
+| Config | Context | Split | Free VRAM (`GPU.0` / `GPU.1`) | Prefill | Decode |
+|---|---|---|---|---|---|
+| `Q8_0` + vision (`mmproj`) | `65536` (64k) | L0–32 / L33–63 + head + vision | 3.7 GiB / 2.0 GiB | 395.4 tok/s (512 tok) | 8.6 tok/s |
+| `Q8_0`, `--no-vision` | `65536` (64k) | L0–31 / L32–63 + head | 4.3 GiB / 3.6 GiB | 429.2 tok/s (8192 tok) | 8.5 tok/s |
+| `Q8_0`, `--no-vision` | `131072` (128k) | L0–31 / L32–63 + head | 1.3 GiB / 0.6 GiB | 108.2 tok/s (31 tok) | 8.3 tok/s |
+
+- Because 3:1 Gated DeltaNet linear attention keeps recurrent state constant across context length, 8k-prompt decode
+  stays at `8.5 tok/s` (vs `8.6 tok/s` at 512 tokens) and 64k lossless f16 KV takes only `3.0 GiB` per GPU.
+- Vision encoding (`mmproj-sabi-noema-1.5-F16.gguf`) runs in `72 ms` for a 256×128 image alongside the 64k context.
 
 ## GGUF imports
 

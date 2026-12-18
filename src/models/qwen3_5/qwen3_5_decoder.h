@@ -117,6 +117,14 @@ private:
     graph::Value full_attention(graph::Graph& g, const std::string& layer, const std::string& label, graph::Value x,
                                 graph::Value pos, const Rope& rope, Attention attention) const;
 
+    // LoopRes recurrent-depth layers (Config::loopres): prelude [0, loop_start), pass 1 over [loop_start, loop_end),
+    // routed passes 2..R with A_FULL per-pass state slots, optional exit router, and coda [loop_end, num_layers).
+    std::vector<graph::Value> loopres_layers(graph::Graph& g, const Inputs& in, graph::Value h, const Rope& rope,
+                                             Attention attention) const;
+    graph::Value loopres_route(graph::Graph& g, const std::vector<graph::Value>& bank_v,
+                               const std::vector<graph::Value>& bank_kn, int64_t pass_idx, int64_t site_idx,
+                               const std::string& scope_label) const;
+
     // Qwen4 (qwen4_layers.cpp). Every layer inside the gated residual's streams, the n-gram embedding added before its
     // layer.
     std::vector<graph::Value> residual_layers(graph::Graph& g, const Inputs& in, graph::Value h, const Rope& rope,

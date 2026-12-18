@@ -121,6 +121,7 @@ std::vector<Value> Decoder::layers(Graph& g, const Inputs& in, Value h, Attentio
     Rope r = rope(g);
     r.rows = in.row_positions;
     if (cfg_.qwen4()) return residual_layers(g, in, h, r, attention);
+    if (cfg_.loopres.enabled()) return loopres_layers(g, in, h, r, attention);
     std::vector<int64_t> plan = cfg_.plan;
     if (plan.empty()) {
         for (int64_t i = 0; i < cfg_.num_layers; ++i) plan.push_back(i);
@@ -147,6 +148,196 @@ Value Decoder::layer(Graph& g, const std::string& L, const std::string& label, L
     Graph::Scope s(g, label);
     h = g.add(h, mixer(g, L, label, kind, norm(g, h, L + "input_layernorm.weight"), pos, rope, attention));
     return g.add(h, mlp(g, L, norm(g, h, L + "post_attention_layernorm.weight")));
+}
+
+std::vector<Value> Decoder::loopres_layers(Graph& g, const Inputs& in, Value h, const Rope& r,
+                                           Attention attention) const {
+    const LoopRes& lr = cfg_.loopres;
+    const int64_t S = lr.num_superblocks();
+    const int64_t R = lr.num_loops;
+    std::vector<Value> bank_v(static_cast<size_t>(1 + R * S));
+    std::vector<Value> bank_kn(static_cast<size_t>(1 + R * S));
+    std::vector<Value> after;
+
+    const auto store_bank = [&](int64_t slot, Value v, int64_t owner_layer) {
+        Graph::Scope sc(g, "layers." + std::to_string(owner_layer) + ".loopres_key");
+        bank_v[static_cast<size_t>(slot)] = v;
+        bank_kn[static_cast<size_t>(slot)] = norm(g, v, "loopres.norm_key.weight");
+    };
+
+    // 1. Prelude: [0, loop_start)
+    for (int64_t il = 0; il < lr.loop_start; ++il) {
+        const std::string name = "layers." + std::to_string(il);
+        h = layer(g, prefix_ + name + ".", name, cfg_.layer_kinds[static_cast<size_t>(il)], h, in.pos, r, attention);
+        after.push_back(h);
+    }
+    store_bank(0, h, std::max<int64_t>(0, lr.loop_start - 1));
+
+    // 2. Recurrent core pass r == 1 (unmodified path, physical state slots)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t sb_base = lr.loop_start + 4 * s;
+        for (int64_t k = 0; k < 4; ++k) {
+            const int64_t il = sb_base + k;
+            const std::string name = "layers." + std::to_string(il);
+            h = layer(g, prefix_ + name + ".", name, cfg_.layer_kinds[static_cast<size_t>(il)], h, in.pos, r,
+                      attention);
+            after.push_back(h);
+        }
+        store_bank(1 + s, h, sb_base + 3);
+    }
+
+    // 3. Recurrent core passes r = 2..R (LoopRes routing + A_FULL per-pass state slots)
+    for (int64_t pass = 2; pass <= R; ++pass) {
+        const std::string pass_suffix = ".pass" + std::to_string(pass - 1);
+        for (int64_t s = 0; s < S; ++s) {
+            const int64_t sb_base = lr.loop_start + 4 * s;
+            if (!lr.granularity_loop || s == 0) {
+                h = loopres_route(g, bank_v, bank_kn, pass, s,
+                                  "layers." + std::to_string(sb_base) + ".loopres");
+            }
+            for (int64_t k = 0; k < 4; ++k) {
+                const int64_t il = sb_base + k;
+                const std::string name = "layers." + std::to_string(il);
+                h = layer(g, prefix_ + name + ".", name + pass_suffix, cfg_.layer_kinds[static_cast<size_t>(il)], h,
+                          in.pos, r, attention);
+                after.push_back(h);
+            }
+            store_bank(1 + (pass - 1) * S + s, h, sb_base + 3);
+        }
+        if (pass == R && lr.exit_attn) {
+            const int64_t exit_owner = std::min<int64_t>(lr.loop_end, cfg_.num_layers - 1);
+            h = loopres_route(g, bank_v, bank_kn, pass, S,
+                              "layers." + std::to_string(exit_owner) + ".loopres");
+        }
+    }
+
+    // 4. Coda: [loop_end, num_layers)
+    for (int64_t il = lr.loop_end; il < cfg_.num_layers; ++il) {
+        const std::string name = "layers." + std::to_string(il);
+        h = layer(g, prefix_ + name + ".", name, cfg_.layer_kinds[static_cast<size_t>(il)], h, in.pos, r, attention);
+        after.push_back(h);
+    }
+    return after;
+}
+
+Value Decoder::loopres_route(Graph& g, const std::vector<Value>& bank_v, const std::vector<Value>& bank_kn,
+                             int64_t pass_idx, int64_t site_idx, const std::string& scope_label) const {
+    Graph::Scope sc(g, scope_label);
+    const LoopRes& lr = cfg_.loopres;
+    const int64_t S = lr.num_superblocks();
+    const int64_t num_sites = lr.num_sites();
+    const int64_t num_pass_slots = lr.num_pass_slots();
+    const int64_t num_key_ids = lr.num_key_ids();
+    const int64_t p_idx = std::min<int64_t>(pass_idx - 2, num_pass_slots - 1);
+    const int64_t H = lr.num_heads;
+    const int64_t hidden = cfg_.hidden_size;
+    const int64_t d_h = hidden / H;
+
+    std::vector<Value> src_v, src_kn;
+    std::vector<int64_t> key_ids, rel_ids;
+    const auto add_src = [&](int64_t slot, int64_t kid, int64_t rid) {
+        if (slot >= 0 && static_cast<size_t>(slot) < bank_v.size() && bank_v[static_cast<size_t>(slot)].valid()) {
+            src_v.push_back(bank_v[static_cast<size_t>(slot)]);
+            src_kn.push_back(bank_kn[static_cast<size_t>(slot)]);
+            key_ids.push_back(std::min<int64_t>(kid, num_key_ids - 1));
+            rel_ids.push_back(std::min<int64_t>(rid, num_key_ids - 1));
+        }
+    };
+
+    // 1. Prelude anchor h_pre
+    if (lr.include_prelude) add_src(0, 0, 0);
+
+    // 2. Windowed previous completed loops r' in [max(1, r - W) .. r - 1]
+    const int64_t r_start = lr.window == 0 ? 1 : std::max<int64_t>(1, pass_idx - lr.window);
+    for (int64_t r_prev = r_start; r_prev < pass_idx; ++r_prev) {
+        const int64_t lag = pass_idx - r_prev;
+        if (!lr.granularity_loop) {
+            for (int64_t s_prev = 0; s_prev < S; ++s_prev) {
+                const int64_t slot = 1 + (r_prev - 1) * S + s_prev;
+                add_src(slot, slot, 1 + lag * S + s_prev);
+            }
+        } else {
+            const int64_t s_prev = S - 1;
+            const int64_t slot = 1 + (r_prev - 1) * S + s_prev;
+            add_src(slot, slot, 1 + lag * S + s_prev);
+        }
+    }
+
+    // 3. Completed super-blocks of current loop r
+    if (site_idx > 0) {
+        if (!lr.granularity_loop) {
+            const int64_t s_upper = std::min<int64_t>(site_idx, S);
+            for (int64_t s_cur = 0; s_cur < s_upper; ++s_cur) {
+                const int64_t slot = 1 + (pass_idx - 1) * S + s_cur;
+                add_src(slot, slot, 1 + s_cur);
+            }
+        } else {
+            const int64_t s_cur = S - 1;
+            const int64_t slot = 1 + (pass_idx - 1) * S + s_cur;
+            add_src(slot, slot, 1 + s_cur);
+        }
+    }
+
+    const auto K = static_cast<int64_t>(src_v.size());
+    XS_CHECK(K > 0, "qwen3_5: LoopRes router has no sources");
+
+    // Extract F32 router slices as small graph constants.
+    const HostTensor w_pseudo_all = blocks::float_values(weights_, "loopres.w_pseudo");
+    XS_CHECK(w_pseudo_all.shape() == (Dims{num_pass_slots, num_sites, hidden}), "qwen3_5: loopres.w_pseudo has shape ",
+             dims_to_string(w_pseudo_all.shape()));
+    HostTensor w_ps(DType::F32, {1, hidden});
+    std::copy_n(w_pseudo_all.data<float>() + (p_idx * num_sites + site_idx) * hidden, hidden, w_ps.data<float>());
+
+    const HostTensor k_loop_all = blocks::float_values(weights_, "loopres.k_loop");
+    XS_CHECK(k_loop_all.shape() == (Dims{num_key_ids, hidden}), "qwen3_5: loopres.k_loop has shape ",
+             dims_to_string(k_loop_all.shape()));
+
+    const HostTensor rel_bias_all = blocks::float_values(weights_, "loopres.rel_bias");
+    const bool bias_2d = (H == 1 && rel_bias_all.shape() == (Dims{num_sites, num_key_ids}));
+    XS_CHECK(bias_2d || rel_bias_all.shape() == (Dims{num_sites, H, num_key_ids}),
+             "qwen3_5: loopres.rel_bias has shape ", dims_to_string(rel_bias_all.shape()));
+    HostTensor bias_hk(DType::F32, {1, H, K});
+    for (int64_t head = 0; head < H; ++head) {
+        const float* src_row = rel_bias_all.data<float>() + (site_idx * H + head) * num_key_ids;
+        float* dst_row = bias_hk.data<float>() + head * K;
+        for (int64_t j = 0; j < K; ++j) dst_row[j] = src_row[rel_ids[static_cast<size_t>(j)]];
+    }
+
+    // Hybrid pseudo-query + optional low-rank token query
+    const Value h_curr = src_v.back();
+    Value q;
+    if (lr.query_rank > 0) {
+        const Value hc_norm = norm(g, h_curr, "loopres.norm_query.weight");
+        const Value a_q = weight(g, "loopres.A_q." + std::to_string(site_idx));
+        const Value b_q = weight(g, "loopres.B_q." + std::to_string(site_idx));
+        const Value q_tok = g.matmul(g.silu(g.matmul(hc_norm, a_q)), b_q);
+        q = g.add(q_tok, g.constant(std::move(w_ps)));
+    } else {
+        q = g.add(g.scale(h_curr, 0.0f), g.constant(std::move(w_ps)));
+    }
+    const Value q_h = g.reshape(q, {kT, H, 1, d_h});
+
+    // Keys [kT, H, K, d_h] -> dot-product logits [kT, H, K]
+    std::vector<Value> k_list, v_list;
+    k_list.reserve(static_cast<size_t>(K));
+    v_list.reserve(static_cast<size_t>(K));
+    for (int64_t j = 0; j < K; ++j) {
+        HostTensor kl(DType::F32, {1, hidden});
+        std::copy_n(k_loop_all.data<float>() + key_ids[static_cast<size_t>(j)] * hidden, hidden, kl.data<float>());
+        const Value k_j = g.add(src_kn[static_cast<size_t>(j)], g.constant(std::move(kl)));
+        k_list.push_back(g.reshape(k_j, {kT, H, 1, d_h}));
+        v_list.push_back(g.reshape(src_v[static_cast<size_t>(j)], {kT, H, 1, d_h}));
+    }
+    const Value k_all = K == 1 ? k_list[0] : g.concat(k_list, 2);
+    const Value v_all = K == 1 ? v_list[0] : g.concat(v_list, 2);
+
+    Value logits = g.reduce_sum(g.mul(q_h, k_all), 3);  // [kT, H, K]
+    logits = g.add(g.scale(logits, static_cast<float>(1.0 / std::sqrt(static_cast<double>(d_h)))),
+                   g.constant(std::move(bias_hk)));
+    const Value alpha = g.softmax(logits);  // [kT, H, K]
+
+    const Value out = g.stream_mix(g.reshape(alpha, {kT, H, 1, K}), v_all);  // [kT, H, 1, d_h]
+    return g.reshape(out, {kT, hidden});
 }
 
 Value Decoder::mixer(Graph& g, const std::string& L, const std::string& label, LayerKind kind, Value x, Value pos,

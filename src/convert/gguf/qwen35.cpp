@@ -78,6 +78,16 @@ const std::set<std::string_view> kDecoderKeys = {
     "ssm.group_count",
     "ssm.time_step_rank",
     "ssm.inner_size",
+    "loopres.num_loops",
+    "loopres.max_loops",
+    "loopres.loop_start",
+    "loopres.loop_end",
+    "loopres.window",
+    "loopres.include_prelude",
+    "loopres.query_rank",
+    "loopres.exit_attn",
+    "loopres.num_heads",
+    "loopres.granularity",
 };
 
 // The keys of each kind of MLP, all of them required.
@@ -273,8 +283,49 @@ void add_head_tensors(const gguf::File& f, const gguf::File& head, std::string_v
     }
 }
 
+struct LoopResMeta {
+    int64_t num_loops = 0;
+    int64_t max_loops = 0;
+    int64_t loop_start = 0;
+    int64_t loop_end = 0;
+    int64_t window = 1;
+    int64_t query_rank = 0;
+    int64_t num_heads = 1;
+    bool include_prelude = true;
+    bool exit_attn = true;
+    std::string granularity = "superblock";
+    bool enabled() const { return num_loops >= 2; }
+};
+
+LoopResMeta read_loopres_meta(const gguf::File& f, std::string_view arch, int64_t layers, int64_t hidden) {
+    const auto key = [&](std::string_view rest) { return str_cat(arch, ".loopres.", rest); };
+    LoopResMeta m;
+    const gguf::Value* nl = f.find(key("num_loops"));
+    if (nl == nullptr || nl->as_int() < 2) return m;
+    m.num_loops = nl->as_int();
+    m.max_loops = std::max<int64_t>(m.num_loops, f.find(key("max_loops")) ? f.get_int(key("max_loops")) : m.num_loops);
+    m.loop_start = f.get_int(key("loop_start"));
+    m.loop_end = f.get_int(key("loop_end"));
+    m.window = f.find(key("window")) ? f.get_int(key("window")) : 1;
+    m.query_rank = f.find(key("query_rank")) ? f.get_int(key("query_rank")) : 0;
+    m.num_heads = f.find(key("num_heads")) ? f.get_int(key("num_heads")) : 1;
+    m.include_prelude = f.find(key("include_prelude")) ? f.get(key("include_prelude")).as_bool() : true;
+    m.exit_attn = f.find(key("exit_attn")) ? f.get(key("exit_attn")).as_bool() : true;
+    if (const gguf::Value* g = f.find(key("granularity"))) m.granularity = std::string(g->as_string());
+    if (m.granularity != "superblock" && m.granularity != "loop") {
+        fail(arch, ": loopres.granularity '", m.granularity, "' is not supported (expected 'superblock' or 'loop')");
+    }
+    if (m.loop_start < 0 || m.loop_start >= m.loop_end || m.loop_end > layers || (m.loop_end - m.loop_start) % 4 != 0) {
+        fail(arch, ": invalid loopres slice [", m.loop_start, ", ", m.loop_end, ") for ", layers, " layers");
+    }
+    if (m.num_heads < 1 || hidden % m.num_heads != 0) {
+        fail(arch, ": embedding_length ", hidden, " must be divisible by loopres.num_heads ", m.num_heads);
+    }
+    return m;
+}
+
 nlohmann::ordered_json config(const gguf::File& f, std::string_view arch, const Dimensions& d, int64_t layers,
-                              int64_t mtp, const std::vector<bool>& linear) {
+                              int64_t mtp, const std::vector<bool>& linear, const LoopResMeta& lr) {
     const auto key = [&](std::string_view rest) { return str_cat(arch, ".", rest); };
     const bool experts = d.experts > 0;
     nlohmann::ordered_json c;
@@ -331,15 +382,52 @@ nlohmann::ordered_json config(const gguf::File& f, std::string_view arch, const 
     c["tie_word_embeddings"] = f.find_tensor("output.weight") == nullptr;
     c["mtp_num_hidden_layers"] = mtp;
     c["mtp_use_dedicated_embeddings"] = false;
+    if (lr.enabled()) {
+        nlohmann::ordered_json j;
+        j["num_loops"] = lr.num_loops;
+        j["max_loops"] = lr.max_loops;
+        j["loop_start"] = lr.loop_start;
+        j["loop_end"] = lr.loop_end;
+        j["window"] = lr.window;
+        j["include_prelude"] = lr.include_prelude;
+        j["query_rank"] = lr.query_rank;
+        j["exit_attn"] = lr.exit_attn;
+        j["num_heads"] = lr.num_heads;
+        j["granularity"] = lr.granularity;
+        c["loopres"] = std::move(j);
+    }
     return c;
 }
 
-Layout layout(const Dimensions& d, int64_t layers, int64_t blocks, const std::vector<bool>& linear) {
+Layout layout(const Dimensions& d, int64_t layers, int64_t blocks, const std::vector<bool>& linear,
+              const LoopResMeta& lr) {
     Layout l;
     l.top["token_embd.weight"] = one({d.vocab, d.hidden}, kPrefix + "embed_tokens.weight");
     l.top["output_norm.weight"] = one({d.hidden}, kPrefix + "norm.weight", &kNorm);
     l.top["output.weight"] = one({d.vocab, d.hidden}, "lm_head.weight");
     l.top["output.weight"].optional = true;
+    if (lr.enabled()) {
+        const int64_t num_sb = (lr.loop_end - lr.loop_start) / 4;
+        const int64_t num_sites = num_sb + (lr.exit_attn ? 1 : 0);
+        const int64_t num_pass_slots = std::max<int64_t>(1, lr.max_loops - 1);
+        const int64_t num_key_ids = 1 + lr.max_loops * num_sb;
+        l.top["loopres.norm_key.weight"] = one({d.hidden}, "loopres.norm_key.weight", &kNorm);
+        l.top["loopres.k_loop.weight"] = one({num_key_ids, d.hidden}, "loopres.k_loop");
+        l.top["loopres.w_pseudo.weight"] = one({num_pass_slots, num_sites, d.hidden}, "loopres.w_pseudo");
+        l.top["loopres.rel_bias.weight"] = one({num_sites, lr.num_heads, num_key_ids}, "loopres.rel_bias");
+        if (lr.query_rank > 0) {
+            l.top["loopres.norm_query.weight"] = one({d.hidden}, "loopres.norm_query.weight", &kNorm);
+            std::vector<Piece> a_pieces, b_pieces;
+            a_pieces.reserve(static_cast<size_t>(num_sites));
+            b_pieces.reserve(static_cast<size_t>(num_sites));
+            for (int64_t s = 0; s < num_sites; ++s) {
+                a_pieces.push_back(Piece{"loopres.A_q." + std::to_string(s), {lr.query_rank, d.hidden}});
+                b_pieces.push_back(Piece{"loopres.B_q." + std::to_string(s), {d.hidden, lr.query_rank}});
+            }
+            l.top["loopres.a_q.weight"] = Entry{{num_sites, lr.query_rank, d.hidden}, std::move(a_pieces)};
+            l.top["loopres.b_q.weight"] = Entry{{num_sites, d.hidden, lr.query_rank}, std::move(b_pieces)};
+        }
+    }
     l.blocks.resize(static_cast<size_t>(blocks));
     for (int64_t i = 0; i < blocks; ++i) {
         const std::string L = kPrefix + "layers." + std::to_string(i) + ".";
@@ -637,9 +725,10 @@ Qwen35Decoder read_qwen35_decoder(const gguf::File& f, std::string_view arch, Qw
         mtp = 1;
     }
 
+    const LoopResMeta lr = read_loopres_meta(f, arch, layers, d.hidden);
     Qwen35Decoder out;
-    out.config = config(f, arch, d, layers, mtp, linear);
-    out.layout = layout(d, layers, blocks, linear);
+    out.config = config(f, arch, d, layers, mtp, linear, lr);
+    out.layout = layout(d, layers, blocks, linear, lr);
     for (const gguf::TensorInfo& t : f.tensors())
         out.tensors.push_back(&t);
     if (head != nullptr) add_head_tensors(f, *head, arch, layers, out.layout, out.tensors, out.copies);

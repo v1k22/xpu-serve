@@ -230,8 +230,9 @@ Selection select_files(const RepoListing& l, const HubSpec& spec, FileRole role)
     });
     std::set<std::string> variants;
     for (const RepoFile& f : l.files) {
-        if (top_weights && extension(f.path) == ".safetensors" && !top_folder(f.path).empty()) {
-            variants.insert(top_folder(f.path));
+        const std::string top = top_folder(f.path);
+        if (top_weights && extension(f.path) == ".safetensors" && !top.empty() && top != "loopres_adapter") {
+            variants.insert(top);
         }
     }
     Selection s;

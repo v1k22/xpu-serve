@@ -294,9 +294,83 @@ Config parse_config(const nlohmann::json& config_json) {
              c.rotary_dim, " does not fit head_dim ", c.head_dim);
     XS_CHECK(c.conv_kernel > 1, where, ": linear_conv_kernel_dim must be at least 2");
     parse_loop(config_json, c);
+    if (config_json.contains("loopres") && !config_json.at("loopres").is_null()) {
+        parse_loopres(config_json.at("loopres"), c, "config.json loopres");
+    } else if (nested && t.contains("loopres") && !t.at("loopres").is_null()) {
+        parse_loopres(t.at("loopres"), c, "config.json text_config.loopres");
+    }
     parse_qwen4(t, where, qwen4, c);
     if (qwen4 && (c.looped() || c.mhc.streams > 0)) fail(where, ": Qwen4 with SenseNova Loop's loop or mhc");
+    if (c.loopres.enabled() && (!c.plan.empty() || c.mhc.streams > 0)) {
+        fail(where, ": LoopRes cannot be combined with SenseNova Loop loop_settings/mhc");
+    }
     return c;
+}
+
+void parse_loopres(const nlohmann::json& j, Config& c, const std::string& where) {
+    XS_CHECK(j.is_object(), where, " must be a JSON object");
+    const int64_t num_loops = cfg::get_int_or(j, "num_loops", 1, where);
+    if (num_loops < 2) return;
+
+    if (j.contains("mixer_type") && j.at("mixer_type").is_string()) {
+        std::string mt = j.at("mixer_type").get<std::string>();
+        std::transform(mt.begin(), mt.end(), mt.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        XS_CHECK(mt == "loopres", where, ": unsupported mixer_type '", mt, "' (expected 'loopres')");
+    }
+    if (j.contains("state_policy") && j.at("state_policy").is_string()) {
+        std::string sp = j.at("state_policy").get<std::string>();
+        std::transform(sp.begin(), sp.end(), sp.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        XS_CHECK(sp == "A_FULL", where, ": unsupported state_policy '", sp, "' (expected 'A_FULL')");
+    }
+    XS_CHECK(cfg::get_int_or(j, "lora_rank", 0, where) == 0 && cfg::get_int_or(j, "coda_lora_rank", 0, where) == 0,
+             where, ": non-zero LoRA rank in LoopRes adapter is not supported");
+
+    const auto int_either = [&](const char* a, const char* b, int64_t fallback) {
+        if (j.contains(a) && !j.at(a).is_null()) return cfg::get_int(j, a, where);
+        if (j.contains(b) && !j.at(b).is_null()) return cfg::get_int(j, b, where);
+        return fallback;
+    };
+    const auto bool_either = [&](const char* a, const char* b, bool fallback) {
+        if (j.contains(a) && !j.at(a).is_null()) return cfg::get_bool_or(j, a, fallback, where);
+        if (j.contains(b) && !j.at(b).is_null()) return cfg::get_bool_or(j, b, fallback, where);
+        return fallback;
+    };
+
+    LoopRes lr;
+    lr.num_loops = num_loops;
+    lr.max_loops = std::max(num_loops, cfg::get_int_or(j, "max_loops", num_loops, where));
+    lr.loop_start = cfg::get_int(j, "loop_start", where);
+    lr.loop_end = cfg::get_int(j, "loop_end", where);
+    lr.window = int_either("window", "loopres_window", 1);
+    lr.query_rank = int_either("query_rank", "loopres_query_rank", 0);
+    lr.num_heads = int_either("num_heads", "loopres_num_heads", 1);
+    lr.include_prelude = bool_either("include_prelude", "loopres_include_prelude", true);
+    lr.exit_attn = bool_either("exit_attn", "loopres_exit_attn", true);
+
+    std::string gran = "superblock";
+    if (j.contains("granularity") && j.at("granularity").is_string()) {
+        gran = j.at("granularity").get<std::string>();
+    } else if (j.contains("loopres_granularity") && j.at("loopres_granularity").is_string()) {
+        gran = j.at("loopres_granularity").get<std::string>();
+    }
+    if (gran == "superblock") {
+        lr.granularity_loop = false;
+    } else if (gran == "loop") {
+        lr.granularity_loop = true;
+    } else {
+        fail(where, ": unsupported granularity '", gran, "' (expected 'superblock' or 'loop')");
+    }
+
+    XS_CHECK(0 <= lr.loop_start && lr.loop_start < lr.loop_end && lr.loop_end <= c.num_layers, where,
+             ": invalid loop slice [", lr.loop_start, ", ", lr.loop_end, ") for ", c.num_layers, " layers");
+    XS_CHECK((lr.loop_end - lr.loop_start) % 4 == 0, where, ": loop slice length ", lr.loop_end - lr.loop_start,
+             " must be a multiple of 4");
+    XS_CHECK(lr.num_heads >= 1 && c.hidden_size % lr.num_heads == 0, where, ": hidden_size ", c.hidden_size,
+             " must be divisible by num_heads ", lr.num_heads);
+    XS_CHECK(lr.query_rank >= 0 && lr.window >= 0, where, ": query_rank and window must be non-negative");
+    c.loopres = lr;
 }
 
 }  // namespace xs::qwen3_5

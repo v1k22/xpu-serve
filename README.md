@@ -39,7 +39,9 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Language models**: Gemma 4 (E2B, E4B, 26B-A4B), MedGemma 2 (E4B, 26B-A4B), Qwen3.5 / Qwen3.6 / Qwen3.8
   (dense and mixture of experts), Qwen4-35B-A3B (a gated residual of 4 streams, an n-gram embedding from a host
   table, sparse attention; 90k tokens of context on one B60, 262k with its q8 pack on two), Ornith-1.5-35B-A3B,
-  SenseNova-Loop-9B (layers run in a loop inside hyper-connections), LFM3, Inkling 2 Mini (a looped mixture of
+  SenseNova-Loop-9B (layers run in a loop inside hyper-connections), Sabi-Noema-1.5 (Qwen3.8-27B with LoopRes
+  superblock recurrent-depth routing and Qwen3-VL vision; Q8_0 up to 128k lossless f16 KV on two B60s, Q4_K_M on one),
+  LFM3, Inkling 2 Mini (a looped mixture of
   experts without rotary positions), ZAYA1.5-8B-Diffusion (self-speculative diffusion MoE with `--spec single_forward`),
   Nanbeige4.3-3B (looped Llama)
 - ✅ **Document OCR** (**Granite Docling V2 2B**, and any vision-language model) behind the Mistral-compatible OCR API
@@ -47,7 +49,7 @@ optimized one) and what was measured**; this page says what is supported and how
   XML with `<location>` bounding boxes and OTSL tables, dimensions, and timing stats; optional SSE `stream: true`) as
   well as OpenAI/vLLM `/v1/chat/completions` (`image_url`)
 - ✅ **Image input** (Gemma 4 E2B / E4B / 12B / 26B-A4B / 31B, MedGemma 2 E4B / 26B-A4B, Qwen3.5 / Qwen3.6 /
-  Qwen3.8, Qwen4-35B-A3B, Qwen3-Omni, Inkling 2 Mini, Granite Docling V2 2B), as base64 `data:` URLs; from a GGUF file
+  Qwen3.8, Qwen4-35B-A3B, Sabi-Noema-1.5, Qwen3-Omni, Inkling 2 Mini, Granite Docling V2 2B), as base64 `data:` URLs; from a GGUF file
   with its vision tower's file (`mmproj-*.gguf`) too
 - ✅ **Audio and images in chat**: Qwen3-Omni-30B-A3B's thinker and Gemma 4 12B (text, audio and images in, text
   and tool calls out), as `input_audio` and `image_url` parts
@@ -132,6 +134,7 @@ Each model's recipe has its commands and numbers.
 | Inkling-2-Mini Uncensored | language, MoE | `AtomicChat/Inkling-2-Mini-Uncensored-GGUF` | GGUF Q4_K, IQ3_S, IQ2_M | [GGUF](model_recipes.md#inkling-2-mini-uncensored-gguf) |
 | ZAYA1.5-8B-Diffusion | language, MoE, diffusion | `Zyphra/ZAYA1.5-8B-Diffusion` | original, q4 pack | [recipe](model_recipes.md#zaya15-8b-diffusion) |
 | Nanbeige4.3-3B | language (looped) | `Nanbeige/Nanbeige4.3-3B` | original, q4 pack | [recipe](model_recipes.md#nanbeige43-3b) |
+| Sabi-Noema-1.5 | language, images (LoopRes) | `sabicap/sabi-noema-1.5`, `sabicap/sabi-noema-1.5-GGUF` | original, q8 / q4 pack, GGUF (`Q4_K_M`, `Q8_0`) | [recipe](model_recipes.md#sabi-noema-15) |
 | Granite Docling V2 2B | document OCR (VLM) | `ibm-granite/granite-docling-v2-2b` | original | [recipe](model_recipes.md#granite-docling-v2-2b) |
 | Clef-Flash | decision | `Cloudflare/clef-flash` | original, q8 / q4 pack, GGUF | [recipe](model_recipes.md#clef-flash) |
 | Clef | decision | `ggml-org/Clef-GGUF` (of `Cloudflare/clef`) | GGUF Q4_K_M | [recipe](model_recipes.md#clef) |

@@ -82,6 +82,25 @@ std::set<std::string> router_weights(const graph::Graph& g) {
     };
     for (const auto& n : nodes) {
         if (n.kind == OpKind::MhcRoute) matmul_weight(n.inputs[0]);
+        if (n.kind != OpKind::StreamMix) continue;
+        // LoopRes routers: trace back from the mixing-weights input (inputs[0]) through router ops, stopping at
+        // RmsNorm (the hidden-state boundary) so decoder backbone matmuls are untouched.
+        std::vector<graph::Value> open{n.inputs[0]};
+        std::set<int32_t> seen;
+        while (!open.empty()) {
+            const graph::Value v = open.back();
+            open.pop_back();
+            if (!seen.insert(v.node).second) continue;
+            const auto& u = g.node(v);
+            if (u.kind == OpKind::MatMul) {
+                matmul_weight(v);
+                open.push_back(u.inputs[0]);
+            } else if (u.kind == OpKind::Softmax || u.kind == OpKind::Add || u.kind == OpKind::Mul ||
+                       u.kind == OpKind::Scale || u.kind == OpKind::ReduceSum || u.kind == OpKind::Reshape ||
+                       u.kind == OpKind::Transpose || u.kind == OpKind::Silu) {
+                for (const graph::Value in : u.inputs) open.push_back(in);
+            }
+        }
     }
     for (size_t i = 0; i < nodes.size(); ++i) {
         const auto& n = nodes[i];
@@ -289,8 +308,8 @@ OutUnit quant_unit(const std::string& name, const TensorView& v, DType format, i
 void copy_side_files(const fs::path& from, const fs::path& to) {
     for (const auto& e : fs::directory_iterator(from)) {
         const std::string name = e.path().filename().string();
-        // Qwen4 keeps its Hugging Face tokenizer files (which Tokenizer::load reads) in a directory of their own.
-        if (e.is_directory() && name == "tokenizer-compat") {
+        // Side directories that models read directly: Qwen4's HF tokenizer and Sabi-Noema's LoopRes adapter.
+        if (e.is_directory() && (name == "tokenizer-compat" || name == "loopres_adapter")) {
             fs::copy(e.path(), to / name, fs::copy_options::recursive | fs::copy_options::overwrite_existing);
             continue;
         }

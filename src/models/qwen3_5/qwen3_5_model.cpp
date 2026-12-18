@@ -23,6 +23,26 @@ using graph::Graph;
 using graph::kT;
 using graph::Value;
 
+class OverlayWeights final : public WeightStore {
+public:
+    OverlayWeights(std::unique_ptr<WeightStore> base, std::unique_ptr<WeightStore> overlay)
+        : base_(std::move(base)), overlay_(std::move(overlay)) {}
+    const TensorView* find(const std::string& name) const override {
+        if (const TensorView* v = overlay_->find(name)) return v;
+        return base_->find(name);
+    }
+    std::vector<std::string> names() const override {
+        std::vector<std::string> out = base_->names();
+        for (const std::string& n : overlay_->names()) {
+            if (!base_->contains(n)) out.push_back(n);
+        }
+        return out;
+    }
+
+private:
+    std::unique_ptr<WeightStore> base_, overlay_;
+};
+
 // The FP8 releases (and an MTP head's experts in some original checkpoints) store each expert's projections on their
 // own: the banks the model reads are joined from them.
 void join_expert_banks(SafetensorsWeights& weights, const Config& cfg) {
@@ -371,6 +391,19 @@ private:
 std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::json& config_json,
                             const LoadOptions& options) {
     Config cfg = parse_config(config_json);
+    const std::filesystem::path adapter_dir = dir / "loopres_adapter";
+    const std::filesystem::path adapter_cfg = adapter_dir / "adapter_config.json";
+    const std::filesystem::path adapter_weights = adapter_dir / "adapter.safetensors";
+    bool has_adapter_file = false;
+    if (!cfg.loopres.enabled() && std::filesystem::exists(adapter_cfg) && std::filesystem::exists(adapter_weights)) {
+        parse_loopres(cfg::read_json(adapter_cfg), cfg, adapter_cfg.string());
+        has_adapter_file = cfg.loopres.enabled();
+        if (has_adapter_file) {
+            log::info("qwen3_5: loaded LoopRes adapter (R=", cfg.loopres.num_loops, ", L", cfg.loopres.loop_start,
+                      "..", cfg.loopres.loop_end, ", H=", cfg.loopres.num_heads, ", q_rank=", cfg.loopres.query_rank,
+                      ")");
+        }
+    }
     // Within the indexer's budget (and a group unfinished) a query keeps every token before it: sparse attention is
     // causal attention there, and sessions that never hold more run it as such (no indexer).
     if (cfg.qsa.heads > 0 && options.max_context > 0 && options.max_context <= cfg.qsa.budget + cfg.qsa.group - 1) {
@@ -388,7 +421,7 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
         if (prefix.empty()) {
             log::warn("qwen3_5: config.json names a vision tower the checkpoint has no weights of; loading the text ",
                       "decoder only");
-        } else if (cfg.looped() || cfg.mhc.streams > 0) {
+        } else if (!cfg.loopres.enabled() && (cfg.looped() || cfg.mhc.streams > 0)) {
             log::warn("qwen3_5: SenseNova Loop's vision tower is not supported yet; loading the text decoder only");
         } else {
             Qwen35Model::Vision v;
@@ -403,7 +436,10 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     }
 
     ModelInfo info;
-    info.arch = cfg.qwen4() ? "qwen4_moe" : cfg.looped() || cfg.mhc.streams > 0 ? "sensenova_loop" : "qwen3_5";
+    info.arch = cfg.qwen4()                ? "qwen4_moe"
+                : cfg.loopres.enabled()    ? "qwen3_5_loopres"
+                : cfg.looped() || cfg.mhc.streams > 0 ? "sensenova_loop"
+                                           : "qwen3_5";
     info.id = cfg::model_id(dir);
     info.vocab_size = cfg.vocab_size;
     info.hidden_size = cfg.hidden_size;
@@ -435,6 +471,9 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
 
     join_expert_banks(*checkpoint, cfg);
     std::unique_ptr<WeightStore> weights = std::move(checkpoint);
+    if (has_adapter_file) {
+        weights = std::make_unique<OverlayWeights>(std::move(weights), SafetensorsWeights::open_file(adapter_weights));
+    }
     std::optional<dflash::Config> drafter;
     if (options.speculation && !options.drafter.empty()) {
         std::ifstream in(options.drafter / "config.json");
