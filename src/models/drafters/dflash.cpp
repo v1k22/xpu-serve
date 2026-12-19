@@ -140,7 +140,7 @@ Config parse_config(const nlohmann::json& j) {
         XS_CHECK(cfg::get_int(j, "target_hidden_size", kWhere) == c.hidden_size, "drafter: target_hidden_size ",
                  cfg::get_int(j, "target_hidden_size", kWhere), " differs from hidden_size ", c.hidden_size);
     }
-    if (!speculators) c.num_target_layers = cfg::get_int(j, "num_target_layers", kWhere);
+    if (!speculators) c.num_target_layers = cfg::get_int_or(j, "num_target_layers", 0, kWhere);
     c.rms_norm_eps = cfg::get_float(tc, "rms_norm_eps", kWhere);
     if (tc.contains("rope_parameters") && tc.at("rope_parameters").is_object()) {
         const nlohmann::json& r = tc.at("rope_parameters");
@@ -210,9 +210,11 @@ Config parse_config(const nlohmann::json& j) {
     } else if (d.contains("target_layer_ids")) {
         for (const int32_t id : cfg::get_int_list(d, "target_layer_ids", d_where)) c.target_layer_ids.push_back(id);
         for (const int64_t id : c.target_layer_ids) {
-            XS_CHECK(id >= 0 && id < c.num_target_layers, "drafter: target layer ", id, " of ", c.num_target_layers);
+            XS_CHECK(id >= 0 && (c.num_target_layers == 0 || id < c.num_target_layers), "drafter: target layer ", id,
+                     " of ", c.num_target_layers);
         }
     } else {
+        XS_CHECK(c.num_target_layers > 0, "drafter: config.json needs num_target_layers when target_layer_ids is omitted");
         c.target_layer_ids = default_target_layers(c.num_target_layers, c.num_layers);
         for (const int64_t id : c.target_layer_ids) {
             XS_CHECK(id >= 0 && id < c.num_target_layers, "drafter: target layer ", id, " of ", c.num_target_layers);

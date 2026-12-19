@@ -243,8 +243,8 @@ namespace {
 const std::vector<const Architecture*>& all_architectures() {
     static const std::vector<const Architecture*> all{&qwen35(),   &qwen35moe(),   &gemma4(),
                                                       &gemma4_assistant(), &clef(), &modern_bert(),
-                                                      &inkling2(), &inkling2_loop(), &fish_s2(),
-                                                      &qwen4exp()};
+                                                      &inkling2(), &inkling2_loop(), &muse_glimmer(),
+                                                      &dflash_gguf(), &fish_s2(), &qwen4exp()};
     return all;
 }
 

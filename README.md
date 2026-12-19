@@ -44,7 +44,9 @@ optimized one) and what was measured**; this page says what is supported and how
   LFM3, Inkling 2 Mini (a looped mixture of
   experts without rotary positions), ZAYA1.5-8B-Diffusion (self-speculative diffusion MoE with `--spec single_forward`),
   Nanbeige4.3-3B (looped Llama), Relic-Y2K-20B-Chat (Qwen3 with 4:1 sliding-window / dual-RoPE attention; full 131k
-  lossless f16 context on one B60 with a q4 pack)
+  lossless f16 context on one B60 with a q4 pack), Muse-Glimmer-1.5-30B (Meta's 52-layer 30B dense agentic/coding
+  model with 3:1 sliding-window / NoPE attention, gated attention, sandwich norms, 1M context, and DFlash 2 drafters:
+  up to 60–102 tok/s on one B60 from `UD-Q4_K_XL` + `dflash` GGUF)
 - ✅ **Document OCR** (**Granite Docling V2 2B**, and any vision-language model) behind the Mistral-compatible OCR API
   (`POST /v1/ocr`: JSON `document.image_url` data URLs or multipart `file=@page.png`, returning Markdown, raw DocLang
   XML with `<location>` bounding boxes and OTSL tables, dimensions, and timing stats; optional SSE `stream: true`) as
@@ -67,13 +69,15 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **GGUF files**, served by their path (`serve model.gguf`, imported once into a cache) or with `-hf`, split
   files by their first part: `qwen35`, `qwen35moe`, `gemma4`, `gemma4-assistant`, `inkling2_loop` and `inkling2`
   (Inkling 2 in mainline llama.cpp's layout and Unsloth's, with its DSpark drafter's file in either format and its
-  vision tower's), `qwen4exp` (Qwen4-35B-A3B, its n-gram table from the quant's second part or from a table file of
+  vision tower's), `muse-glimmer` (Muse Glimmer 1.5) and standalone `dflash` (DFlash / DFlash 2 block drafters,
+  `dflash-*.gguf`, served via `--drafter` / `-hfd`), `qwen4exp` (Qwen4-35B-A3B, its n-gram table from the quant's second part or from a table file of
   its own, `--ple`, and its vision tower's file), `clef` and the `modern-bert` files of Laya and Julia-1, in all 19
   of GGUF's block formats and Unsloth's NVFP4, MXFP4 and Q2_0 (expert banks included), kept as the file stores them
 - ✅ **Two GPUs for one model**: a language model's layers split across devices (`--devices GPU.0,GPU.1`), for
   models that do not fit one card
 - ✅ **Speculative decoding**: Qwen's MTP heads, Gemma 4's assistants, DFlash 2 and DSpine block drafters
-  (Qwen3.8-27B, Inkling-2-Mini via `RedHatAI/Inkling-2-Mini-speculator.dflash2`), a DFlash block drafter
+  (Qwen3.8-27B, Inkling-2-Mini via `RedHatAI/Inkling-2-Mini-speculator.dflash2`, Muse-Glimmer-1.5-30B via
+  `meta-models/Muse-Glimmer-1.5-30B-assistant` or `unsloth/Muse-Glimmer-1.5-30B-GGUF` `dflash-*.gguf`), a DFlash block drafter
   (Ornith-1.5-35B-A3B), Inkling 2's DSpark drafter, and prompt lookup
   (`--spec ngram`: drafts copied from the text itself, for any language model); drafts per round chosen by measured
   acceptance and cost (`--spec-adaptive`)
@@ -138,6 +142,7 @@ Each model's recipe has its commands and numbers.
 | Nanbeige4.3-3B | language (looped) | `Nanbeige/Nanbeige4.3-3B` | original, q4 pack | [recipe](model_recipes.md#nanbeige43-3b) |
 | Sabi-Noema-1.5 | language, images (LoopRes) | `sabicap/sabi-noema-1.5`, `sabicap/sabi-noema-1.5-GGUF` | original, q8 / q4 pack, GGUF (`Q4_K_M`, `Q8_0`) | [recipe](model_recipes.md#sabi-noema-15) |
 | Relic-Y2K-20B-Chat | language (SWA, dual-RoPE) | `GeneralReasoning/Relic-Y2K-20B-Chat` | original (2× B60), q4 pack (1× B60, 131k f16 KV) | [recipe](model_recipes.md#relic-y2k-20b-chat) |
+| Muse-Glimmer-1.5-30B | language (3:1 SWA/NoPE, DFlash 2) | `meta-models/Muse-Glimmer-1.5-30B`, `unsloth/Muse-Glimmer-1.5-30B-GGUF` | original, q4 pack, GGUF (`UD-Q4_K_XL`, `Q8_0`) + `dflash` GGUF | [recipe](model_recipes.md#muse-glimmer-15-30b) |
 | Granite Docling V2 2B | document OCR (VLM) | `ibm-granite/granite-docling-v2-2b` | original | [recipe](model_recipes.md#granite-docling-v2-2b) |
 | Clef-Flash | decision | `Cloudflare/clef-flash` | original, q8 / q4 pack, GGUF | [recipe](model_recipes.md#clef-flash) |
 | Clef | decision | `ggml-org/Clef-GGUF` (of `Cloudflare/clef`) | GGUF Q4_K_M | [recipe](model_recipes.md#clef) |

@@ -73,10 +73,11 @@ struct Candidate {
     std::string model() const { return folder_of(path) + "/" + stem; }
 };
 
-// The length of the prefix that marks a GGUF repository's drafter files (llama.cpp's draft models: `mtp-*.gguf`, and
-// `dspark-*.gguf` for a DSpark drafter); 0 for any other file. `base`: a file's name in lower case.
+// The length of the prefix that marks a GGUF repository's drafter files (llama.cpp's draft models: `mtp-*.gguf`,
+// `dspark-*.gguf` for a DSpark drafter, `dflash-*.gguf` for a DFlash/DFlash 2 drafter); 0 for any other file.
+// `base`: a file's name in lower case.
 size_t drafter_prefix(std::string_view base) {
-    for (const std::string_view prefix : {"mtp-", "dspark-"}) {
+    for (const std::string_view prefix : {"mtp-", "dspark-", "dflash-"}) {
         if (base.substr(0, prefix.size()) == prefix) return prefix.size();
     }
     return 0;
@@ -134,7 +135,7 @@ Selection select_gguf(const RepoListing& l, const HubSpec& spec, FileRole role) 
         c.stem = gguf_stem(f.path, &c.split);
         cs.push_back(std::move(c));
     }
-    const char* what = role == FileRole::Drafter ? "drafter (mtp-*.gguf, dspark-*.gguf) " : "";
+    const char* what = role == FileRole::Drafter ? "drafter (mtp-*.gguf, dspark-*.gguf, dflash-*.gguf) " : "";
     if (cs.empty()) fail(l.repo, " has no ", what, "GGUF file");
     std::string quant = spec.quant;
     std::vector<Candidate> match;
@@ -281,7 +282,7 @@ std::string quant_tag(const std::string& gguf_file) {
     const size_t dash = stem.find_last_of("-.");
     const std::string tag = dash == std::string::npos ? stem : stem.substr(dash + 1);
     bool quant = false;
-    for (const char* lead : {"Q", "IQ", "TQ", "F16", "F32", "BF16", "MXFP"}) {
+    for (const char* lead : {"Q", "IQ", "TQ", "F16", "F32", "BF16", "MXFP", "NVFP"}) {
         quant = quant || tag.rfind(lead, 0) == 0;
     }
     if (!quant || tag.size() < 2 || (tag[0] == 'Q' && !std::isdigit(static_cast<unsigned char>(tag[1])))) return {};

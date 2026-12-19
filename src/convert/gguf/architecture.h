@@ -126,6 +126,8 @@ const Architecture& gemma4();
 const Architecture& gemma4_assistant();
 const Architecture& inkling2();
 const Architecture& inkling2_loop();
+const Architecture& muse_glimmer();
+const Architecture& dflash_gguf();
 const Architecture& clef();
 const Architecture& modern_bert();
 const Architecture& fish_s2();  // "qwen3": Fish Audio S2 Pro's backbone, with its code predictor and codec

@@ -21,6 +21,7 @@
 #include "models/lfm3/lfm3.h"
 #include "models/llama/llama.h"
 #include "models/model.h"
+#include "models/muse_glimmer/muse_glimmer.h"
 #include "models/nomic_bert/nomic_bert.h"
 #include "models/pi05/pi05.h"
 #include "models/smolvla/smolvla.h"
@@ -83,9 +84,9 @@ const MediaEncoder* Model::encoder(Modality m) const {
 
 std::vector<std::string> supported_model_types() {
     return {"gemma4",      "gemma4_text",  "gemma4_unified", "granite_docling", "inkling2_loop", "lfm3",
-            "llama",       "nanbeige",     "qwen3",          "qwen3_moe",       "qwen3_5",       "qwen3_5_text",
-            "qwen3_5_moe", "qwen3_5_moe_text", "qwen3_asr",  "qwen3_omni_moe",  "qwen4_moe",     "qwen4_moe_text",
-            "sensenova_loop", "zaya"};
+            "llama",       "muse_glimmer", "muse_glimmer_text", "nanbeige",     "qwen3",         "qwen3_moe",
+            "qwen3_5",     "qwen3_5_text", "qwen3_5_moe",    "qwen3_5_moe_text", "qwen3_asr",    "qwen3_omni_moe",
+            "qwen4_moe",   "qwen4_moe_text", "sensenova_loop", "zaya"};
 }
 
 std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOptions& options) {
@@ -112,6 +113,7 @@ std::unique_ptr<Model> load_model(const std::filesystem::path& dir, const LoadOp
     }
     if (type == "lfm3") return lfm3::load(dir, config, options);
     if (type == "llama" || type == "nanbeige") return llama::load(dir, config, options);
+    if (type == "muse_glimmer" || type == "muse_glimmer_text") return muse_glimmer::load(dir, config, options);
     if (type == "qwen3" || type == "qwen3_moe") return qwen3::load(dir, config, options);
     if (type == "inkling2_loop") return inkling2::load(dir, config, options);
     if (type == "qwen3_asr") return qwen3_asr::load(dir, config, options);

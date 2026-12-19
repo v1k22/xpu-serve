@@ -26,6 +26,7 @@ std::unique_ptr<OutputParser> make_qwen3_parser(std::string_view prompt_tail);
 std::unique_ptr<OutputParser> make_qwen3_5_parser(std::string_view prompt_tail);
 std::unique_ptr<OutputParser> make_zaya_parser(std::string_view prompt_tail);
 std::unique_ptr<OutputParser> make_inkling2_parser(std::string_view prompt_tail);
+std::unique_ptr<OutputParser> make_muse_glimmer_parser(std::string_view prompt_tail);
 std::unique_ptr<OutputParser> make_llama3_parser(bool tools);
 
 std::unique_ptr<OutputParser> make_output_parser(std::string_view dialect, std::string_view prompt_tail, bool tools,
@@ -37,14 +38,19 @@ std::unique_ptr<OutputParser> make_output_parser(std::string_view dialect, std::
     if (dialect == "zaya") return make_zaya_parser(prompt_tail);
     if (dialect == "qwen4") return make_qwen4_parser(prompt_tail, tools ? tool_defs : nlohmann::ordered_json());
     if (dialect == "inkling2") return make_inkling2_parser(prompt_tail);
+    if (dialect == "muse_glimmer") return make_muse_glimmer_parser(prompt_tail);
     if (dialect == "llama3") return make_llama3_parser(tools);
-    fail("unknown output dialect '", dialect, "' (known: gemma4, inkling2, llama3, plain, qwen3, qwen3_5, qwen4, zaya)");
+    fail("unknown output dialect '", dialect,
+         "' (known: gemma4, inkling2, llama3, muse_glimmer, plain, qwen3, qwen3_5, qwen4, zaya)");
 }
 
 DirectAnswer direct_answer(std::string_view dialect) {
     make_output_parser(dialect);  // a known dialect
     if (dialect == "inkling2") {
         return {{{"enable_thinking", false}, {"reasoning_effort", "none"}}, "<|message_model|><|content_text|>"};
+    }
+    if (dialect == "muse_glimmer") {
+        return {{{"reasoning_effort", "low"}}, " to=user<|message|>"};
     }
     return {{{"enable_thinking", false}}, ""};
 }

@@ -35,6 +35,7 @@ APIs look; the numbers live here.
   - [Nanbeige4.3-3B](#nanbeige43-3b)
   - [Sabi-Noema-1.5](#sabi-noema-15)
   - [Relic-Y2K-20B-Chat](#relic-y2k-20b-chat)
+  - [Muse-Glimmer-1.5-30B](#muse-glimmer-15-30b)
 - [GGUF imports](#gguf-imports)
   - [Importing a GGUF file](#importing-a-gguf-file)
   - [Qwen3.5-4B GGUF](#qwen35-4b-gguf)
@@ -1574,6 +1575,57 @@ Measured on Intel Arc Pro B60 (24 GB, lossless f16 KV cache, `--sliding-kv windo
 - Because 40 of 50 layers use a 1,024-token sliding window, full 131,072-token lossless f16 KV takes only `5.4 GiB`
   (`40,960 B/tok` across the 10 full-attention layers + fixed 1,024-token windows), leaving `4.4 GiB` free on a single
   24 GB card.
+
+### Muse-Glimmer-1.5-30B
+
+Meta Superintelligence Labs' 30B dense agentic/coding reasoning model (`meta-models/Muse-Glimmer-1.5-30B`,
+`unsloth/Muse-Glimmer-1.5-30B-GGUF`, `meta-models/Muse-Glimmer-1.5-30B-GGUF`, Apache 2.0): 52-layer dense causal
+decoder (`hidden_size = 6656`, `intermediate_size = 19968`, GQA `32 / 2`, `head_dim = 128`, `vocab_size = 202,048`,
+`1M` context) with weightless embedding RMSNorm, 3:1 sliding-window (`2,048`, RoPE `500,000`) / global NoPE
+(`layer_rope_theta = 0`) attention, weightless QK-norm (`qk_scale_factor = 3.87`), pre-`o_proj` sigmoid output gate,
+Gemma-style `(1 + w)` sandwich norms (`1e-5` pre, `1e-8` post), `output_multiplier` (`0.196116`), and
+`final_logit_softcapping = 20.0`. Uses the `muse_glimmer` output dialect (`to=self` reasoning, `to=user` /
+`to=commentary` content, `<atem:function_calls>` tool calls) and supports `reasoning_effort` (`low`, `medium`, `high`,
+`xhigh`). Paired with a 5-layer 2.8B **DFlash 2** block drafter (`meta-models/Muse-Glimmer-1.5-30B-assistant`,
+`dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf`, `dflash/dflash-Muse-Glimmer-1.5-30B-Q8_0.gguf`).
+
+**Recommended on one 24 GB card (`UD-Q4_K_XL` GGUF + DFlash 2 `Q4_K_M` drafter, 2.75–4.6× faster):**
+```bash
+xpu-serve serve -hf unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL --device GPU --ctx 8192 \
+    --spec dflash -hfd unsloth/Muse-Glimmer-1.5-30B-GGUF:Q4_K_M
+```
+
+**Without speculative decoding (leaves 7.0 GiB free at 8K ctx; tiny `13,312 B/tok` KV fits 256K+ context on 1× B60):**
+```bash
+xpu-serve serve -hf unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL --device GPU --ctx 8192
+```
+
+**Original HF checkpoint (BF16 text decoder + optional BF16 DFlash 2 assistant; auto-converts to q4 on 1× B60):**
+```bash
+xpu-serve serve -hf meta-models/Muse-Glimmer-1.5-30B --device GPU \
+    --spec dflash -hfd meta-models/Muse-Glimmer-1.5-30B-assistant
+```
+
+Measured on Intel Arc Pro B60 (24 GB, `unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL`, `14.6 GiB` model weights,
+`0.2–0.3 GiB` lossless f16 KV at `--ctx 8192`, greedy `--temperature 0`, exact token-for-token match between `--spec off`
+and `--spec dflash`):
+
+| Config | Workload | Drafter VRAM | Tokens / verify | Prefill | Decode | Speedup |
+|---|---|---|---|---|---|---|
+| Baseline (`--spec off`) | 512-tok Python coding + reasoning (`xhigh`) | — | 1.00 | 338.0 tok/s | 22.0 tok/s | 1.00× |
+| DFlash 2 `Q4_K_M` (`--spec-k 5`) | 512-tok Python coding + reasoning (`xhigh`) | 1.74 GiB | 3.43 | 333.9 tok/s | 59.2 tok/s | 2.69× |
+| DFlash 2 `Q4_K_M` (`--spec-k 7`, default) | 512-tok Python coding + reasoning (`xhigh`) | 1.74 GiB | 3.60 | 346.7 tok/s | **60.4 tok/s** | **2.75×** |
+| DFlash 2 `Q8_0` (`--spec-k 7`) | 512-tok Python coding + reasoning (`xhigh`) | 2.82 GiB | 3.57 | 333.2 tok/s | 56.7 tok/s | 2.58× |
+| Baseline (`--spec off`) | 512-tok C++ LRU reasoning (`xhigh`) | — | 1.00 | 387.0 tok/s | 21.9 tok/s | 1.00× |
+| DFlash 2 `Q4_K_M` (`--spec-k 7`, default) | 512-tok C++ LRU reasoning (`xhigh`) | 1.74 GiB | 3.06 | 365.7 tok/s | **51.4 tok/s** | **2.35×** |
+| DFlash 2 `Q4_K_M` (`--spec-k 7`, `/v1/chat/completions`) | Complete `reasoning_effort=low` Python turn | 1.74 GiB | 4.16 | 253.9 tok/s | **69.9 tok/s** | **3.18×** |
+| DFlash 2 `Q4_K_M` (`--spec-k 7`, `/v1/chat/completions`) | Tool calling (`get_weather`, 689-tok prompt) | 1.74 GiB | — | **789.8 tok/s** | **102.1 tok/s** | **4.64×** |
+
+- `Q4_K_M` (`1.88 GB`) is both smaller and faster than `Q8_0` (`2.96 GB`) with the same acceptance rate (`3.60` vs `3.57`
+  tokens/verify), leaving `4.6 GiB` free on a single Arc Pro B60 at `--ctx 8192`.
+- `--spec-k 7` (the default) is the sweet spot on B60; higher `--spec-k` (11–15) increases verify FLOPs on the 30B dense
+  model without increasing acceptance.
+- Text-only today (the 1.8B Perception Encoder vision tower / `mmproj` is not loaded yet).
 
 ## GGUF imports
 

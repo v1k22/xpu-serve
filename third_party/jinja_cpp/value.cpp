@@ -1163,8 +1163,54 @@ const func_builtins & value_array_t::get_builtins() const {
             std::reverse(arr.begin(), arr.end());
             return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
         }},
-        {"unique", [](const func_args &) -> value {
-            throw not_implemented_exception("Array unique builtin not implemented");
+        {"unique", [](const func_args & args) -> value {
+            // xpu-serve: implement Array.unique(case_sensitive=false, attribute=none) for Muse Glimmer's chat template
+            args.ensure_count(1, 3);
+            if (!is_val<value_array>(args.get_pos(0))) {
+                throw raised_exception("unique: first argument must be an array");
+            }
+            value val      = args.get_pos(0);
+            value val_case = args.get_kwarg_or_pos("case_sensitive", 1);
+            value attr     = args.get_kwarg_or_pos("attribute",      2);
+            const bool case_sensitive = val_case->as_bool(); // undefined == false
+            const bool attr_is_int = is_val<value_int>(attr);
+            const int64_t attr_int = attr_is_int ? attr->as_int() : 0;
+            const auto key_of = [&](const value & item) -> value {
+                value k = item;
+                if (!attr->is_undefined()) {
+                    if (attr_is_int && is_val<value_array>(item)) {
+                        k = item->at(attr_int);
+                    } else if (!attr_is_int && is_val<value_object>(item)) {
+                        k = item->at(attr);
+                    } else {
+                        throw raised_exception("unique: unsupported attribute access on " + item->type());
+                    }
+                }
+                if (!case_sensitive && is_val<value_string>(k)) {
+                    std::string s = k->as_string().str();
+                    std::transform(s.begin(), s.end(), s.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    return mk_val<value_string>(std::move(s));
+                }
+                return k;
+            };
+            std::vector<value> out;
+            std::vector<value> seen;
+            for (const value & item : val->as_array()) {
+                value k = key_of(item);
+                bool dup = false;
+                for (const value & s : seen) {
+                    if (value_compare(s, k, value_compare_op::eq)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    seen.push_back(std::move(k));
+                    out.push_back(item);
+                }
+            }
+            return mk_val<value_array>(std::move(out));
         }},
     };
     return builtins;
