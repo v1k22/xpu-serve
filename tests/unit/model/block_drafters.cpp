@@ -403,5 +403,52 @@ TEST_SUITE("block drafters") {
         j = read("dflash");
         j["final_logit_softcapping"] = 30.0;
         refused(j, "final_logit_softcapping");
+
+        // vLLM Speculators DFlash2 schema (RedHatAI/Inkling-2-Mini-speculator.dflash2): transformer_layer_config,
+        // aux_hidden_state_layer_ids, sliding_window_non_causal, and sample_from_anchor.
+        const nlohmann::json spec = {
+            {"architectures", {"DFlash2DraftModel"}},
+            {"speculators_model_type", "dflash2"},
+            {"aux_hidden_state_layer_ids", {0, 41, 42, 47, 48}},
+            {"block_size", 8},
+            {"conv_group_size", 16},
+            {"conv_kernel_size", 2},
+            {"draft_vocab_size", 201024},
+            {"mask_token_id", 200058},
+            {"sample_from_anchor", true},
+            {"selector_rank", 256},
+            {"selector_top_k", 16},
+            {"sliding_window_non_causal", true},
+            {"target_hidden_size", nullptr},
+            {"transformer_layer_config",
+             {{"attention_bias", false},
+              {"head_dim", 128},
+              {"hidden_act", "silu"},
+              {"hidden_size", 2304},
+              {"intermediate_size", 9216},
+              {"layer_types", {"sliding_attention", "sliding_attention", "sliding_attention"}},
+              {"num_attention_heads", 24},
+              {"num_hidden_layers", 3},
+              {"num_key_value_heads", 8},
+              {"rms_norm_eps", 1e-6},
+              {"rope_parameters", {{"rope_theta", 1000000.0}, {"rope_type", "default"}}},
+              {"sliding_window", 1024},
+              {"vocab_size", 201024}}},
+        };
+        const dflash::Config sc = dflash::parse_config(spec);
+        CHECK(sc.variant == dflash::Variant::DFlash2);
+        CHECK(sc.from_speculators);
+        CHECK(sc.sample_from_anchor);
+        CHECK(sc.block_size == 8);
+        CHECK(sc.hidden_size == 2304);
+        CHECK(sc.vocab_size == 201024);
+        CHECK(sc.mask_token_id == 200058);
+        CHECK(sc.target_layer_ids == std::vector<int64_t>{0, 41, 42, 47, 48});
+        CHECK(kinds(sc) == Kinds{{false, 1024}, {false, 1024}, {false, 1024}});
+        CHECK_FALSE(sc.causal());
+        CHECK(sc.conv_taps == 2);
+        CHECK(sc.conv_group == 16);
+        CHECK(sc.selector_rank == 256);
+        CHECK(sc.top_k == 16);
     }
 }

@@ -1,15 +1,19 @@
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <optional>
 #include <span>
 
 #include "io/joined_weights.h"
 #include "models/common/blocks.h"
 #include "models/config_util.h"
+#include "models/drafters/dflash.h"
 #include "models/drafters/dspark.h"
 #include "models/inkling2/inkling2.h"
+#include "quant/quant.h"
 #include "util/error.h"
 #include "util/log.h"
+#include "util/timer.h"
 
 namespace xs::inkling2 {
 namespace {
@@ -24,6 +28,9 @@ constexpr const char* kPrefix = "model.llm.";
 // them there).
 constexpr const char* kDrafterFile = "mtp.safetensors";
 constexpr const char* kDrafterPrefix = "mtp.";
+// External block drafter checkpoint (--drafter / -hfd, e.g. DFlash2): distinct prefix avoids any collision with
+// bundled DSpark tensors inside a checkpoint or GGUF pack.
+constexpr const char* kExternalDrafterPrefix = "dflash.";
 // transformers' Inkling2LoopUnweightedRMSNorm as the block residuals build it (its default, not rms_norm_eps).
 constexpr float kUnitEps = 1e-6f;
 // A message gate's forget_weight and gain_weight rows joined at load (join_gates), as one weight of a controller.
@@ -385,41 +392,64 @@ void pair_experts(SafetensorsWeights& weights, const Config& cfg) {
     }
 }
 
-// The programs of an Inkling 2 checkpoint: the step graph, and with its drafter (DSpark, models/drafters/dspark.h) the
-// prefill and verify programs, the same decoder appending the drafter's context, and the drafter's block program.
+// The programs of an Inkling 2 checkpoint: the step graph, and with a drafter (built-in DSpark or an external
+// DFlash / DFlash2 block drafter) the prefill and verify programs, appending the drafter's context, and the drafter's
+// block program.
 class Inkling2Model final : public Model, public Speculation {
 public:
-    // `drafter`: the checkpoint's drafter, its weights in `weights` under kDrafterPrefix. `vision`: its tower.
+    // At most one of `dspark_cfg` (weights under kDrafterPrefix) or `dflash_cfg` (weights under kExternalDrafterPrefix)
+    // is set. `vision`: its tower.
     Inkling2Model(Config cfg, ModelInfo info, std::unique_ptr<WeightStore> weights, const LoadOptions& options,
-                  std::optional<dspark::Config> drafter, const std::optional<VisionConfig>& vision)
+                  std::optional<dspark::Config> dspark_cfg, std::optional<dflash::Config> dflash_cfg,
+                  const std::optional<VisionConfig>& vision)
         : cfg_(std::move(cfg)), info_(std::move(info)), weights_(std::move(weights)), candidates_(options.candidates) {
         if (vision) vision_ = make_vision(*vision, *weights_);
-        if (drafter) {
-            block_ = std::make_unique<dspark::Drafter>(std::move(*drafter), *weights_, kDrafterPrefix, options.drafts);
+        if (dflash_cfg) {
+            XS_CHECK(dflash_cfg->hidden_size == cfg_.hidden_size &&
+                         dflash_cfg->vocab_size >= cfg_.output_size && dflash_cfg->vocab_size <= cfg_.vocab_size,
+                     "inkling2: the drafter was trained for hidden_size ", dflash_cfg->hidden_size, " and vocab ",
+                     dflash_cfg->vocab_size, "; this model has ", cfg_.hidden_size, " and vocab ", cfg_.output_size,
+                     " (padded ", cfg_.vocab_size, ")");
+            for (const int64_t id : dflash_cfg->target_layer_ids) {
+                XS_CHECK(id >= 0 && id <= cfg_.applications(), "inkling2: drafter target layer ", id,
+                         " outside [0, ", cfg_.applications(), "]");
+            }
+            dflash_ =
+                std::make_unique<dflash::Drafter>(std::move(*dflash_cfg), *weights_, kExternalDrafterPrefix, options.drafts);
+        } else if (dspark_cfg) {
+            dspark_ =
+                std::make_unique<dspark::Drafter>(std::move(*dspark_cfg), *weights_, kDrafterPrefix, options.drafts);
         }
         build_target(step_, Head::LastLogits);
         if (options.batch) build_target(batch_, Head::AllLogits);
         batched_ = options.batch;
         log::debug("inkling2: graph has ", step_.nodes().size(), " nodes, ", step_.kv_slots().size(), " kv and ",
                    step_.conv_slots().size(), " conv slots over ", cfg_.applications(), " layer applications");
-        if (block_ == nullptr) return;
+        if (!has_drafter()) return;
         build_target(prefill_, Head::LastLogitsContext);
         build_target(verify_, Head::AllLogitsContext);
-        build_draft();
+        build_draft(options.draft_shortlist);
     }
 
     const ModelInfo& info() const override { return info_; }
     const graph::Graph& graph() const override { return step_; }
     const WeightStore& weights() const override { return *weights_; }
-    const Speculation* speculation() const override { return block_ ? this : nullptr; }
+    const Speculation* speculation() const override { return has_drafter() ? this : nullptr; }
     const graph::Graph* batch_graph() const override { return batched_ ? &batch_ : nullptr; }
     const VisionEncoder* vision() const override { return vision_.get(); }
 
     const graph::Graph& prefill_graph() const override { return prefill_; }
     const graph::Graph& verify_graph() const override { return verify_; }
     const graph::Graph& draft_graph() const override { return draft_; }
-    const BlockDrafting* block() const override { return block_.get(); }
-    std::string_view drafter_name() const override { return "dspark"; }
+    const BlockDrafting* block() const override {
+        return dflash_ ? static_cast<const BlockDrafting*>(dflash_.get()) : dspark_.get();
+    }
+    std::string_view drafter_name() const override {
+        return dflash_ ? dflash::variant_name(dflash_->config().variant) : "dspark";
+    }
+    std::string_view drafter_weights() const override {
+        return dflash_ ? std::string_view(kExternalDrafterPrefix) : std::string_view{};
+    }
 
     void prepare_inputs(std::span<const int32_t> tokens, int64_t start_pos, std::span<const float* const> embeddings,
                         TensorMap& inputs) const override {
@@ -446,10 +476,12 @@ public:
         }
         inputs["token_ids"] = std::move(ids);
         inputs["log_scale"] = std::move(scale);
-        if (block_ != nullptr) inputs["positions"] = std::move(positions);
+        if (has_drafter()) inputs["positions"] = std::move(positions);
     }
 
 private:
+    bool has_drafter() const { return dflash_ != nullptr || dspark_ != nullptr; }
+
     enum class Head {
         LastLogits,         // the step graph
         AllLogits,          // a decode step of several requests (batch_graph)
@@ -462,7 +494,7 @@ private:
         Builder b(g, cfg_, *weights_, vision_ != nullptr);
         const Value h = b.decoder();
         // With a drafter every program takes the positions prepare_inputs gives, the step graph without reading them.
-        const Value positions = block_ != nullptr ? b.positions() : Value{};
+        const Value positions = has_drafter() ? b.positions() : Value{};
         Value logits;
         if (head == Head::LastLogits || head == Head::AllLogits) {
             logits = b.logits(b.final_norm(head == Head::AllLogits ? h : g.slice(h, 0, -1)));
@@ -471,26 +503,62 @@ private:
             const Value normed = b.final_norm(h);
             // The drafter reads the stream entering the layer visits it names; the last id, the count of visits,
             // stands for the state the output layer reads.
+            const std::vector<int64_t>& ids =
+                dflash_ ? dflash_->config().target_layer_ids : dspark_->config().target_ids;
             std::vector<Value> taps;
-            for (const int64_t id : block_->config().target_ids) {
+            taps.reserve(ids.size());
+            for (const int64_t id : ids) {
                 taps.push_back(id < cfg_.applications() ? b.entered(id) : normed);
             }
-            const Value context = block_->append_context(g, taps, positions);
-            logits = b.logits(all ? normed : g.slice(normed, 0, -1));
-            g.output(dspark::kContextRow, all ? context : g.slice(context, 0, -1));
+            if (dflash_) {
+                dflash_->append_context(g, taps, positions);
+                logits = b.logits(all ? normed : g.slice(normed, 0, -1));
+            } else {
+                const Value context = dspark_->append_context(g, taps, positions);
+                logits = b.logits(all ? normed : g.slice(normed, 0, -1));
+                g.output(dspark::kContextRow, all ? context : g.slice(context, 0, -1));
+            }
         }
         blocks::head_outputs(g, logits, candidates_);
         g.validate();
     }
 
-    void build_draft() {
+    void build_draft(int64_t shortlist) {
         Builder b(draft_, cfg_, *weights_, false);
+        if (dflash_) {
+            const quant::SignSketch* sketch = nullptr;
+            if (shortlist > 0 && shortlist < cfg_.output_size && cfg_.hidden_size % 32 == 0) {
+                if (!sketch_) {
+                    Timer timer;
+                    quant::SignSketch full = quant::sign_sketch(weights_->get(std::string(kPrefix) + "unembed.weight"));
+                    if (full.scales.dim(0) > cfg_.output_size) {
+                        const int64_t words = full.signs.dim(1);
+                        HostTensor signs(DType::I32, {cfg_.output_size, words});
+                        HostTensor scales(DType::F32, {cfg_.output_size});
+                        std::copy_n(full.signs.data<int32_t>(), static_cast<size_t>(cfg_.output_size * words),
+                                    signs.data<int32_t>());
+                        std::copy_n(full.scales.data<float>(), static_cast<size_t>(cfg_.output_size),
+                                    scales.data<float>());
+                        sketch_ = quant::SignSketch{std::move(signs), std::move(scales)};
+                    } else {
+                        sketch_ = std::move(full);
+                    }
+                    log::info("inkling2: block drafts pick among ", shortlist, " of ", cfg_.output_size,
+                              " tokens (a one-bit sketch of the head, ", sketch_->signs.nbytes() >> 20,
+                              " MiB, built in ", static_cast<int>(timer.elapsed_ms()), " ms)");
+                }
+                sketch = &*sketch_;
+            }
+            dflash_->build_block(draft_, b.weight("embed.weight"), b.weight("unembed.weight"), sketch, shortlist,
+                                 cfg_.output_size);
+            return;
+        }
         dspark::Target target;
         target.embed = b.weight("embed.weight");
         target.embed_norm = b.weight("embed_norm.weight");
         target.head = b.weight("unembed.weight");
         target.tokens = cfg_.output_size;
-        block_->build_block(draft_, target);
+        dspark_->build_block(draft_, target);
     }
 
     Config cfg_;
@@ -499,7 +567,9 @@ private:
     int64_t candidates_ = 0;  // LoadOptions::candidates
     graph::Graph step_, batch_, prefill_, verify_, draft_;
     bool batched_ = false;
-    std::unique_ptr<dspark::Drafter> block_;
+    std::unique_ptr<dspark::Drafter> dspark_;
+    std::unique_ptr<dflash::Drafter> dflash_;
+    std::optional<quant::SignSketch> sketch_;
     std::unique_ptr<VisionEncoder> vision_;
 };
 
@@ -532,16 +602,23 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
     join_gates(*checkpoint, cfg);
     std::unique_ptr<WeightStore> weights = std::move(checkpoint);
 
-    // The drafter: a released checkpoint keeps it in a file of its own, a pack among the model's tensors.
-    std::optional<dspark::Config> drafter;
-    if (options.speculation) {
+    // The drafter: an external block drafter (--drafter / -hfd, e.g. DFlash2) or the checkpoint's built-in DSpark.
+    std::optional<dspark::Config> dspark_cfg;
+    std::optional<dflash::Config> dflash_cfg;
+    if (options.speculation && !options.drafter.empty()) {
+        std::ifstream in(options.drafter / "config.json");
+        XS_CHECK(in.good(), "inkling2: cannot read ", (options.drafter / "config.json").string());
+        dflash_cfg = dflash::parse_config(nlohmann::json::parse(in));
+        weights = std::make_unique<JoinedWeights>(std::move(weights), dflash::open_weights(options.drafter),
+                                                  kExternalDrafterPrefix);
+    } else if (options.speculation) {
         if (std::filesystem::exists(dir / kDrafterFile)) {
             weights = std::make_unique<JoinedWeights>(std::move(weights), SafetensorsWeights::open_file(dir / kDrafterFile),
                                                       kDrafterPrefix);
         }
         const bool has_config = config_json.contains("mtp_config") && !config_json.at("mtp_config").is_null();
         if (has_config && weights->contains(std::string(kDrafterPrefix) + "norm.weight")) {  // its final norm
-            drafter = dspark::parse_config(config_json.at("mtp_config"), cfg.hidden_size, cfg.applications());
+            dspark_cfg = dspark::parse_config(config_json.at("mtp_config"), cfg.hidden_size, cfg.applications());
         } else {
             log::warn("inkling2: the checkpoint has no drafter (", kDrafterFile, " and config.json's mtp_config); ",
                       "speculative decoding is unavailable");
@@ -556,7 +633,7 @@ std::unique_ptr<Model> load(const std::filesystem::path& dir, const nlohmann::js
         info.media_width = cfg.hidden_size;
     }
     return std::make_unique<Inkling2Model>(std::move(cfg), std::move(info), std::move(weights), options,
-                                           std::move(drafter), vision);
+                                           std::move(dspark_cfg), std::move(dflash_cfg), vision);
 }
 
 }  // namespace xs::inkling2

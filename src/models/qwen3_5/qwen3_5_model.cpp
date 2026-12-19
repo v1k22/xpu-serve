@@ -109,10 +109,16 @@ public:
                      "own head)");
             }
             XS_CHECK(drafter->hidden_size == cfg_.hidden_size && drafter->vocab_size == cfg_.vocab_size &&
-                         drafter->num_target_layers == cfg_.num_layers,
+                         (drafter->num_target_layers == 0 || drafter->num_target_layers == cfg_.num_layers),
                      "qwen3_5: the drafter was trained for a target of ", drafter->num_target_layers, " layers of ",
                      drafter->hidden_size, " and ", drafter->vocab_size, " tokens; this model has ", cfg_.num_layers,
                      " of ", cfg_.hidden_size, " and ", cfg_.vocab_size);
+            if (drafter->from_speculators) {
+                for (const int64_t id : drafter->target_layer_ids) {
+                    XS_CHECK(id >= 1 && id <= cfg_.num_layers, "qwen3_5: Speculators drafter aux layer ", id,
+                             " outside [1, ", cfg_.num_layers, "]");
+                }
+            }
             block_ = std::make_unique<dflash::Drafter>(std::move(*drafter), *weights_, kDrafterPrefix, options.drafts);
         }
         build_target(step_, Head::LastLogits);
@@ -300,7 +306,9 @@ private:
                 // A block drafter's context: Hugging Face's hidden_states after the layers it names, the last of which
                 // is the normed one.
                 std::vector<Value> states;
-                for (const int64_t id : block_->config().target_layer_ids) {
+                const bool speculators = block_->config().from_speculators;
+                for (const int64_t raw_id : block_->config().target_layer_ids) {
+                    const int64_t id = speculators ? raw_id - 1 : raw_id;
                     states.push_back(id + 1 < cfg_.num_layers ? after[static_cast<size_t>(id)] : hidden);
                 }
                 block_->append_context(g, states, context_positions);

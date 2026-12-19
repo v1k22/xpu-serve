@@ -55,6 +55,7 @@ APIs look; the numbers live here.
   - [DFlash 2 and DSpine drafters for Qwen3.8-27B](#dflash-2-and-dspine-drafters-for-qwen38-27b)
   - [The DFlash drafter for Ornith-1.5-35B-A3B](#the-dflash-drafter-for-ornith-15-35b-a3b)
   - [DSpark, Inkling 2's drafter](#dspark-inkling-2s-drafter)
+  - [DFlash 2 drafter for Inkling-2-Mini](#dflash-2-drafter-for-inkling-2-mini)
 - [Decision models](#decision-models)
   - [The System One request](#the-system-one-request)
   - [Clef-Flash](#clef-flash)
@@ -2301,6 +2302,45 @@ Checked against a float64 port of the drafter's math over transformers' target o
 on all 1,050 of them on cpu-ref and the GPU in f32 (no public module exists to compare with). On the released weights
 the drafter reads the target's states its config names (the stream entering layer runs 5, 23 and 41, and the final
 normed state): k = 2 accepts 49 % of its drafts, and 43 to 44 % with any of them moved one layer run.
+
+### DFlash 2 drafter for Inkling-2-Mini
+
+`RedHatAI/Inkling-2-Mini-speculator.dflash2` (vLLM Speculators `dflash2` format, 385.8M BF16 parameters, `0.77 GB` on
+disk): a 3-layer sliding-window (`1,024`, non-causal) DFlash 2 block drafter trained for Inkling-2-Mini with
+anchor-first drafting (`sample_from_anchor: true`, `block_size = 8`, up to 8 drafts per round), target capture IDs
+`[0, 41, 42, 47, 48]`, 2-tap grouped dynamic convolutions, and a rank-256 top-16 candidate selector. Works with any
+Inkling-2-Mini checkpoint, pack, or GGUF import (`UD-Q4_K_M`, `UD-Q8_K_XL`, etc.).
+
+**Direct BF16 drafter (recommended `--spec-k 6` or `7` on Arc Pro B60):**
+```bash
+xpu-serve serve -hf unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --device GPU --no-vision \
+    --spec dflash -hfd RedHatAI/Inkling-2-Mini-speculator.dflash2 --spec-k 6
+```
+
+**Quantized q4 drafter pack (`0.77 GB -> 0.29 GB`, saves ~462 MiB VRAM at the same speed):**
+```bash
+xpu-serve convert -hf RedHatAI/Inkling-2-Mini-speculator.dflash2 --target <inkling2-pack-dir> \
+    --out ~/models/inkling2-dflash2-q4 --quant q4 --method rtn
+xpu-serve serve -hf unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M --device GPU --no-vision \
+    --spec dflash --drafter ~/models/inkling2-dflash2-q4 --spec-k 5
+```
+
+Measured on Intel Arc Pro B60 (`unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M`, `--no-vision`, greedy 512-token coding prompt,
+exact output match with baseline):
+
+| Config | Drafter VRAM | Tokens / verify | Decode (512 tok) | Speedup vs baseline |
+|---|---|---|---|---|
+| Baseline (`--spec off`) | — | 1.00 | 39.9 tok/s (40.4 at 256 tok) | 1.00× |
+| Built-in DSpark (`--spec dspark`, k = 2) | 467 MiB | 2.21 (2.30 at 256 tok) | 50.6 tok/s (52.2 at 256 tok) | 1.27× |
+| DFlash 2 BF16 (`--spec-k 5`) | 735 MiB | 3.48 | 59.4 tok/s | 1.49× |
+| DFlash 2 BF16 (`--spec-k 6`) | 735 MiB | 3.87 | **60.1 tok/s** | **1.51×** (+18.8% over DSpark) |
+| DFlash 2 BF16 (`--spec-k 7`) | 735 MiB | 3.93 (4.32 at 256 tok) | 56.0 tok/s (**61.1** at 256 tok) | 1.40–1.51× |
+| DFlash 2 q4 pack (`--spec-k 5`) | **273 MiB** | 3.45 | **59.7 tok/s** | **1.50×** (+18.0% over DSpark) |
+| DFlash 2 q4 pack (`--spec-k 7 --spec-adaptive`) | **273 MiB** | 3.30 | 58.6 tok/s | 1.47× |
+
+- At `--spec-k 8` (256-token run), acceptance reaches `4.55` tokens/verify (matching the model card's 4.1–4.4 coding
+  range), while `--spec-k 5..6` maximizes B60 throughput (`60.1 tok/s`) because verify stays within one XMX tile and
+  fewer active MoE experts are pulled per verify step.
 
 ## Decision models
 

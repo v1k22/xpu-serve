@@ -47,9 +47,11 @@ struct Config {
     int64_t num_kv_heads = 0;
     int64_t head_dim = 0;
     int64_t vocab_size = 0;
-    int64_t num_target_layers = 0;          // of the target it was trained for
-    std::vector<int64_t> target_layer_ids;  // whose outputs make the context, 0-based
-    int64_t block_size = 0;                 // the pending token and block_size - 1 drafts
+    int64_t num_target_layers = 0;          // of the target it was trained for (0 when omitted by Speculators format)
+    std::vector<int64_t> target_layer_ids;  // whose outputs make the context (0-based, or raw aux IDs if from_speculators)
+    bool from_speculators = false;          // vLLM Speculators checkpoint (aux_hidden_state_layer_ids)
+    int64_t block_size = 0;                 // query block size (anchor + masks)
+    bool sample_from_anchor = false;        // false: fill-in (block_size - 1 drafts); true: anchor-first (block_size drafts)
     int64_t mask_token_id = 0;
     std::vector<LayerAttention> layers;  // one per layer
     double rms_norm_eps = 1e-6;
@@ -93,9 +95,10 @@ public:
     // `shortlist` > 0, each draft row scores the vocabulary with the one-bit sketch and rescores only `shortlist`
     // candidates against `lm_head` before top-k / selection.
     void build_block(graph::Graph& g, graph::Value embed, graph::Value lm_head,
-                     const quant::SignSketch* sketch = nullptr, int64_t shortlist = 0) const;
+                     const quant::SignSketch* sketch = nullptr, int64_t shortlist = 0,
+                     int64_t output_vocab = 0) const;
 
-    int64_t block_drafts() const override { return rows_ - 1; }
+    int64_t block_drafts() const override { return cfg_.sample_from_anchor ? rows_ : rows_ - 1; }
     void prepare_block(int32_t token, int64_t position, TensorMap& inputs) const override;
 
 private:

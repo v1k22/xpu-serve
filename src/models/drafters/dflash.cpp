@@ -91,10 +91,27 @@ Config parse_config(const nlohmann::json& j) {
     XS_CHECK(j.contains("architectures") && j.at("architectures").is_array() && j.at("architectures").size() == 1,
              "drafter: config.json names no architecture");
     const std::string arch = j.at("architectures").at(0).get<std::string>();
-    XS_CHECK(j.contains("dflash_config") && j.at("dflash_config").is_object(), "drafter: config.json has no dflash_config");
-    const nlohmann::json& d = j.at("dflash_config");
+    const bool speculators = j.contains("speculators_model_type") && j.contains("transformer_layer_config") &&
+                             j.at("transformer_layer_config").is_object();
+    if (!speculators) {
+        XS_CHECK(j.contains("dflash_config") && j.at("dflash_config").is_object(),
+                 "drafter: config.json has no dflash_config");
+    }
+    const nlohmann::json& tc = speculators ? j.at("transformer_layer_config") : j;
+    const nlohmann::json& d = speculators ? j : j.at("dflash_config");
+    const char* const d_where = speculators ? kWhere : "drafter dflash_config";
     Config c;
-    if (arch == "DFlash2DraftModel") {
+    c.from_speculators = speculators;
+    if (speculators) {
+        const std::string st = cfg::get_string(j, "speculators_model_type", kWhere);
+        if (st == "dflash2" || arch == "DFlash2DraftModel") {
+            c.variant = Variant::DFlash2;
+        } else if (st == "dflash" || arch == "DFlashDraftModel") {
+            c.variant = Variant::DFlash;
+        } else {
+            fail("drafter: speculators_model_type '", st, "' is not supported (dflash, dflash2)");
+        }
+    } else if (arch == "DFlash2DraftModel") {
         c.variant = Variant::DFlash2;
     } else if (arch == "DFlashDraftModel") {
         c.variant = d.contains("selected_prefix_code_bridge") ? Variant::DSpine : Variant::DFlash;
@@ -106,71 +123,100 @@ Config parse_config(const nlohmann::json& j) {
         fail("drafter: architecture '", arch, "' is not supported (DFlashDraftModel, DFlash2DraftModel, ",
              "DSpineDraftModel)");
     }
-    c.hidden_size = cfg::get_int(j, "hidden_size", kWhere);
-    c.intermediate_size = cfg::get_int(j, "intermediate_size", kWhere);
-    c.num_layers = cfg::get_int(j, "num_hidden_layers", kWhere);
-    c.num_heads = cfg::get_int(j, "num_attention_heads", kWhere);
-    c.num_kv_heads = cfg::get_int(j, "num_key_value_heads", kWhere);
-    c.head_dim = cfg::get_int(j, "head_dim", kWhere);
-    c.vocab_size = cfg::get_int(j, "vocab_size", kWhere);
-    // A drafter over a vocabulary of its own is not supported: DSpine's releases name the target's.
+    c.hidden_size = cfg::get_int(tc, "hidden_size", kWhere);
+    c.intermediate_size = cfg::get_int(tc, "intermediate_size", kWhere);
+    c.num_layers = cfg::get_int(tc, "num_hidden_layers", kWhere);
+    c.num_heads = cfg::get_int(tc, "num_attention_heads", kWhere);
+    c.num_kv_heads = cfg::get_int(tc, "num_key_value_heads", kWhere);
+    c.head_dim = cfg::get_int(tc, "head_dim", kWhere);
+    c.vocab_size = cfg::get_int(tc, "vocab_size", kWhere);
+    // A drafter over a vocabulary of its own is not supported: DSpine and Speculators checkpoints name the target's.
     if (j.contains("draft_vocab_size") && !j.at("draft_vocab_size").is_null()) {
         XS_CHECK(cfg::get_int(j, "draft_vocab_size", kWhere) == c.vocab_size, "drafter: draft_vocab_size ",
                  cfg::get_int(j, "draft_vocab_size", kWhere), " is not the vocabulary (", c.vocab_size,
                  "); a drafter over a vocabulary of its own is not supported");
     }
-    c.num_target_layers = cfg::get_int(j, "num_target_layers", kWhere);
-    c.rms_norm_eps = cfg::get_float(j, "rms_norm_eps", kWhere);
-    if (j.contains("rope_parameters") && j.at("rope_parameters").is_object()) {
-        const nlohmann::json& r = j.at("rope_parameters");
+    if (j.contains("target_hidden_size") && !j.at("target_hidden_size").is_null()) {
+        XS_CHECK(cfg::get_int(j, "target_hidden_size", kWhere) == c.hidden_size, "drafter: target_hidden_size ",
+                 cfg::get_int(j, "target_hidden_size", kWhere), " differs from hidden_size ", c.hidden_size);
+    }
+    if (!speculators) c.num_target_layers = cfg::get_int(j, "num_target_layers", kWhere);
+    c.rms_norm_eps = cfg::get_float(tc, "rms_norm_eps", kWhere);
+    if (tc.contains("rope_parameters") && tc.at("rope_parameters").is_object()) {
+        const nlohmann::json& r = tc.at("rope_parameters");
         XS_CHECK(r.value("rope_type", std::string("default")) == "default", "drafter: rope_type '",
                  r.value("rope_type", std::string()), "' is not supported");
         c.rope_theta = cfg::get_float(r, "rope_theta", kWhere);
     } else {
-        c.rope_theta = cfg::get_float(j, "rope_theta", kWhere);
+        c.rope_theta = cfg::get_float(tc, "rope_theta", kWhere);
     }
-    XS_CHECK(!j.contains("rope_scaling") || j.at("rope_scaling").is_null(), "drafter: rope_scaling is not supported");
-    XS_CHECK(cfg::get_string(j, "hidden_act", kWhere) == "silu", "drafter: hidden_act '",
-             cfg::get_string(j, "hidden_act", kWhere), "' is not supported");
-    XS_CHECK(!cfg::get_bool_or(j, "attention_bias", false, kWhere), "drafter: attention_bias is not supported");
+    XS_CHECK(!tc.contains("rope_scaling") || tc.at("rope_scaling").is_null(), "drafter: rope_scaling is not supported");
+    XS_CHECK(cfg::get_string(tc, "hidden_act", kWhere) == "silu", "drafter: hidden_act '",
+             cfg::get_string(tc, "hidden_act", kWhere), "' is not supported");
+    XS_CHECK(!cfg::get_bool_or(tc, "attention_bias", false, kWhere), "drafter: attention_bias is not supported");
     XS_CHECK(c.num_layers >= 1 && c.num_heads % c.num_kv_heads == 0 && c.head_dim % 2 == 0,
              "drafter: ", c.num_layers, " layers, ", c.num_heads, " heads over ", c.num_kv_heads, " of ", c.head_dim);
 
-    // A layer is sliding attention (a window, causal unless is_causal says otherwise) or full attention, as z-lab's
-    // Qwen3DFlashAttention reads layer_types.
+    // A layer is sliding attention (a window, causal unless is_causal or sliding_window_non_causal says otherwise) or
+    // full attention, as z-lab's Qwen3DFlashAttention and vLLM's Speculators convertor read layer_types.
     std::vector<std::string> types(static_cast<size_t>(c.num_layers), "full_attention");
-    if (j.contains("layer_types") && j.at("layer_types").is_array()) {
-        XS_CHECK(static_cast<int64_t>(j.at("layer_types").size()) == c.num_layers, "drafter: layer_types names ",
-                 j.at("layer_types").size(), " layers of ", c.num_layers);
-        types = j.at("layer_types").get<std::vector<std::string>>();
+    if (tc.contains("layer_types") && tc.at("layer_types").is_array()) {
+        XS_CHECK(static_cast<int64_t>(tc.at("layer_types").size()) == c.num_layers, "drafter: layer_types names ",
+                 tc.at("layer_types").size(), " layers of ", c.num_layers);
+        types = tc.at("layer_types").get<std::vector<std::string>>();
     }
-    const bool is_causal_set = j.contains("is_causal") && !j.at("is_causal").is_null();
+    const bool is_causal_set = tc.contains("is_causal") && !tc.at("is_causal").is_null();
+    const bool swa_non_causal = speculators && cfg::get_bool_or(j, "sliding_window_non_causal", true, kWhere);
     for (const std::string& type : types) {
         XS_CHECK(type == "sliding_attention" || type == "full_attention", "drafter: layer type '", type,
                  "' is not supported");
         const bool sliding = type == "sliding_attention";
         LayerAttention layer;
-        layer.causal = is_causal_set ? j.at("is_causal").get<bool>() : sliding;
-        layer.sliding_window = sliding ? cfg::get_int(j, "sliding_window", kWhere) : 0;
+        if (is_causal_set) {
+            layer.causal = tc.at("is_causal").get<bool>();
+        } else if (speculators) {
+            layer.causal = !swa_non_causal;
+        } else {
+            layer.causal = sliding;
+        }
+        layer.sliding_window = sliding ? cfg::get_int(tc, "sliding_window", kWhere) : 0;
         XS_CHECK(!sliding || layer.sliding_window >= 1, "drafter: a sliding window of ", layer.sliding_window);
         c.layers.push_back(layer);
     }
 
-    c.mask_token_id = cfg::get_int(d, "mask_token_id", "drafter dflash_config");
-    c.block_size = d.contains("block_size") ? cfg::get_int(d, "block_size", "drafter dflash_config")
-                                             : cfg::get_int_or(j, "block_size", 16, kWhere);
+    c.mask_token_id = cfg::get_int(d, "mask_token_id", d_where);
+    c.block_size = d.contains("block_size") ? cfg::get_int(d, "block_size", d_where)
+                                            : cfg::get_int_or(j, "block_size", 16, kWhere);
     XS_CHECK(c.block_size >= 2 && c.block_size <= 64, "drafter: block_size ", c.block_size, " is not supported");
+    const bool has_nested_sfa = !speculators && d.contains("sample_from_anchor") && !d.at("sample_from_anchor").is_null();
+    const bool has_top_sfa = j.contains("sample_from_anchor") && !j.at("sample_from_anchor").is_null();
+    if (has_nested_sfa && has_top_sfa) {
+        XS_CHECK(cfg::get_bool_or(d, "sample_from_anchor", false, d_where) ==
+                     cfg::get_bool_or(j, "sample_from_anchor", false, kWhere),
+                 "drafter: conflicting sample_from_anchor between dflash_config and top-level config");
+    }
+    c.sample_from_anchor = has_nested_sfa ? cfg::get_bool_or(d, "sample_from_anchor", false, d_where)
+                                          : cfg::get_bool_or(j, "sample_from_anchor", false, kWhere);
     for (const LayerAttention& layer : c.layers) {
         XS_CHECK(layer.sliding_window == 0 || c.block_size <= layer.sliding_window, "drafter: a block of ",
                  c.block_size, " in a window of ", layer.sliding_window);
     }
-    if (d.contains("target_layer_ids")) {
-        for (const int32_t id : cfg::get_int_list(d, "target_layer_ids", "drafter dflash_config")) c.target_layer_ids.push_back(id);
+    if (speculators) {
+        for (const int32_t id : cfg::get_int_list(j, "aux_hidden_state_layer_ids", kWhere)) {
+            XS_CHECK(id >= 0, "drafter: negative aux_hidden_state_layer_ids entry ", id);
+            c.target_layer_ids.push_back(id);
+        }
+        XS_CHECK(!c.target_layer_ids.empty(), "drafter: aux_hidden_state_layer_ids must not be empty");
+    } else if (d.contains("target_layer_ids")) {
+        for (const int32_t id : cfg::get_int_list(d, "target_layer_ids", d_where)) c.target_layer_ids.push_back(id);
+        for (const int64_t id : c.target_layer_ids) {
+            XS_CHECK(id >= 0 && id < c.num_target_layers, "drafter: target layer ", id, " of ", c.num_target_layers);
+        }
     } else {
         c.target_layer_ids = default_target_layers(c.num_target_layers, c.num_layers);
-    }
-    for (const int64_t id : c.target_layer_ids) {
-        XS_CHECK(id >= 0 && id < c.num_target_layers, "drafter: target layer ", id, " of ", c.num_target_layers);
+        for (const int64_t id : c.target_layer_ids) {
+            XS_CHECK(id >= 0 && id < c.num_target_layers, "drafter: target layer ", id, " of ", c.num_target_layers);
+        }
     }
     // Gemma-style drafters scale embeddings and logits: none of the checkpoints served here does.
     for (const char* key : {"input_embedding_scale", "output_multiplier", "final_logit_softcapping"}) {
@@ -179,16 +225,22 @@ Config parse_config(const nlohmann::json& j) {
 
     switch (c.variant) {
         case Variant::DFlash:
-            refuse_unknown(d, {"mask_token_id", "target_layer_ids", "block_size"}, "dflash_config");
+            if (!speculators) {
+                refuse_unknown(d, {"mask_token_id", "target_layer_ids", "block_size", "sample_from_anchor"},
+                               "dflash_config");
+            }
             break;
         case Variant::DFlash2:
-            refuse_unknown(d, {"mask_token_id", "target_layer_ids", "block_size", "conv_group_size", "conv_kernel_size",
-                               "selector_rank", "selector_top_k"},
-                           "dflash_config");
-            c.conv_taps = cfg::get_int(d, "conv_kernel_size", "drafter dflash_config");
-            c.conv_group = cfg::get_int(d, "conv_group_size", "drafter dflash_config");
-            c.selector_rank = cfg::get_int(d, "selector_rank", "drafter dflash_config");
-            c.top_k = cfg::get_int(d, "selector_top_k", "drafter dflash_config");
+            if (!speculators) {
+                refuse_unknown(d,
+                               {"mask_token_id", "target_layer_ids", "block_size", "sample_from_anchor",
+                                "conv_group_size", "conv_kernel_size", "selector_rank", "selector_top_k"},
+                               "dflash_config");
+            }
+            c.conv_taps = cfg::get_int(d, "conv_kernel_size", d_where);
+            c.conv_group = cfg::get_int(d, "conv_group_size", d_where);
+            c.selector_rank = cfg::get_int(d, "selector_rank", d_where);
+            c.top_k = cfg::get_int(d, "selector_top_k", d_where);
             XS_CHECK(c.conv_taps >= 1 && c.conv_group >= 1 && c.hidden_size % c.conv_group == 0,
                      "drafter: convolutions of ", c.conv_taps, " taps over groups of ", c.conv_group);
             break;
@@ -246,7 +298,11 @@ std::unique_ptr<WeightStore> open_weights(const std::filesystem::path& dir) {
 
 Drafter::Drafter(Config config, const WeightStore& weights, std::string prefix, int64_t drafts)
     : cfg_(std::move(config)), weights_(weights), prefix_(std::move(prefix)) {
-    rows_ = drafts > 0 ? std::min(cfg_.block_size, drafts + 1) : cfg_.block_size;
+    if (cfg_.sample_from_anchor) {
+        rows_ = drafts > 0 ? std::min(cfg_.block_size, drafts) : cfg_.block_size;
+    } else {
+        rows_ = drafts > 0 ? std::min(cfg_.block_size, drafts + 1) : cfg_.block_size;
+    }
     const TensorView& fc = weights_.get(prefix_ + "fc.weight");
     const Dims want{cfg_.hidden_size, static_cast<int64_t>(cfg_.target_layer_ids.size()) * cfg_.hidden_size};
     XS_CHECK(fc.shape == want, "drafter: fc.weight is ", dims_to_string(fc.shape), ", expected ", dims_to_string(want));
@@ -407,7 +463,7 @@ void Drafter::refine_outputs(Graph& g, Value cand, Value lm_head, Value anchor, 
 }
 
 void Drafter::build_block(Graph& g, Value embed, Value lm_head, const quant::SignSketch* sketch,
-                          int64_t shortlist) const {
+                          int64_t shortlist, int64_t output_vocab) const {
     const int64_t n = block_drafts();
     const Value ids = g.input("token_ids", DType::I32, {kT});
     const Value pos = g.input("positions", DType::I32, {kT});
@@ -458,7 +514,8 @@ void Drafter::build_block(Graph& g, Value embed, Value lm_head, const quant::Sig
         }
     }
     Graph::Scope scope(g, "drafter.head");
-    const Value rows = g.slice(norm(g, h, "norm.weight"), 0, -n);  // the drafts' rows: all but the pending token's
+    // Static [n, hidden] slice: anchor-first takes all n rows (T == n); fill-in drops row 0 (T == n + 1).
+    const Value rows = g.slice(norm(g, h, "norm.weight"), 0, -n);
     const bool use_shortlist = sketch != nullptr && shortlist > 0 && shortlist < cfg_.vocab_size &&
                                cfg_.hidden_size % 32 == 0 &&
                                (cfg_.variant == Variant::DFlash || shortlist >= cfg_.top_k);
@@ -492,7 +549,9 @@ void Drafter::build_block(Graph& g, Value embed, Value lm_head, const quant::Sig
             }
         }
     } else {
-        const Value logits = g.matmul(rows, lm_head);
+        Value logits = g.matmul(rows, lm_head);
+        const int64_t valid_vocab = output_vocab > 0 ? std::min(output_vocab, cfg_.vocab_size) : cfg_.vocab_size;
+        if (g.type(lm_head).shape[0] > valid_vocab) logits = g.slice(logits, 1, 0, valid_vocab);
         switch (cfg_.variant) {
             case Variant::DFlash: g.output("drafts", blocks::argmax_rows(g, logits)); break;
             case Variant::DFlash2: {

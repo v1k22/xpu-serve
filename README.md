@@ -73,7 +73,8 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **Two GPUs for one model**: a language model's layers split across devices (`--devices GPU.0,GPU.1`), for
   models that do not fit one card
 - ✅ **Speculative decoding**: Qwen's MTP heads, Gemma 4's assistants, DFlash 2 and DSpine block drafters
-  (Qwen3.8-27B), a DFlash block drafter (Ornith-1.5-35B-A3B), Inkling 2's DSpark drafter, and prompt lookup
+  (Qwen3.8-27B, Inkling-2-Mini via `RedHatAI/Inkling-2-Mini-speculator.dflash2`), a DFlash block drafter
+  (Ornith-1.5-35B-A3B), Inkling 2's DSpark drafter, and prompt lookup
   (`--spec ngram`: drafts copied from the text itself, for any language model); drafts per round chosen by measured
   acceptance and cost (`--spec-adaptive`)
 - ✅ **LoRA adapters** in llama.cpp's GGUF form (`--lora`): each change added where the model reads the weight, which
@@ -339,7 +340,7 @@ output stays the model's own and sampling keeps its distribution (rejection samp
 |---|---|---|
 | `mtp` | the MTP head of a Qwen3.5-family or Qwen4 checkpoint | inside the model (and its pack, its GGUF file) |
 | `mtp` | a Gemma 4 assistant | `--drafter <google/gemma-4-*-it-assistant>` |
-| `dflash` | a DFlash or DFlash 2 block drafter | `--drafter <z-lab/Qwen3.8-27B-DFlash2>`, `--drafter <ornith-ai/Ornith-1.5-35B-A3B-DFlash>` |
+| `dflash` | a DFlash or DFlash 2 block drafter | `--drafter <z-lab/Qwen3.8-27B-DFlash2>`, `--drafter <ornith-ai/Ornith-1.5-35B-A3B-DFlash>`, `--drafter <RedHatAI/Inkling-2-Mini-speculator.dflash2>` |
 | `dspine` | a DSpine block drafter | `--drafter <tencent/Qwen3.8-27B-DSpine-b16>` |
 | `dspark` | Inkling 2's DSpark block drafter | inside the checkpoint and its packs; `dspark-*.gguf` of its GGUF repository |
 | `single_forward` (`diffusion`) | ZAYA1.5's single-forward self-speculative diffusion mask canvas + rank-256 Markov draft head | inside the checkpoint (`draft-heads.safetensors`) and its packs |
