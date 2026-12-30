@@ -508,8 +508,11 @@ public:
         return progs;
     }
 
-    TranscriptionResult transcribe(Session& session, const tok::Tokenizer& tokenizer, const AlignEncoder* align_encoder,
-                                   const TranscriptionRequest& request, const TextCallback& on_text) const override {
+    TranscriptionResult transcribe(Session& session, const tok::Tokenizer* tokenizer_ptr,
+                                   const AlignEncoder* align_encoder, const TranscriptionRequest& request,
+                                   const TextCallback& on_text) const override {
+        XS_CHECK(tokenizer_ptr != nullptr, "cohere_asr: missing tokenizer");
+        const tok::Tokenizer& tokenizer = *tokenizer_ptr;
         TranscriptionResult result;
         if (request.clip.samples.empty()) {
             result.finish = FinishReason::Stop;

@@ -28,13 +28,19 @@ public:
     ~TranscriberService() override;
 
     const ModelCard& model() const override { return card_; }
-    const tok::Tokenizer& tokenizer() const override { return *tokenizer_; }
+    const tok::Tokenizer& tokenizer() const override {
+        XS_CHECK(tokenizer_ != nullptr, "model '", card_.id, "' does not expose a Hugging Face tokenizer");
+        return *tokenizer_;
+    }
     const chat::ChatTemplate& chat_template() const override { return *template_; }
     GenerateResult generate(const GenerateRequest&, const TokenCallback&) override {
         fail("model '", card_.id, "' is a speech transcription model; use POST /v1/audio/transcriptions");
     }
     bool transcribes() const override { return true; }
-    bool supports_timestamps() const override { return model_->spec().supports_timestamps && align_encoder_ != nullptr; }
+    bool supports_timestamps() const override {
+        return model_->spec().supports_timestamps &&
+               (model_->spec().alignment_tokenizer_path.empty() || align_encoder_ != nullptr);
+    }
     TranscriptionResult transcribe(const TranscriptionRequest& request, const TextCallback& on_text) override;
 
 private:

@@ -160,8 +160,9 @@ std::unique_ptr<TranscriberService> TranscriberService::create(const std::filesy
                                                                SessionOptions session_options,
                                                                const std::string& model_id) {
     auto model = load_transcriber_model(model_dir);
-    auto tokenizer = tok::Tokenizer::load(model_dir);
     const TranscriberModelSpec& spec = model->spec();
+    std::unique_ptr<tok::Tokenizer> tokenizer;
+    if (spec.needs_hf_tokenizer) tokenizer = tok::Tokenizer::load(model_dir);
     std::unique_ptr<AlignEncoder> align_enc;
     if (!spec.alignment_tokenizer_path.empty() && std::filesystem::exists(spec.alignment_tokenizer_path)) {
         align_enc = load_align_encoder(spec.alignment_tokenizer_path);
@@ -189,9 +190,9 @@ std::unique_ptr<TranscriberService> TranscriberService::create(const std::filesy
     warm.clip.sample_rate = 16000;
     warm.clip.samples.assign(16000, 0.0f);
     warm.max_tokens = 8;
-    (void)model->transcribe(*session, *tokenizer, align_enc.get(), warm, {});
+    (void)model->transcribe(*session, tokenizer.get(), align_enc.get(), warm, {});
     log::info("transcriber service ready: ", card.id, " (", card.arch,
-              align_enc ? ", word/segment timestamps enabled" : "", ")");
+              spec.supports_timestamps ? ", word/segment timestamps enabled" : "", ")");
 
     return std::unique_ptr<TranscriberService>(new TranscriberService(
         std::move(model), std::move(session), std::move(tokenizer), std::move(align_enc), std::move(card)));
@@ -199,7 +200,7 @@ std::unique_ptr<TranscriberService> TranscriberService::create(const std::filesy
 
 TranscriptionResult TranscriberService::transcribe(const TranscriptionRequest& request, const TextCallback& on_text) {
     std::lock_guard<std::mutex> lock(mutex_);
-    return model_->transcribe(*session_, *tokenizer_, align_encoder_.get(), request, on_text);
+    return model_->transcribe(*session_, tokenizer_.get(), align_encoder_.get(), request, on_text);
 }
 
 class EmptyChatTemplate final : public chat::ChatTemplate {

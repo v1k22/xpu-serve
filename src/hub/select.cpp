@@ -211,7 +211,54 @@ HubSpec parse_hub_spec(std::string_view text) {
     return s;
 }
 
+Selection select_tinyasr_pack(const RepoListing& l, const HubSpec& spec) {
+    const std::string pack = spec.quant.empty() ? std::string("en-ru-uk") : spec.quant;
+    const std::string prefix = "checkpoints/float32/" + pack + "/";
+    std::set<std::string> available;
+    Selection s;
+    for (const RepoFile& f : l.files) {
+        if (f.path.rfind("checkpoints/float32/", 0) != 0) continue;
+        const std::string rest = f.path.substr(std::string("checkpoints/float32/").size());
+        const size_t slash = rest.find('/');
+        if (slash == std::string::npos) continue;
+        const std::string dir = rest.substr(0, slash);
+        const std::string tail = rest.substr(slash + 1);
+        if (tail == "tokens.json") available.insert(dir);
+        if (f.path.rfind(prefix, 0) != 0) continue;
+        if (tail == "config.json" || tail == "tokens.json" || tail == "runtime_config.json" ||
+            tail == "model.safetensors" || tail == "model.dequantized.safetensors") {
+            s.paths.push_back(f.path);
+        }
+    }
+    const bool has_cfg = std::any_of(s.paths.begin(), s.paths.end(),
+                                     [&](const std::string& p) { return p == prefix + "config.json"; });
+    const bool has_tok = std::any_of(s.paths.begin(), s.paths.end(),
+                                     [&](const std::string& p) { return p == prefix + "tokens.json"; });
+    const bool has_w = std::any_of(s.paths.begin(), s.paths.end(), [&](const std::string& p) {
+        return p == prefix + "model.safetensors" || p == prefix + "model.dequantized.safetensors";
+    });
+    if (!has_cfg || !has_tok || !has_w) {
+        std::string list;
+        for (const std::string& a : available) list += (list.empty() ? "" : ", ") + a;
+        fail(l.repo, ": unknown TinyASR language pack '", pack, "' (use ", l.repo, ":<pack>; available: ", list, ")");
+    }
+    if (spec.quant.empty()) {
+        log::info("TinyASR: defaulting to language pack '", pack, "' (pass -hf ", l.repo,
+                  ":<pack> for another pack)");
+    }
+    s.subpath = "checkpoints/float32/" + pack;
+    return s;
+}
+
 Selection select_files(const RepoListing& l, const HubSpec& spec, FileRole role) {
+    const bool has_root_config =
+        std::any_of(l.files.begin(), l.files.end(), [](const RepoFile& f) { return f.path == "config.json"; });
+    const bool has_tinyasr_packs = !has_root_config &&
+        std::any_of(l.files.begin(), l.files.end(), [](const RepoFile& f) {
+            return f.path == "checkpoints/manifest.json";
+        });
+    if (has_tinyasr_packs && role == FileRole::Model) return select_tinyasr_pack(l, spec);
+
     const bool has_safetensors = std::any_of(l.files.begin(), l.files.end(), [](const RepoFile& f) {
         return extension(f.path) == ".safetensors";
     });

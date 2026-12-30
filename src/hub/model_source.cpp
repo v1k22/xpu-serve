@@ -191,6 +191,7 @@ SourceFiles hub_files(const ModelSpec& spec, FileRole role, const SourceOptions&
             s.companions.emplace_back(c.path, fetch_files(l, {c.path}, o.hub) / c.path);
         }
         fetch_files(listing, large, o.hub);
+        if (!sel.subpath.empty()) s.snapshot /= sel.subpath;
         return s;
     }
     s.snapshot = fetch_files(listing, sel.paths, o.hub);

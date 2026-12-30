@@ -35,6 +35,7 @@ struct TranscriberModelSpec {
     SamplingParams default_sampling;
     std::vector<int32_t> stop_token_ids;
     bool supports_timestamps = false;
+    bool needs_hf_tokenizer = true;
     std::filesystem::path alignment_tokenizer_path;  // empty if none
     std::vector<std::string> supported_languages;
 };
@@ -45,7 +46,7 @@ public:
     virtual const TranscriberModelSpec& spec() const = 0;
     virtual const WeightStore& weights() const = 0;
     virtual std::vector<graph::Graph> programs() const = 0;
-    virtual TranscriptionResult transcribe(Session& session, const tok::Tokenizer& tokenizer,
+    virtual TranscriptionResult transcribe(Session& session, const tok::Tokenizer* tokenizer,
                                            const AlignEncoder* align_encoder, const TranscriptionRequest& request,
                                            const TextCallback& on_text) const = 0;
 };

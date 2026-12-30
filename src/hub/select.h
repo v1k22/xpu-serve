@@ -27,6 +27,7 @@ enum class FileRole { Model, Drafter };
 struct Selection {
     std::vector<std::string> paths;  // to download
     std::string gguf;                // the GGUF file among them (a split one's first part); empty for a checkpoint
+    std::string subpath;             // optional subfolder within the snapshot holding the selected checkpoint
 };
 
 // A checkpoint: every file but other formats' weights (PyTorch, ONNX, OpenVINO, TensorFlow, GGUF; Fish Audio's

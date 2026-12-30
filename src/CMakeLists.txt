@@ -24,8 +24,10 @@ xs_add_library(xs_core DIRS util tensor io image audio graph quant models engine
                DEPS xs_json xs_stb_image xs_dr_libs xs_ggml_tables Threads::Threads ${CMAKE_DL_LIBS})
 # The backend interface's own code (backend/backend.h), which every backend builds on.
 target_sources(xs_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/backend/session.cpp)
-# GPTQ's linear algebra: a * b + c as one fused multiply-add, which its AVX-512 and AVX2 paths are written for.
-set_source_files_properties(quant/linalg.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=fast")
+# GPTQ's linear algebra and TinyASR's TDT joiner: a * b + c as one fused multiply-add, which their AVX-512/AVX2 paths
+# are written for.
+set_source_files_properties(quant/linalg.cpp models/tiny_asr/tiny_asr_decode.cpp
+                            PROPERTIES COMPILE_OPTIONS "-ffp-contract=fast")
 
 xs_add_library(xs_tokenizer DIRS tokenizer DEPS xs_core)
 

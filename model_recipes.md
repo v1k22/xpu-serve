@@ -68,6 +68,7 @@ APIs look; the numbers live here.
   - [Julia-1](#julia-1)
   - [Decision models: latency by prompt length, and what a pack changes](#decision-models-latency-by-prompt-length-and-what-a-pack-changes)
 - [Speech recognition](#speech-recognition)
+  - [TinyASR](#tinyasr)
   - [Cohere Transcribe 2.0](#cohere-transcribe-20)
   - [Cohere Transcribe 2.0 Nano](#cohere-transcribe-20-nano)
   - [Qwen3-ASR-1.7B](#qwen3-asr-17b)
@@ -2727,11 +2728,88 @@ changes four fewer answers of the 300: better, not q8
 
 A speech recognition model is served behind OpenAI's transcription API ([README](README.md#transcriptions)), its
 realtime API ([README](README.md#realtime-transcription)), and (for Qwen3-ASR) as `input_audio` parts in chat. WAV, MP3
-and FLAC at any sample rate. Audio longer than a piece is cut at quiet points and transcribed piece by piece: 30–35 s
-energy-split chunks for Cohere Transcribe 2.0, or up to 20 minutes for Qwen3-ASR (capped by `--ctx`). Cohere
-Transcribe 2.0 and 2.0 Nano also run a built-in 2-stage forced-alignment head (CTC + dilated Conv1d word-boundary head)
-for 10 ms word/segment timestamps (`verbose_json`, `srt`, `vtt`, `timestamp_granularities[]`) and `transcript_mode`
-(`verbatim` or `clean`).
+and FLAC at any sample rate. Audio longer than a piece is cut at quiet points and transcribed piece by piece: 15±5 s
+quiet-split chunks for TinyASR, 30–35 s energy-split chunks for Cohere Transcribe 2.0, or up to 20 minutes for
+Qwen3-ASR (capped by `--ctx`). TinyASR emits native 40 ms TDT word/segment timestamps directly from its transducer
+decoder; Cohere Transcribe 2.0 and 2.0 Nano run a built-in 2-stage forced-alignment head (CTC + dilated Conv1d
+word-boundary head) for 10 ms word/segment timestamps (`verbose_json`, `srt`, `vtt`, `timestamp_granularities[]`) and
+`transcript_mode` (`verbatim` or `clean`).
+
+### TinyASR
+
+`TelegramMessenger/TinyASR` (`tiny_asr_zipformer` / `tiny_asr_zapformer`, Apache-2.0): Telegram's ultra-compact
+multilingual Token-and-Duration Transducer (TDT) ASR family covering 38 language packs under
+`checkpoints/float32/<pack>/` in only **~106–117 MiB VRAM** at `f16` (~64M parameters per pack):
+
+- **Zipformer (12 packs)**: `en-ru-uk` (default when `-hf TelegramMessenger/TinyASR` is given without a pack),
+  `en-es-it-pt`, `en-fa`, `en-km`, `fr-de`, `hi-mr-ur`, `id-ms`, `pl-cs-sk`, `tr-az`, `uz`, `zh`, `ar`. 6-stack
+  multi-rate Zipformer encoder with ConvNeXt 2-D subsampling, `context=2` stateless/hybrid-LSTM decoder, and TDT
+  joiner.
+- **Zapformer (26 packs)**: `am`, `be`, `bg-sr-hr-bs-sl-mk`, `bn`, `el`, `fa`, `gu-bn-pa-si-or-as`, `he`, `hu-fi-et`,
+  `ja`, `ka-hy`, `kk-ky`, `ko`, `ku`, `lt-lv`, `mn`, `my`, `nl-sv-no-da-is-af`, `ro-sq`, `ta-te-kn-ml`, `tg`, `th-lo`,
+  `tk`, `tt-ba`, `vi`, `yue`. 4-stack causal Zapformer encoder (`Swash`, angular-frequency relative PE, causal weighted
+  mean, `ZapConv`, `CausalSeqNorm`), `context=6` gated-MLP decoder, and TDT joiner.
+
+`-hf TelegramMessenger/TinyASR` downloads only the selected pack (~265 MB instead of the full 10 GB repository) —
+defaulting to `en-ru-uk`, or pass `:<pack>` (e.g. `TelegramMessenger/TinyASR:ja`, `:fr-de`, `:zh`, `:hi-mr-ur`) for any
+other language pack. Native 40 ms TDT frame timestamps power `verbose_json`, `srt`, and `vtt` with zero extra alignment
+pass; audio longer than 15 s is automatically split at quiet points (`split_at_quiet`). Decoding uses TDT beam search
+(`beam=4`) by default (`temperature=0`) for highest accuracy and punctuation; passing `--temperature 0.01` (or
+`-F temperature=0.01`) switches to greedy TDT decoding for maximum throughput.
+
+Serve (OpenAI `/v1/audio/transcriptions` + `/v1/realtime` WebSocket):
+
+```bash
+# Default pack (en-ru-uk, Zipformer)
+xpu-serve serve -hf TelegramMessenger/TinyASR --device GPU
+
+# Any other pack by name (e.g. Japanese Zapformer)
+xpu-serve serve -hf TelegramMessenger/TinyASR:ja --device GPU
+
+# Standard JSON transcript
+curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en
+
+# Word + segment timestamps (40 ms native TDT timestamps) or SRT subtitles
+curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en \
+  -F response_format=verbose_json \
+  -F "timestamp_granularities[]=word" \
+  -F "timestamp_granularities[]=segment"
+
+curl -s http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en -F response_format=srt
+
+# Server-Sent Events streaming
+curl -sN http://127.0.0.1:8080/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en -F stream=true
+```
+
+One-shot CLI & benchmark:
+
+```bash
+xpu-serve run   -hf TelegramMessenger/TinyASR    --device GPU --audio speech.wav --language en --format verbose_json
+xpu-serve run   -hf TelegramMessenger/TinyASR:ja --device GPU --audio ja.flac    --language ja
+xpu-serve bench -hf TelegramMessenger/TinyASR    --device GPU --audio speech.wav --language en --warmup 2 --runs 5
+xpu-serve bench -hf TelegramMessenger/TinyASR    --device GPU --audio speech.wav --language en --temperature 0.01 --warmup 2 --runs 5
+```
+
+Measured on an Intel Arc Pro B60 (`xpu-serve bench`, AOT build, p50 of 5 runs after 2 warmup):
+
+| Pack / Arch | Clip | Setting | Total | RTF | Speed | Encode (GPU) | Decode (TDT) | Weight VRAM |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `en-ru-uk` (Zipformer) | 13.00 s (30 tok) | `f16`, greedy (`--temperature 0.01`) | **49.3 ms** | **0.0038** | **263.9× real time** | 33.7 ms | 15.5 ms (`1,866 tok/s`) | 106 MiB |
+| `en-ru-uk` (Zipformer) | 13.00 s (31 tok) | `f16`, beam=4 (default) | **305.9 ms** | **0.0235** | **42.5× real time** | 39.7 ms | 265.5 ms (`113 tok/s`) | 106 MiB |
+| `en-ru-uk` (Zipformer) | 11.00 s (31 tok) | `f16`, greedy (`--temperature 0.01`) | **69.9 ms** | **0.0064** | **157.4× real time** | 39.5 ms | 30.4 ms (`988 tok/s`) | 106 MiB |
+| `en-ru-uk` (Zipformer) | 11.00 s (33 tok) | `f16`, beam=4 (default) | **283.9 ms** | **0.0258** | **38.7× real time** | 39.2 ms | 242.5 ms (`132 tok/s`) | 106 MiB |
+| `en-ru-uk` (Zipformer) | 11.00 s (33 tok) | `f32`, beam=4 | 282.9 ms | 0.0257 | 38.9× real time | 38.0 ms | 244.6 ms (`131 tok/s`) | 212 MiB |
+| `ja` (Zapformer) | 1.75 s (4 tok) | `f16`, greedy (`--temperature 0.01`) | **16.5 ms** | **0.0094** | **106.0× real time** | 12.0 ms | 4.6 ms (`656 tok/s`) | 117 MiB |
+| `ja` (Zapformer) | 1.75 s (4 tok) | `f16`, beam=4 (default) | **74.7 ms** | **0.0426** | **23.5× real time** | 17.9 ms | 57.0 ms (`53 tok/s`) | 117 MiB |
+| `ja` (Zapformer) | 1.75 s (4 tok) | `f32`, beam=4 | 56.0 ms | 0.0319 | 31.3× real time | 15.9 ms | 40.0 ms (`75 tok/s`) | 238 MiB |
+
+Parity: `cpu-ref` fp32, SYCL `f32`, and SYCL `f16` on the Arc Pro B60 produce byte-identical transcripts and identical
+40 ms word timestamps (`0.000 s` max diff across all 22 words on the 11 s English clip; exact Japanese match on the
+1.75 s Zapformer clip).
 
 ### Cohere Transcribe 2.0
 
