@@ -20,6 +20,7 @@
 #include "models/inkling2/inkling2.h"
 #include "models/lfm3/lfm3.h"
 #include "models/llama/llama.h"
+#include "models/mobius/mobius.h"
 #include "models/model.h"
 #include "models/muse_glimmer/muse_glimmer.h"
 #include "models/nomic_bert/nomic_bert.h"
@@ -145,6 +146,7 @@ ModelKind model_kind(const std::filesystem::path& dir) {
         return ModelKind::Embedding;
     }
     // A decision model's config.json is its decoder's: the head beside it tells, or the architecture it names (d1).
+    if (mobius::is_checkpoint(dir, config)) return ModelKind::Decision;
     return clef::is_checkpoint(dir) || pplx_decider::is_checkpoint(dir) || d1::is_checkpoint(dir)
                ? ModelKind::Decision
                : ModelKind::Language;
@@ -160,7 +162,7 @@ const char* question_type_name(QuestionType type) {
 }
 
 std::vector<std::string> supported_decision_models() {
-    return {"clef", "d1", "pplx_decider", "laya", "julia"};
+    return {"clef", "d1", "mobius", "pplx_decider", "laya", "julia"};
 }
 
 std::unique_ptr<DecisionModel> load_decision_model(const std::filesystem::path& dir,
@@ -179,6 +181,7 @@ std::unique_ptr<DecisionModel> load_decision_model(const std::filesystem::path& 
     unpacked();
     if (clef::is_checkpoint(dir)) return clef::load(dir, config);
     if (pplx_decider::is_checkpoint(dir)) return pplx_decider::load(dir, config);
+    if (mobius::is_checkpoint(dir, config)) return mobius::load(dir, config);
     std::string list;
     for (const auto& t : supported_decision_models()) list += (list.empty() ? "" : ", ") + t;
     fail("'", dir.string(), "' is not a decision model this build serves (", list, ")");

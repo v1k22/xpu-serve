@@ -516,10 +516,8 @@ Value Decoder::full_attention(Graph& g, const std::string& layer, const std::str
     spec.output_gate = cfg_.attn_output_gate;
     spec.kv_label = label;
     spec.rope_axes = rope.axes;
-    if (attention == Attention::WholeStep) {
-        spec.kv_cache = false;
-        spec.attrs.causal = false;
-    }
+    spec.kv_cache = attention != Attention::WholeStep;
+    spec.attrs.causal = attention == Attention::Causal;
     blocks::AttentionParts parts;
     parts.q = proj(g, L + "q_proj.weight");
     parts.k = proj(g, L + "k_proj.weight");

@@ -87,7 +87,7 @@ optimized one) and what was measured**; this page says what is supported and how
 - ✅ **int8 KV cache** (`--kv-dtype i8`)
 - ✅ **TurboQuant KV cache** (`--kv-dtype turbo4 | turbo3 | turbo2`, or int8 keys with TurboQuant values): a cache
   3.9 to 7.5 times smaller than f16
-- ✅ **Decision models** behind the System One API (`POST /v1/systemone`): Clef-Flash, Clef, pplx-decider-flash,
+- ✅ **Decision models** behind the System One API (`POST /v1/systemone`): Clef-Flash, Clef, Mobius-1-Flash, pplx-decider-flash,
   OpenJev, d1, Laya, Julia-1, or any chat model read at the option letters
 - ✅ **Embedding models** behind `/v1/embeddings`: all-MiniLM-L6-v2, bge-small-en-v1.5, nomic-embed-text-v1.5
 - ✅ **Image generation and editing** (Qwen-Image 2.1 RGBA, **Ideogram 4.6 dev NF4** with multi-reference editing and
@@ -147,6 +147,7 @@ Each model's recipe has its commands and numbers.
 | Granite Docling V2 2B | document OCR (VLM) | `ibm-granite/granite-docling-v2-2b` | original | [recipe](model_recipes.md#granite-docling-v2-2b) |
 | Clef-Flash | decision | `Cloudflare/clef-flash` | original, q8 / q4 pack, GGUF | [recipe](model_recipes.md#clef-flash) |
 | Clef | decision | `ggml-org/Clef-GGUF` (of `Cloudflare/clef`) | GGUF Q4_K_M | [recipe](model_recipes.md#clef) |
+| Mobius-1-Flash | decision (text and JSON) | `vllm-sr/mobius-1-flash` | original | [recipe](model_recipes.md#mobius-1-flash) |
 | pplx-decider-flash-v1.2 | decision | `perplexity-ai/pplx-decider-flash-v1.2` | original, q8 / q4 pack | [recipe](model_recipes.md#pplx-decider-flash-v12) |
 | OpenJev | decision (a language model read at the option letters) | `openjev/openjev` | q4 pack | [recipe](model_recipes.md#openjev) |
 | d1-2B | decision | `LiquidAI/d1-2B` | original, q8 / q4 pack | [recipe](model_recipes.md#d1-2b) |
@@ -675,7 +676,7 @@ curl -s http://127.0.0.1:8080/v1/audio/speech -H 'Content-Type: application/json
 ### Decisions: the System One API
 
 A decision model answers typed questions about a state instead of writing text: a yes / no (`noul`), a `choice`
-among options you name, or a `score` on levels you order, each as probabilities read off the model in one pass, with
+among options you name, or a `score` on levels you order, each as probabilities read off the model directly, with
 nothing to parse. `serve` puts one behind TypeSafe's System One API, which clients written for Jev, Clef or vLLM's
 `/v1/systemone` already speak:
 
@@ -712,6 +713,7 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
   400 (`max_tokens_exceeded`): nothing is cut to fit. Each response has its timings in a `Server-Timing` header.
 - Images (`assets`, box questions) are refused by name: the Qwen3.5 vision tower is not loaded yet.
 - The models: Clef-Flash and Clef (every question of a request in one pass, a transformer head scores the options),
+  Mobius-1-Flash (the state read once, then each question separately with its own calibrated readout),
   pplx-decider-flash (one pass, each question read at a marker), d1 (questions packed after one state), Laya and
   Julia-1 (small encoders, a sequence per question), and OpenJev or any chat model read at the option letters
   (`--readout openjev | letters`). How each decides, its command and its latency:

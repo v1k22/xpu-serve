@@ -61,6 +61,7 @@ APIs look; the numbers live here.
   - [The System One request](#the-system-one-request)
   - [Clef-Flash](#clef-flash)
   - [Clef](#clef)
+  - [Mobius-1-Flash](#mobius-1-flash)
   - [pplx-decider-flash-v1.2](#pplx-decider-flash-v12)
   - [OpenJev](#openjev)
   - [d1-2B](#d1-2b)
@@ -2504,6 +2505,59 @@ Measured: 443 ms per decision (p50) on prompts of about 180 tokens; 16.9 GiB on 
 
 Checked against the original's own code in fp32: 25 of 25 test decisions right and equal; 281 of 300 MMLU-Pro answers
 equal, probabilities within 0.11 (p95).
+
+### Mobius-1-Flash
+
+```bash
+xpu-serve serve -hf vllm-sr/mobius-1-flash
+```
+
+Use the System One endpoint, not chat completions. The model reads a text or JSON state once, then each question
+from that same state. Its Qwen3.5 decoder runs three blocks of four layers twice each, moving halfway to the block's
+output on each pass. Full attention sees the whole state, then the state and the current question. The last token of
+each question selects an answer from a separate readout, calibrated by question type and option count.
+
+For one Arc Pro B60 (the configuration measured below):
+
+```bash
+xpu-serve serve -hf vllm-sr/mobius-1-flash --device GPU.0 --precision f16 --ctx 8192
+curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' \
+  -d '{"model":"vllm-sr/mobius-1-flash","state":"I was charged twice for invoice 40-2217 and need a refund.",
+       "questions":{"team":{"type":"choice","instructions":"Which team should answer?",
+       "criteria":{"returns":"Damaged or wrong goods","billing":"Invoices and payments","shipping":"Where a parcel is"}}}}'
+```
+
+This chooses `billing` (probability 0.9685). Put related questions in one request to share the state. Up to 64
+questions, a list of their instructions also precedes the state if it fits the model's 65,536-position limit.
+`--ctx` bounds the state with the longest question. The request can contain up to 4,096 questions and 524,288 tokens
+total; device memory can limit long inputs earlier. Only the System One `choice`, `noul` and `score` types are
+supported, not `set`, assets, or the release's optional extensions.
+
+Measured on one Arc Pro B60 (23.9 GiB, oneAPI 2026.3, SYCL f16, original BF16 checkpoint, f32 readout; 15,139 MiB
+of device weights). Wall time from the local HTTP client through reading the complete response. One request in flight,
+the four cases of `tests/parity/decision/requests_mobius.json` in order, three warm-up rounds then 20 timed rounds.
+No generated tokens. The mixed workload served 5.12 requests/s. Initial load and warm-up (18.81 s with files cached)
+are excluded. The p95 is the 19th fastest of the 20 timed requests for each case.
+
+| Request | Input tokens | p50 | p95 |
+|---|---:|---:|---:|
+| Yes / no (`noul`) | 118 | 157.02 ms | 157.13 ms |
+| Choice | 138 | 160.46 ms | 160.60 ms |
+| Score | 117 | 156.82 ms | 157.09 ms |
+| Three questions on one JSON state | 249 | 307.20 ms | 307.33 ms |
+
+Checked against the release's own `jev/engine` on CPU in fp32: identical token ids (622 tokens), all six decisions
+the same, largest absolute probability difference 0.000145. Separately, 25 of 25 accepted answers on `decisions25.json`.
+To repeat the comparison, set `MODEL` to the downloaded checkpoint directory including the publisher's Python code
+(review it before running). The serving binary does not use Python.
+
+```bash
+python3 tests/parity/decision/reference.py --model-dir "$MODEL" --requests tests/parity/decision/requests_mobius.json \
+  --out /tmp/mobius-reference.json --threads 16
+python3 tests/e2e/systemone_eval.py --url http://127.0.0.1:8080 --questions tests/parity/decision/requests_mobius.json \
+  --reference /tmp/mobius-reference.json
+python3 tests/e2e/systemone_eval.py --url http://127.0.0.1:8080 --repeat 1
+```
 
 ### pplx-decider-flash-v1.2
 

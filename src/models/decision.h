@@ -68,6 +68,9 @@ public:
     virtual ~PromptTools() = default;
     // Token ids of `text`; special tokens written in it become their ids. Nothing is added at either end.
     virtual std::vector<int32_t> encode(std::string_view text) const = 0;
+    // Caller text with no added token matched, and the bytes of one ordinary token (which may cross a prompt boundary).
+    virtual std::vector<int32_t> encode_ordinary(std::string_view text) const = 0;
+    virtual std::string token_bytes(int32_t id) const = 0;
     // The id of the token whose vocabulary piece is exactly `piece`.
     virtual std::optional<int32_t> token_id(std::string_view piece) const = 0;
     // The text of every special token (the tokenizer's added tokens marked special).

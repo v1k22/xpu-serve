@@ -25,6 +25,9 @@ null as "null").
 Julia-1 (julia_config.json): julia's load_model and predict_typed with inference-policy.json's limits and encoding.
 The encoder's inference-only forward (julia/router/encoder.py) is written against transformers 5.0's ModernBERT
 internals: with a later transformers it is taken off, and ModernBERT's own forward computes the same.
+Mobius-1 (decision_config.json layout mobius-qwen/1): mobius_reference.py runs the checkpoint's jev engine in
+float32 on the CPU (the publisher's own plain-PyTorch reference): the state's tokens, then one stretch
+(state.lead + question block) per question.
 
 A request the reference refuses is a case with "refused" (its message) instead of tokens and probabilities; the
 engine must refuse it too.
@@ -166,6 +169,19 @@ def is_d1(model_dir):
         return json.load(f).get("architectures") == ["D1Model"]
 
 
+def is_mobius(model_dir):
+    path = os.path.join(model_dir, "decision_config.json")
+    if not os.path.exists(path):
+        return False
+    with open(path) as f:
+        return json.load(f).get("layout") == "mobius-qwen/1"
+
+
+def mobius(model_dir, requests):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import mobius_reference
+
+    return mobius_reference.cases(model_dir, requests)
 
 
 def laya(model_dir, requests):
@@ -254,6 +270,8 @@ def main():
     set_size = None
     if is_d1(model_dir):
         kind, (cases, set_size) = "d1", d1(model_dir, requests, args.set_size)
+    elif is_mobius(model_dir):
+        kind, cases = "mobius", mobius(model_dir, requests)
     elif os.path.exists(os.path.join(model_dir, "joint_head_config.json")):
         kind, cases = "clef", clef(model_dir, requests)
     elif os.path.exists(os.path.join(model_dir, "decision_config.json")):

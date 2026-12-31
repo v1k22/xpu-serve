@@ -25,11 +25,14 @@ public:
     };
     explicit ByteTools(std::vector<Word> words = {}) : words_(std::move(words)) {}
 
-    std::vector<int32_t> encode(std::string_view text) const override {
+    std::vector<int32_t> encode(std::string_view text) const override { return encode(text, true); }
+    std::vector<int32_t> encode_ordinary(std::string_view text) const override { return encode(text, false); }
+    std::vector<int32_t> encode(std::string_view text, bool special) const {
         std::vector<int32_t> ids;
         for (size_t i = 0; i < text.size();) {
             size_t best = words_.size();
             for (size_t w = 0; w < words_.size(); ++w) {
+                if (!special && words_[w].special) continue;
                 const std::string& t = words_[w].text;
                 if (text.compare(i, t.size(), t) == 0 && (best == words_.size() || t.size() > words_[best].text.size()))
                     best = w;
@@ -43,6 +46,7 @@ public:
         }
         return ids;
     }
+    std::string token_bytes(int32_t id) const override { return text({id}); }
     std::optional<int32_t> token_id(std::string_view piece) const override {
         const std::vector<int32_t> ids = encode(piece);
         return ids.size() == 1 ? std::optional<int32_t>(ids[0]) : std::nullopt;
@@ -221,6 +225,78 @@ inline void write_tiny_pplx(const fs::path& dir, uint32_t seed, int codes = 30) 
                                                     .dump(1);
     const float range = 6.0f / std::sqrt(static_cast<float>(qwen.hidden));
     write_random(dir / "readout.safetensors", {{"weight", {codes, qwen.hidden}, -range, range}}, seed + 1);
+}
+
+// decision_config.json of a tiny Mobius-1-Flash: real-shaped (shortened answer codes, blocks holding linear and full
+// attention, two 0.5 steps, prefix_bidir, 64 listed questions), with the release's calibrated temperatures.
+inline nlohmann::json tiny_mobius_decision(int codes = 8) {
+    nlohmann::json names = nlohmann::json::array(), ids = nlohmann::json::array();
+    for (int i = 0; i < codes; ++i) {
+        names.push_back(std::string(1, static_cast<char>('A' + i)));
+        ids.push_back(static_cast<int32_t>('A' + i));
+    }
+    return nlohmann::json{{"format_id", "d4-code-readout-v1"},
+                          {"member", "tiny-mobius"},
+                          {"base_family", "qwen3_5"},
+                          {"layout", "mobius-qwen/1"},
+                          {"mode", "prefix_bidir"},
+                          {"header", "light"},
+                          {"codes", names},
+                          {"code_token_ids", ids},
+                          {"max_options", codes},
+                          {"readout_dtype", "float32"},
+                          {"logit_transform", {{"multiplier", 1.0}, {"softcap", nullptr}}},
+                          {"final_logit_softcap", nullptr},
+                          {"recurrence",
+                           {{"blocks", nlohmann::json::array({nlohmann::json::array({1, 4})})},
+                            {"steps", nlohmann::json::array({0.5, 0.5})},
+                            {"scope", "all"}}},
+                          {"temperature",
+                           {{"default", 1.0},
+                            {"noul", 0.9689},
+                            {"score", 1.0},
+                            {"choice", {{"2", 0.9999}, {"3-4", 1.0802}, {"5-9", 1.0963}, {"10+", 1.0508}}},
+                            {"fitted_on", "held-out questions"}}},
+                          {"span", false},
+                          {"image_tokens", nullptr},
+                          {"image_min_pixels", 1600000},
+                          {"image_max_zoom", 2.5},
+                          {"question_list", {{"most", 64}, {"beyond", "none"}}}};
+}
+
+// A tiny Mobius-1-Flash in the release's layout: the TinyQwen decoder under model_type qwen3_5 with auto_map naming
+// modeling_mobius.MobiusModel, readout.safetensors named "readout" in f32, and decision_config.json.
+inline void write_tiny_mobius(const fs::path& dir, uint32_t seed,
+                              const nlohmann::json& decision = tiny_mobius_decision()) {
+    TinyQwen qwen;
+    qwen.vocab = 288;  // ByteTools' control words take ids from 256
+    write_tiny_qwen(dir, qwen, seed);
+    nlohmann::json config = nlohmann::json::parse(std::ifstream(dir / "config.json"));
+    config["architectures"] = nlohmann::json::array({"Qwen3_5ForConditionalGeneration"});
+    config["model_type"] = "qwen3_5";
+    config["auto_map"] = {{"AutoModel", "modeling_mobius.MobiusModel"}};
+    std::ofstream(dir / "config.json") << config.dump(1);
+    nlohmann::json weight_map = nlohmann::json::object();
+    for (const std::string& name : SafetensorsWeights::open_file(dir / "model.safetensors")->names())
+        weight_map[name] = "model.safetensors";
+    std::ofstream(dir / "model.safetensors.index.json")
+        << nlohmann::json{{"metadata", nlohmann::json::object()}, {"weight_map", weight_map}}.dump(1);
+    std::ofstream(dir / "decision_config.json") << decision.dump(1);
+
+    const int64_t codes = static_cast<int64_t>(decision.at("codes").size());
+    const float range = 2.0f / std::sqrt(static_cast<float>(qwen.hidden));
+    std::mt19937 rng(seed + 1);
+    std::uniform_real_distribution<float> dist(-range, range);
+    const auto data = std::make_shared<std::vector<float>>(static_cast<size_t>(codes * qwen.hidden));
+    for (float& v : *data)
+        v = dist(rng);
+    OutUnit unit;
+    unit.tensors = {OutTensor{"readout", DType::F32, {codes, qwen.hidden}}};
+    unit.write = [data](std::ostream& out) {
+        out.write(reinterpret_cast<const char*>(data->data()),
+                  static_cast<std::streamsize>(data->size() * sizeof(float)));
+    };
+    write_safetensors(dir / "readout.safetensors", {unit});
 }
 
 // The tokens a tiny d1 reads beyond bytes: its chat markers (special), the thought markers its template writes, the

@@ -744,6 +744,9 @@ Every model below is enabled the same way (CLAUDE.md 8.1); a model is done when 
       four programs of the decoder's session; parity with its Python code (tiny and released checkpoints), 25 test
       decisions end to end on the Arc Pro B60
 - [x] `run --request`, `bench` (latency, `--state-tokens`), `tests/e2e/systemone_eval.py`
+- [x] Mobius-1-Flash (`vllm-sr/mobius-1-flash`): text and JSON states, one shared prefix, recurrent decoder blocks
+      and calibrated choice, noul and score decisions. Token and probability parity with the release's fp32 Jev
+      engine; 25 test decisions end to end on the Arc Pro B60.
 - [x] pplx-decider-flash-v1.2 (`perplexity-ai/pplx-decider-flash-v1.2`, Qwen3.5-4B): whole-prompt attention in the
       full-attention layers, a read-out at a marker per question, the checkpoint's temperature; long requests split
       by question; parity with its package (tiny and released checkpoints), 25 test decisions end to end

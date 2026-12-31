@@ -1,0 +1,67 @@
+{
+ "requests": [
+  {
+   "model": "test",
+   "state": "My order arrived with a cracked lampshade. Can you send a replacement?",
+   "questions": {
+    "upset": {
+     "type": "noul",
+     "instructions": "Is the customer upset?"
+    }
+   }
+  },
+  {
+   "model": "test",
+   "state": "I was charged twice for invoice 40-2217 and need a refund.",
+   "questions": {
+    "team": {
+     "type": "choice",
+     "instructions": "Which team should answer?",
+     "criteria": {
+      "returns": "Damaged or wrong goods",
+      "billing": "Invoices and payments",
+      "shipping": "Where a parcel is"
+     }
+    }
+   }
+  },
+  {
+   "model": "test",
+   "state": "The site is down and we are losing orders right now.",
+   "questions": {
+    "urgency": {
+     "type": "score",
+     "instructions": "How urgent is this?",
+     "criteria": ["Can wait", "This week", "Today"]
+    }
+   }
+  },
+  {
+   "model": "test",
+   "state": {
+    "ticket": "Order 40-2217 arrived damaged.",
+    "customer_tier": "gold",
+    "age_days": 2
+   },
+   "questions": {
+    "team": {
+     "type": "choice",
+     "instructions": "Which team should answer?",
+     "criteria": {
+      "returns": "Damaged or wrong goods",
+      "billing": "Invoices and payments"
+     }
+    },
+    "legal": {
+     "type": "noul",
+     "instructions": "Does this need legal review?"
+    },
+    "priority": {
+     "type": "score",
+     "instructions": "How urgent is it?",
+     "criteria": ["Can wait", "This week", "Today"]
+    }
+   }
+  }
+ ]
+}

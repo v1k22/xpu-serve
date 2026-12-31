@@ -14,9 +14,9 @@ namespace xs::qwen3_5 {
 
 class Decoder {
 public:
-    // How a full-attention layer sees the sequence: causally through a KV slot of its own (a language model, fed in
-    // steps), or every token of the step with no cache (a model that reads its whole input in one step).
-    enum class Attention : uint8_t { Causal, WholeStep };
+    // Causal: a language model fed in steps. WholeStep: bidirectional within a single step, with no cache.
+    // Prefix: bidirectional within each step, also seeing all earlier steps (a question after a shared state).
+    enum class Attention : uint8_t { Causal, WholeStep, Prefix };
 
     // The decoder's weights sit under "model.language_model." (multimodal checkpoints), "model." (text-only ones) or
     // "language_model." (a bare Qwen3_5Model). `three_axes`: positions on three axes (time, height, width) through the

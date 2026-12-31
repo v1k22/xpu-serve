@@ -24,6 +24,10 @@ public:
     }
 
     std::vector<int32_t> encode(std::string_view text) const override { return tokenizer_->encode(text); }
+    std::vector<int32_t> encode_ordinary(std::string_view text) const override {
+        return tokenizer_->encode_ordinary(text);
+    }
+    std::string token_bytes(int32_t id) const override { return tokenizer_->token_bytes(id); }
     std::optional<int32_t> token_id(std::string_view piece) const override { return tokenizer_->token_id(piece); }
     std::vector<std::string> special_tokens() const override { return special_; }
     std::string chat(const Json& messages) const override {
